@@ -186,6 +186,12 @@ gf_legacy_release() {
 gf_legacy_verify() {
     [ -z "$GF_LEGACY_DNS" ] || gf_has_addr "$GF_LAN" "$GF_LEGACY_DNS/32"
 }
+# Refresh gateway MAC only after all fallback services are ready. Driver
+# capability and actual client cache updates remain commissioning gates.
+gf_gateway_announce() {
+    command -v arping >/dev/null || return 1
+    arping -U -I "$GF_LAN" -c 3 "$GF_GW" >/dev/null 2>&1
+}
 gf_legacy_announce() {
     [ -z "$GF_LEGACY_DNS" ] && return 0
     arping -U -I "$GF_LAN" -c 3 "$GF_LEGACY_DNS" >/dev/null 2>&1
@@ -267,7 +273,7 @@ gf_l3_start_dns() {
     gf_dns_config > "$GF_RUN/dnsmasq.conf" || return 1
     /usr/sbin/dnsmasq --test -C "$GF_RUN/dnsmasq.conf" &&
         /usr/sbin/dnsmasq -C "$GF_RUN/dnsmasq.conf" &&
-        gf_l3_dns_record && gf_l3_dns_running && gf_legacy_announce
+        gf_l3_dns_record && gf_l3_dns_running && gf_gateway_announce && gf_legacy_announce
 }
 gf_l3_stop_dns() {
     local pid recorded current n=0
@@ -333,6 +339,10 @@ gf_remove_chain() {
     gf_ipt -t "$table" -X "$chain" || return 1
     listing=$(gf_ipt -t "$table" -S) || return 1
     ! printf '%s\n' "$listing" | grep -Fxq -- "-N $chain"
+}
+gf_l3_routing_dns_off() {
+    [ ! -e "$GF_RUN/dnsmasq.pid" ] && [ ! -e "$GF_RUN/dnsmasq.identity" ] &&
+        [ "$(gf_forwarding_get)" = 0 ] && gf_routing_off
 }
 gf_l3_release() {
     [ ! -e "$GF_RUN/dnsmasq.pid" ] && [ ! -e "$GF_RUN/dnsmasq.identity" ] || return 1

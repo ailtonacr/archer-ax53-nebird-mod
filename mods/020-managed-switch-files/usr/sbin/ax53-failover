@@ -372,6 +372,29 @@ status_snapshot() {
 }
 case "${1:-}" in
     init) acquire; read_conf ;;
+    prepare-control-linux|remove-control-linux)
+        [ "$#" -eq 2 ] && [ "$2" = --confirmed-local-lab ] || die "local recovery access required"
+        acquire; read_conf
+        case "$mode" in disabled|observe) ;; *) die "gateway owner must be disarmed";; esac
+        [ ! -f "$SWITCH_PENDING" ] || die "switch transition pending"
+        if [ -f "$JOURNAL" ]; then grep -qx stable:NORMAL "$JOURNAL" || die "gateway transition pending"; fi
+        freeze_writers
+        # Invalidate receipts before mutation, including an interrupted attempt.
+        rm -f "$LAB_RECEIPT" "$RECEIPT"; sync
+        bounded_adapter 90 "$1" || die "control Linux lifecycle incomplete; inspect control.pending"
+        say "Linux control resources verified; physical membership unchanged"
+        ;;
+    prepare-ecm)
+        [ "$#" -eq 2 ] && [ "$2" = --confirmed-local-lab ] || die "local recovery access required"
+        acquire; read_conf
+        case "$mode" in disabled|observe) ;; *) die "gateway owner must be disarmed";; esac
+        [ ! -f "$SWITCH_PENDING" ] && [ ! -e "$ARM" ] || die "unresolved network transition"
+        if [ -f "$JOURNAL" ]; then grep -qx stable:NORMAL "$JOURNAL" || die "gateway transition pending"; fi
+        # Invalidate receipts before the native service may change state.
+        rm -f "$LAB_RECEIPT" "$RECEIPT"; sync
+        bounded_adapter 45 prepare-ecm || die "native ECM stop unverified; inspect diagnostics"
+        say "ECM quiescence verified at this instant; revalidate before lab"
+        ;;
     set-lab)
         [ "$#" -eq 2 ] && [ "$2" = --confirmed-local-lab ] || die "local lab access required"
         acquire; read_conf
@@ -497,6 +520,9 @@ case "${1:-}" in
             say "verified primary recovered"
         fi
         ;;
+    diagnostics)
+        # Read only; no config creation or secret disclosure.
+        bounded_adapter 25 diagnostics ;;
     lock-status)
         printf 'network=%s\nrunner=%s\nmaintenance=%s\n'             "$(gf_lock_state "$LOCK")" "$(gf_lock_state "$RUNNER")" "$(gf_lock_state "$MAINTENANCE")"
         ;;
@@ -627,5 +653,5 @@ case "${1:-}" in
         load_state; reconcile
         ;;
     runner-policy) acquire; read_conf; printf '%s %s\n' "$mode" "$interval" ;;
-    *) die "usage: ax53-failover init|status|tick|run|run-auto|set-lab --confirmed-local-lab|authorize-auto --validated-local-lab|set-auto|set-auto-return 0|1|manual-takeover --confirmed-local-lab|manual-return|set-observe|set-disabled|reconcile-normal|reconcile-fallback|recover-isolated|recover-primary|lock-status|recover-locks --confirmed-quiescent" ;;
+    *) die "usage: ax53-failover init|status|tick|run|run-auto|prepare-control-linux --confirmed-local-lab|remove-control-linux --confirmed-local-lab|prepare-ecm --confirmed-local-lab|set-lab --confirmed-local-lab|authorize-auto --validated-local-lab|set-auto|set-auto-return 0|1|manual-takeover --confirmed-local-lab|manual-return|set-observe|set-disabled|reconcile-normal|reconcile-fallback|recover-isolated|recover-primary|diagnostics|lock-status|recover-locks --confirmed-quiescent" ;;
 esac

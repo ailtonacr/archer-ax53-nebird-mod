@@ -3,7 +3,7 @@
 ax53_vendor_policy_allows() {
     local data="${GF_DATA_ROOT:-/tp_data}/gateway-failover"
     local run="${GF_RUN_ROOT:-/var/run}" mode journal
-    [ ! -e "$run/gateway-failover.arm.pending" ] || return 1
+    [ ! -e "$run/gateway-failover.arm.pending" ] && [ ! -e "$data/control.pending" ] || return 1
     if [ -f "$data/journal" ]; then
         journal=$(cat "$data/journal") || return 1
         [ "$journal" = stable:NORMAL ] || return 1

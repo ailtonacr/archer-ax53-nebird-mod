@@ -478,6 +478,7 @@ acquire_network()
 
 guard_failover()
 {
+    [ ! -e "$FAILOVER_DIR/control.pending" ] || die "control provisioning pending; inspect local recovery state"
     if [ -f "$FAILOVER_DIR/journal" ]; then
         case "$(cat "$FAILOVER_DIR/journal")" in stable:NORMAL) ;; *) die "failover journal requires reconciliation";; esac
     fi

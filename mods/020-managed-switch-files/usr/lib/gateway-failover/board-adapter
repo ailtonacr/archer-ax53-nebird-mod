@@ -12,11 +12,32 @@ platform() {
 }
 case "${1:-}" in
     control-plan) platform control-plan; exit $?;;
+    prepare-ecm) platform prepare-ecm; exit $?;;
+    prepare-control-linux|remove-control-linux|verify-writers-quiescent) platform "$1"; exit $?;;
     plan)
         [ "$#" -eq 3 ] || exit 2
         gf_layout "$2" "$3"; exit $?;;
     diagnostics)
         # Read-only; do not print config files, credentials or private keys.
+        printf '%s\n' '--- firmware ---'
+        uname -r
+        [ ! -r /etc/partition_config/soft-version ] || {
+            cat /etc/partition_config/soft-version
+            sha256sum /etc/partition_config/soft-version
+        }
+        printf '%s\n' '--- driver nodes ---'
+        ls -l /proc/driver/rtl8367s 2>/dev/null || :
+        printf '%s\n' '--- acceleration modules ---'
+        if [ -r /proc/modules ]; then
+            grep -Ei '^(ecm|ecm_ovs|qca_nss|qca_ssdk|shortcut_fe|sfe|fast_classifier)' /proc/modules || :
+        fi
+        printf '%s\n' '--- available native tools ---'
+        for tool in ip iptables vconfig arping timeout sha256sum sysctl wget; do
+            if command -v "$tool" >/dev/null; then printf '%s=present\n' "$tool"
+            else printf '%s=missing\n' "$tool"; fi
+        done
+        printf '%s\n' '--- read-only kernel networking ---'
+        command -v ip >/dev/null && ip -d link show || :
         for node in vlan port; do
             if [ -r "/proc/driver/rtl8367s/$node" ]; then
                 printf '%s\n' "--- rtl8367s/$node ---"
@@ -33,7 +54,6 @@ platform preflight || exit 1
 case "${1:-}" in
     preflight) exit 0;;
     probe-primary) platform probe-primary;;
-    verify-writers-quiescent) platform verify-writers-quiescent;;
     commission-token) platform commission-token;;
     takeover) gf_takeover;;
     verify-takeover) gf_verify_takeover;;

@@ -55,6 +55,24 @@ gf_ip() {
     esac
 }
 gf_control_addresses_verify
+# Test conflict detection against synthetic route tables, not live routes.
+gf_ip() { [ "$*" = "-4 route show table all" ] && printf '%s\n' "$MOCK_ROUTES"; }
+MOCK_ROUTES='default via 192.168.0.1 dev eth1.4094
+172.24.0.0/24 dev br-lan'
+gf_control_route_available
+MOCK_ROUTES='192.168.250.0/24 dev eth1'
+if gf_control_route_available; then exit 1; fi
+MOCK_ROUTES='local 192.168.250.2 dev lo'
+if gf_control_route_available; then exit 1; fi
+MOCK_ROUTES='local 192.168.250.1 dev lo'
+if gf_control_route_available; then exit 1; fi
+gf_ip() {
+    case "$*" in
+        '-4 addr show dev eth1.99') printf '%s\n' 'inet 192.168.250.1/30 scope global eth1.99';;
+        '-6 addr show dev eth1.99') printf '%s' "${MOCK_V6:-}";;
+        *) return 1;;
+    esac
+}
 MOCK_V6='inet6 fe80::1/64 scope link'
 if gf_control_addresses_verify; then exit 1; fi
 unset MOCK_V6

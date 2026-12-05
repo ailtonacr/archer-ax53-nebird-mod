@@ -21,7 +21,7 @@ mkdir -p "$fake_root/etc/rc.d" "$fake_root/etc/dropbear" "$fake_root/www/webpage
 # Exact stock files are copied as inert fixtures; no vendor code is executed.
 for f in etc/inittab etc/init.d/switch etc/hotplug.d/switch/65-iptv lib/iptv/iptv_core.sh \
     etc/init.d/firewall etc/init.d/nat etc/init.d/network etc/init.d/networkx \
-    etc/init.d/dnsmasq etc/init.d/radvd etc/init.d/dhcp6s \
+    etc/init.d/dnsmasq etc/init.d/radvd etc/init.d/dhcp6s etc/init.d/qca-nss-ecm \
     etc/hotplug.d/iface/20-firewall etc/hotplug.d/iface/20-nat \
     etc/hotplug.d/iface/01-ipv6 etc/hotplug.d/iface/03-lanv6; do
     cp "rootfs/$f" "$fake_root/$f"
@@ -48,7 +48,7 @@ python3 scripts/patch-gateway-vendor-guards.py "$fake_root"
 grep -Fq AX53_REAPPLY_AFTER_VENDOR_UNLOCK "$fake_root/etc/hotplug.d/switch/65-iptv" || fail "direct vendor reapply missing"
 grep -Fq AX53_GATEWAY_VENDOR_GUARD_V1 "$fake_root/etc/init.d/switch" || fail "stock switch guard missing"
 grep -Fq AX53_GATEWAY_VENDOR_GUARD_V1 "$fake_root/lib/iptv/iptv_core.sh" || fail "IPTV guard missing"
-for f in firewall nat network networkx dnsmasq radvd dhcp6s; do
+for f in firewall nat network networkx dnsmasq radvd dhcp6s qca-nss-ecm; do
     grep -Fq AX53_GATEWAY_VENDOR_GUARD_V1 "$fake_root/etc/init.d/$f" || fail "native service guard missing: $f"
 done
 for f in 20-firewall 20-nat 01-ipv6 03-lanv6; do

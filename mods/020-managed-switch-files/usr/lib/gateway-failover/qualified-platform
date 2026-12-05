@@ -61,7 +61,7 @@ require_intent() {
         profile_matches && "$QUAL" verify-native-services-off || return 1
     case "$2" in
         fence-primary|refence-primary) rtl_verify primary "$control" || return 1;;
-        enable-local-wan|prepare-firewall|restore-firewall|open-primary-wan-test|restore-local-wan) rtl_verify fenced "$control" || return 1;;
+        enable-local-wan|prepare-firewall|restore-firewall|open-primary-wan-test|restore-local-wan|release-gateway) rtl_verify fenced "$control" || return 1;;
         close-primary-wan-test|reconnect-primary) rtl_verify wan-test "$control" || return 1;;
         *) rtl_verify fallback "$control" || return 1;;
     esac
@@ -90,6 +90,8 @@ require_recovery() {
 }
 case "${1:-}" in
     control-plan) "$QUAL" control-plan; exit $?;;
+    prepare-ecm) "$QUAL" prepare-ecm; exit $?;;
+    prepare-control-linux|remove-control-linux|verify-writers-quiescent) "$QUAL" "$1"; exit $?;;
     preflight) preflight || fail "board/readback/control/L3 qualification incomplete"; exit 0;;
     diagnostics)
         printf '%s\n' 'Platform dispatcher present; qualification required.'
@@ -108,7 +110,6 @@ case "$1" in
         rtl_verify fenced "$control" || rtl_verify fallback "$control";;
     local-services-off) gf_l3_off && "$QUAL" verify-native-services-off && "$QUAL" verify-l3-off;;
     probe-primary) "$QUAL" probe-primary;;
-    verify-writers-quiescent) "$QUAL" verify-writers-quiescent;;
     commission-token) "$QUAL" commission-token;;
     primary-ready-isolated) "$QUAL" verify-primary-ready-isolated;;
     verify-primary-forwarding) "$QUAL" verify-primary-forwarding;;
@@ -147,7 +148,10 @@ case "$1" in
     stop-dns-dhcp) require_intent return "$1" && "$QUAL" verify-recovery-ownership "$DATA/transaction.profile" && gf_l3_stop_dns;;
     stop-routing) require_intent return "$1" && "$QUAL" verify-recovery-ownership "$DATA/transaction.profile" && gf_l3_stop_routing;;
     release-gateway) require_intent return "$1" && "$QUAL" verify-recovery-ownership "$DATA/transaction.profile" && gf_l3_release;;
-    disable-local-wan) require_intent return "$1" && "$QUAL" verify-recovery-ownership "$DATA/transaction.profile" && rtl_disable_local_wan "$control";;
+    disable-local-wan)
+        require_intent return "$1" &&
+            "$QUAL" verify-recovery-ownership "$DATA/transaction.profile" &&
+            gf_l3_routing_dns_off && rtl_disable_local_wan "$control";;
     refence-primary)
         require_intent return "$1" && gf_l3_off && "$QUAL" verify-l3-off && rtl_fence "$control";;
     restore-local-wan)
@@ -158,9 +162,9 @@ case "$1" in
     restore-gateway) require_intent return "$1" && gf_l3_claim;;
     restore-routing) require_intent return "$1" && gf_l3_start_routing;;
     restore-dns-dhcp) require_intent return "$1" && gf_l3_start_dns;;
-    recover-l3) require_recovery "$1" && gf_l3_recover;;
+    recover-l3) require_recovery "$1" && rtl_verify fenced "$control" && gf_l3_recover;;
     recover-local-wan)
-        require_recovery "$1" && gf_l3_off || exit 1
+        require_recovery "$1" || exit 1
         if rtl_verify fenced "$control"; then exit 0; fi
         rtl_disable_local_wan "$control";;
     reconnect-primary)

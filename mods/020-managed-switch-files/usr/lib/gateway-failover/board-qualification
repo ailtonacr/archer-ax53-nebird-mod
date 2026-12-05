@@ -37,8 +37,34 @@ control_matches() {
         NR==1 && $1==p {for(k=1;k<NF;k++){if($k=="via")bad=1;if($k=="dev" && $(k+1)==i)ok=1}}
         END{exit !(ok&&!bad)}'
 }
+offload_off() {
+    local modules
+    modules=$(cat /proc/modules) || return 1
+    if printf '%s\n' "$modules" | grep -Ei '^(ecm|ecm_ovs|qca_nss_ecm|shortcut_fe|shortcut_fe_cm|shortcut_fe_ipv6|fast_classifier|sfe|qca_nss_ppe|ppe_drv)([[:space:]]|$)' >/dev/null; then return 1; fi
+    # A built-in driver may not appear in /proc/modules.
+    for mod in ecm ecm_ovs shortcut_fe shortcut_fe_cm shortcut_fe_ipv6 fast_classifier qca_nss_ppe ppe_drv; do
+        [ ! -d "/sys/module/$mod" ] || return 1
+    done
+}
+prepare_ecm() {
+    local run="${GF_RUN_ROOT:-/var/run}" mode
+    gf_lock_owned_by_ancestor "$run/ax53-network.lock" || return 1
+    mode=$(sed -n 's/^mode=//p' "$DATA/config") || return 1
+    case "$mode" in disabled|observe) ;; *) return 1;; esac
+    if [ -f "$DATA/journal" ]; then grep -qx stable:NORMAL "$DATA/journal" || return 1; fi
+    firmware_matches && gf_managed_profile_matches "$DATA/../managed-switch/config" &&
+        { layout_matches primary || layout_matches unarmed; } &&
+        gf_l3_off && ax53_vendor_quiescent || return 1
+    # Stop only the observed stock ECM service, not NSS datapath or Wi-Fi
+    # modules. Its own stop invalidates accelerated connections. If other
+    # offload remains, or stock stop fails, qualification stays blocked.
+    offload_off && return 0
+    [ -d /sys/module/ecm ] && [ -x /etc/init.d/qca-nss-ecm ] || return 1
+    /etc/init.d/qca-nss-ecm stop || return 1
+    offload_off
+}
 native_off() {
-    local f name pid addresses modules
+    local f name pid addresses
     [ "$(cat /proc/sys/net/ipv6/conf/all/forwarding)" = 0 ] || return 1
     for f in /proc/[0-9]*/comm; do
         [ -r "$f" ] || continue
@@ -50,8 +76,7 @@ native_off() {
             odhcpd|udhcpd|dhcpd|dhcp6s|radvd|dnsproxy) return 1;;
         esac
     done
-    modules=$(cat /proc/modules) || return 1
-    if printf '%s\n' "$modules" | grep -Ei '^(ecm|qca_nss_ecm|shortcut_fe|shortcut_fe_cm|fast_classifier|sfe|qca_nss_ppe|ppe_drv)([[:space:]]|$)' >/dev/null; then return 1; fi
+    offload_off || return 1
     addresses=$(ip -4 addr show dev "$GF_WAN") || return 1
     printf '%s\n' "$addresses" | awk -v allowed="$GF_WAN_IP/24" '$1=="inet" && $2!=allowed {bad=1} END{exit bad}'
 }
@@ -123,16 +148,68 @@ preflight() {
     local cmd
     firmware_matches && gf_managed_profile_matches "${GF_DATA_ROOT:-/tp_data}/managed-switch/config" || return 1
     for cmd in ip iptables sysctl sha256sum awk stat timeout wget od tr; do command -v "$cmd" >/dev/null || return 1; done
-    [ -z "$GF_LEGACY_DNS" ] || command -v arping >/dev/null || return 1
+    command -v arping >/dev/null || return 1
     gf_health_key_ok "$KEY" && gf_hmac_selftest && control_matches && native_off || return 1
     if layout_matches primary || layout_matches fenced || layout_matches fallback || layout_matches wan-test; then return 0; fi
     # Recognized intermediate layouts are admitted only for pending recovery.
     [ -f "$DATA/journal" ] && grep -Eq '^pending:(takeover|return)$' "$DATA/journal" &&
         { layout_matches wan-fenced || layout_matches lan-fenced || layout_matches wan-test-pvid; }
 }
+control_maintenance_gate() {
+    local run="${GF_RUN_ROOT:-/var/run}" mode
+    gf_lock_owned_by_ancestor "$run/ax53-network.lock" || return 1
+    [ -f "$run/gateway-failover.arm.pending" ] || return 1
+    mode=$(sed -n 's/^mode=//p' "$DATA/config") || return 1
+    case "$mode" in disabled|observe) ;; *) return 1;; esac
+    if [ -f "$DATA/journal" ]; then grep -qx stable:NORMAL "$DATA/journal" || return 1; fi
+    [ ! -e "$DATA/control.pending" ] || return 1
+    firmware_matches && gf_managed_profile_matches "$DATA/../managed-switch/config" &&
+        { layout_matches primary || { [ "$1" = remove ] && layout_matches unarmed; }; } &&
+        gf_l3_off && native_off && ax53_vendor_quiescent
+}
+control_begin() {
+    # Durable profile ownership before first Linux mutation.
+    cp "$DATA/board.conf" "$DATA/control.profile.tmp.$$" &&
+        mv "$DATA/control.profile.tmp.$$" "$DATA/control.profile" &&
+        printf '%s\n' "$1" > "$DATA/control.pending.tmp.$$" &&
+        mv "$DATA/control.pending.tmp.$$" "$DATA/control.pending" && sync
+}
+prepare_control_linux() {
+    control_maintenance_gate install || return 1
+    gf_health_key_ok "$KEY" && gf_hmac_selftest || return 1
+    command -v vconfig >/dev/null && command -v sysctl >/dev/null || return 1
+    [ -d /sys/class/net/eth1 ] && [ ! -e "/sys/class/net/$GF_CONTROL_IF" ] || return 1
+    [ ! -e "$DATA/control.profile" ] && gf_control_route_available && gf_control_chains_absent || return 1
+    control_begin install || return 1
+    # Guard the interface before creating or bringing it up. Use the same
+    # native vconfig applet as the stock IPTV scripts.
+    gf_control_install_firewall &&
+        vconfig add eth1 "$GF_CONTROL_VID" &&
+        [ -d "/sys/class/net/$GF_CONTROL_IF" ] &&
+        printf '1\n' > "/proc/sys/net/ipv6/conf/$GF_CONTROL_IF/disable_ipv6" &&
+        gf_ip -4 addr add "$GF_CONTROL_IP/30" dev "$GF_CONTROL_IF" &&
+        gf_ip link set dev "$GF_CONTROL_IF" up &&
+        control_matches && layout_matches primary || return 1
+    rm -f "$DATA/control.pending" && sync
+}
+remove_control_linux() {
+    control_maintenance_gate remove || return 1
+    [ -f "$DATA/control.profile" ] && cmp -s "$DATA/board.conf" "$DATA/control.profile" &&
+        control_matches || return 1
+    control_begin remove || return 1
+    # Leave firewall in place until the interface is verified absent.
+    gf_ip link set dev "$GF_CONTROL_IF" down &&
+        vconfig rem "$GF_CONTROL_IF" &&
+        [ ! -e "/sys/class/net/$GF_CONTROL_IF" ] &&
+        gf_control_remove_firewall && { layout_matches primary || layout_matches unarmed; } || return 1
+    rm -f "$DATA/control.profile" "$DATA/control.pending" && sync
+}
 case "${1:-}" in
-    preflight) preflight;;
+    preflight) [ ! -e "$DATA/control.pending" ] && preflight;;
     control-plan) gf_control_manifest;;
+    prepare-ecm) prepare_ecm;;
+    prepare-control-linux) prepare_control_linux;;
+    remove-control-linux) remove_control_linux;;
     control-vid) printf '%s\n' "$GF_CONTROL_VID";;
     verify-control) [ "$#" -eq 2 ] && [ "$2" = "$GF_CONTROL_VID" ] && control_matches;;
     verify-layout) [ "$#" -eq 3 ] && [ "$3" = "$GF_CONTROL_VID" ] && layout_matches "$2";;
@@ -173,9 +250,11 @@ case "${1:-}" in
         digest=$(sha256sum "$DATA/board.conf" "$DATA/platform.conf"             "$DATA/../managed-switch/config" /etc/partition_config/soft-version             "$LIB/rtl-readback.awk" "$LIB/board-qualification"             "$LIB/qualified-platform" "$LIB/rtl8367s.sh" "$LIB/platform-l3.sh"             "$LIB/transition.sh" "$LIB/control-contract.sh" "$LIB/control-profile.sh" "$LIB/health-auth.sh"             "$LIB/rtl-readback" "$LIB/board-adapter" "$LIB/layout.sh" "$LIB/managed-profile.sh" "$LIB/core.sh" "$LIB/vendor-guard.sh" "$LIB/process-lock.sh" /usr/sbin/ax53-failover /usr/sbin/ax53-switch /etc/init.d/gateway-failover /etc/init.d/managed-switch /etc/inittab) || exit 1
         printf '%s\n' "$digest" | sha256sum | awk '{print $1}';;
     diagnostics)
+        if [ -e "$DATA/control.pending" ]; then echo control_transaction=pending; fi
         for m in primary fenced fallback wan-test wan-fenced lan-fenced wan-test-pvid; do
             if layout_matches "$m"; then printf 'layout=%s\n' "$m"; fi
         done
+        if offload_off; then echo offload=off; else echo offload=active-or-unverified; fi
         if native_off; then echo native_services=off; else echo native_services=unverified; fi
         if control_matches; then echo control=present; else echo control=unverified; fi;;
     *) exit 2;;

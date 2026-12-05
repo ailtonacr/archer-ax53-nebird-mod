@@ -23,8 +23,8 @@ gf_return() {
     platform primary-ready-isolated || return 1
     platform stop-dns-dhcp || return 1
     platform stop-routing || return 1
-    platform release-gateway || return 1
     platform disable-local-wan || return 1
+    platform release-gateway || return 1
     platform local-services-off || return 1
     platform verify-fenced || return 1
     gf_finish_return
@@ -39,8 +39,8 @@ gf_recover_isolated() {
     platform normalize-fence || return 1
     platform close-wan-test-if-open || return 1
     platform verify-fenced || return 1
-    platform recover-l3 || return 1
     platform recover-local-wan || return 1
+    platform recover-l3 || return 1
     gf_verify_isolated
 }
 gf_verify_isolated() {

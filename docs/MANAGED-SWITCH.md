@@ -318,3 +318,6 @@ Validação integral de regras e rotas de fallback; retorno compensatório quand
 ### Laboratório e recuperação intermediária — 2026-12-05
 
 Modo lab local sem transições automáticas, ciclo manual verificado antes do recibo de homologação, recuperação restrita a três layouts intermediários reconhecidos, firewall antes da WAN CPU, snapshots dos três perfis e supervisor BusyBox init. O firmware stock rastreado não foi alterado; o respawn é adicionado apenas ao rootfs extraído. Controle possui contrato declarativo e verificação estrita, não provisionamento automático. Boot frio, formato real do driver e exclusividade dos escritores ainda exigem evidência física. Ver [GATEWAY-FAILOVER.md](GATEWAY-FAILOVER.md).
+
+### SDK oficial recuperado — 2026-12-05
+Arquivo GPL completo validado, fonte QCASPF11_4/Iplatform fora do Git. Integração ECM pelo serviço stock, isolamento WAN antes de remover firewall, ARP do gateway e provisionamento Linux de controle com journal. A interface ASIC /proc não foi localizada nos fontes Linux pesquisados; programação física, boot frio e testes reais continuam bloqueados. Ver [GATEWAY-FAILOVER.md](GATEWAY-FAILOVER.md).

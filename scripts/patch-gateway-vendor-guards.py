@@ -51,6 +51,7 @@ native_services = {
     "dnsmasq": ("start", "stop", "restart"),
     "radvd": ("start", "stop"),
     "dhcp6s": ("start", "stop"),
+    "qca-nss-ecm": ("start", "stop"),
 }
 for service, methods in native_services.items():
     patch("etc/init.d/" + service, [

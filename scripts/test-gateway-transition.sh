@@ -33,8 +33,8 @@ verify-local-gateway
 primary-ready-isolated
 stop-dns-dhcp
 stop-routing
-release-gateway
 disable-local-wan
+release-gateway
 local-services-off
 verify-fenced
 open-primary-wan-test
@@ -83,8 +83,8 @@ unset FAIL_STEP
 recovery='normalize-fence
 close-wan-test-if-open
 verify-fenced
-recover-l3
 recover-local-wan
+recover-l3
 local-services-off
 verify-isolated-layout'
 : > "$tmp/log"; gf_recover_isolated; expect "$recovery"

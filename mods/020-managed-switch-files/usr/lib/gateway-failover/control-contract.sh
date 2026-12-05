@@ -51,3 +51,52 @@ gf_control_addresses_verify() {
     v6=$(gf_ip -6 addr show dev "$GF_CONTROL_IF") || return 1
     printf '%s\n' "$v6" | awk '$1=="inet6"{bad=1}END{exit bad}'
 }
+
+# Linux-side lifecycle; caller owns the network lock, durable control
+# intent and verified physical primary layout. No switch-register writes.
+gf_control_chains_absent() {
+    gf_chain_absent filter AX53CTRL_IN && gf_chain_absent filter AX53CTRL_FWD
+}
+gf_control_install_firewall() {
+    gf_control_chains_absent &&
+    gf_ipt -N AX53CTRL_IN &&
+    gf_ipt -N AX53CTRL_FWD &&
+    gf_ipt -A AX53CTRL_IN -s "$GF_PEER_IP/32" -m state --state ESTABLISHED,RELATED -j ACCEPT &&
+    gf_ipt -A AX53CTRL_IN -j DROP &&
+    gf_ipt -A AX53CTRL_FWD -j DROP &&
+    gf_ipt -I INPUT 1 -i "$GF_CONTROL_IF" -j AX53CTRL_IN &&
+    gf_ipt -I FORWARD 1 -o "$GF_CONTROL_IF" -j AX53CTRL_FWD &&
+    gf_ipt -I FORWARD 1 -i "$GF_CONTROL_IF" -j AX53CTRL_FWD &&
+    gf_control_firewall_verify
+}
+gf_control_remove_firewall() {
+    # Only a fully verified set may be removed. Caller already detached
+    # the Linux interface; the physical VLAN remains separately qualified.
+    gf_control_firewall_verify &&
+    gf_ipt -D INPUT -i "$GF_CONTROL_IF" -j AX53CTRL_IN &&
+    gf_ipt -D FORWARD -i "$GF_CONTROL_IF" -j AX53CTRL_FWD &&
+    gf_ipt -D FORWARD -o "$GF_CONTROL_IF" -j AX53CTRL_FWD &&
+    gf_remove_chain filter INPUT AX53CTRL_IN &&
+    gf_remove_chain filter FORWARD AX53CTRL_FWD &&
+    gf_control_chains_absent
+}
+gf_control_route_available() {
+    local routes
+    routes=$(gf_ip -4 route show table all) || return 1
+    printf '%s\n' "$routes" | awk -v address="$GF_CONTROL_IP" '
+        function n(s,a){split(s,a,".");return (((a[1]*256+a[2])*256+a[3])*256+a[4])}
+        BEGIN{addr=n(address)}
+        $1=="default" {next}
+        {
+            dest=$1
+            if($1 ~ /^(local|broadcast|unreachable|blackhole|prohibit|throw)$/)dest=$2
+            if(dest=="default")next
+            if(dest !~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+(\/[0-9]+)?$/){bad=1;next}
+            split(dest,a,"/");p=(a[2]==""?32:a[2]+0)
+            if(p<0||p>32){bad=1;next}
+            # Detect any overlapping route, including a host route for peer.
+            q=(p>30?30:p)
+            if(int(addr/(2^(32-q)))==int(n(a[1])/(2^(32-q))))bad=1
+        }
+        END{exit bad}'
+}
