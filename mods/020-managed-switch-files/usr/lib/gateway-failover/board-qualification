@@ -1,6 +1,7 @@
 #!/bin/sh
 # Live checks, never a qualification flag or cached expected-state table.
 set -eu
+export PATH=$PATH:/usr/sbin:/sbin:/usr/bin:/bin
 umask 077
 LIB="${GF_LIB_ROOT:-/usr/lib/gateway-failover}"
 DATA="${GF_DATA_ROOT:-/tp_data}/gateway-failover"
@@ -146,8 +147,9 @@ primary_forwarding() {
 health() { control_matches && gf_health_fetch "$KEY" "$GF_PEER_IP"; }
 preflight() {
     local cmd
+    [ "$(id -u)" = 0 ] || return 1
     firmware_matches && gf_managed_profile_matches "${GF_DATA_ROOT:-/tp_data}/managed-switch/config" || return 1
-    for cmd in ip iptables sysctl sha256sum awk stat timeout wget od tr; do command -v "$cmd" >/dev/null || return 1; done
+    for cmd in ip iptables sysctl sha256sum awk ls timeout wget od tr; do command -v "$cmd" >/dev/null || return 1; done
     command -v arping >/dev/null || return 1
     [ -f "$DATA/control.profile" ] && cmp -s "$DATA/board.conf" "$DATA/control.profile" || return 1
     gf_health_key_ok "$KEY" && gf_hmac_selftest && control_matches && native_off || return 1
@@ -285,7 +287,7 @@ case "${1:-}" in
     verify-writers-quiescent) ax53_vendor_quiescent;;
     commission-token)
         # Bind explicit operator commissioning to the exact profile and code.
-        digest=$(sha256sum "$DATA/board.conf" "$DATA/platform.conf"             "$DATA/../managed-switch/config" /etc/partition_config/soft-version             "$LIB/rtl-readback.awk" "$LIB/rtl-getter.awk" "$LIB/rtl-log-delta.awk" "$LIB/rtl-getter-probe" "$LIB/board-qualification"             "$LIB/qualified-platform" "$LIB/rtl8367s.sh" "$LIB/platform-l3.sh"             "$LIB/transition.sh" "$LIB/control-contract.sh" "$LIB/control-profile.sh" "$LIB/health-auth.sh"             "$LIB/rtl-readback" "$LIB/board-adapter" "$LIB/layout.sh" "$LIB/managed-profile.sh" "$LIB/core.sh" "$LIB/vendor-guard.sh" "$LIB/process-lock.sh" /usr/sbin/ax53-failover /usr/sbin/ax53-switch /etc/init.d/gateway-failover /etc/init.d/managed-switch /etc/inittab) || exit 1
+        digest=$(sha256sum "$DATA/board.conf" "$DATA/platform.conf"             "$DATA/../managed-switch/config" /etc/partition_config/soft-version             "$LIB/rtl-readback.awk" "$LIB/rtl-getter.awk" "$LIB/rtl-log-delta.awk" "$LIB/rtl-getter-probe" "$LIB/board-qualification"             "$LIB/qualified-platform" "$LIB/rtl8367s.sh" "$LIB/platform-l3.sh"             "$LIB/transition.sh" "$LIB/control-contract.sh" "$LIB/control-profile.sh" "$LIB/health-auth.sh"             "$LIB/rtl-readback" /usr/lib/managed-switch/rtl-readback /usr/lib/managed-switch/rtl-log.awk "$LIB/board-adapter" "$LIB/layout.sh" "$LIB/managed-profile.sh" "$LIB/core.sh" "$LIB/vendor-guard.sh" "$LIB/process-lock.sh" /usr/sbin/ax53-failover /usr/sbin/ax53-switch /etc/init.d/gateway-failover /etc/init.d/managed-switch /etc/inittab) || exit 1
         printf '%s\n' "$digest" | sha256sum | awk '{print $1}';;
     diagnostics)
         if [ -e "$DATA/control.pending" ]; then echo control_transaction=pending; fi

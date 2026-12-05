@@ -2,6 +2,7 @@
 # AX53 platform dispatcher. Do not guess the format of the proprietary
 # RTL8367S readback or a production DHCP/health configuration.
 set -eu
+export PATH=$PATH:/usr/sbin:/sbin:/usr/bin:/bin
 umask 077
 LIB="${GF_LIB_ROOT:-/usr/lib/gateway-failover}"
 DATA="${GF_DATA_ROOT:-/tp_data}/gateway-failover"

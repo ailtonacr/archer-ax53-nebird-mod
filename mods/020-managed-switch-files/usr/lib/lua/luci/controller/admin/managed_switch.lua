@@ -66,13 +66,35 @@ local function parse_status_output(output)
     local expected = { enabled=true, profile=true, wan_vid=true, lan_vid=true,
         trunk_port=true, access_ports=true, cpu_lan=true, cpu_wan=true,
         config=true, transition=true }
-    local raw, in_driver = {}, false
+    data.linux_vlans, data.linux_bridges, data.linux_links = {}, {}, {}
+    data.driver_readback = "unavailable"
+    local vlan_raw, port_raw, section = {}, {}, "config"
+    local sections = {
+        ["--- rtl8367s/vlan ---"] = "vlan",
+        ["--- rtl8367s/port ---"] = "port",
+        ["--- linux/vlan ---"] = "linux_vlan",
+        ["--- linux/bridge ---"] = "linux_bridge",
+        ["--- linux/link ---"] = "linux_link"
+    }
     for line in tostring(output):gmatch("[^\r\n]+") do
-        if line == "--- rtl8367s/vlan ---" then
-            in_driver = true
-        elseif in_driver then
-            raw[#raw + 1] = line
-        else
+        if sections[line] then
+            section = sections[line]
+        elseif section == "vlan" then
+            vlan_raw[#vlan_raw + 1] = line
+        elseif section == "port" then
+            port_raw[#port_raw + 1] = line
+        elseif section == "linux_vlan" then
+            local iface, vid, parent = line:match("^([%w_.:-]+)|(%d+)|([%w_.:-]+)$")
+            if iface and tonumber(vid)>=1 and tonumber(vid)<=4094 then
+                data.linux_vlans[#data.linux_vlans+1] = {iface=iface,vid=tonumber(vid),parent=parent}
+            end
+        elseif section == "linux_bridge" then
+            local bridge, iface = line:match("^([%w_.:-]+)|([%w_.:-]+)$")
+            if bridge then data.linux_bridges[#data.linux_bridges+1] = {bridge=bridge,iface=iface} end
+        elseif section == "linux_link" then
+            local iface, state = line:match("^([%w_.:-]+)|([%w_]+)$")
+            if iface then data.linux_links[#data.linux_links+1] = {iface=iface,state=state} end
+        elseif section == "config" then
             local key, value = line:match("^([%w_]+)=(.*)$")
             if key and expected[key] then
                 if data[key] ~= nil then return nil, "duplicate status field" end
@@ -109,7 +131,8 @@ local function parse_status_output(output)
     if (data.cpu_lan == 1 and data.lan_vid ~= 2) or (data.cpu_wan == 1 and data.wan_vid ~= 4094) then
         return nil, "invalid CPU VLAN status"
     end
-    data.driver_vlan = table.concat(raw, "\n")
+    data.driver_vlan = table.concat(vlan_raw, "\n")
+    data.driver_port = table.concat(port_raw, "\n")
     return data
 end
 
@@ -223,6 +246,30 @@ local function op_status()
     return reply(status)
 end
 
+local function op_physical()
+    local rc, output = run_cli({"physical-status"})
+    if rc ~= 0 then return error_reply("physical_read_failed", output) end
+    local vlans, ports, seenV, seenP = {}, {}, {}, {}
+    for line in output:gmatch("[^\r\n]+") do
+        local v,m,u = line:match("^vlan|(%d+)|(%d+)|(%d+)$")
+        local p,vid,priority,ptype = line:match("^port|(%d+)|(%d+)|(%d+)|(%d+)$")
+        if v then
+            v,m,u=tonumber(v),tonumber(m),tonumber(u)
+            if v<1 or v>4094 or m>4294967295 or u>4294967295 or seenV[v] then return error_reply("invalid_physical_response") end
+            seenV[v]=true
+            vlans[#vlans+1]={vid=v,members=m,untag=u}
+        elseif p then
+            p,vid,priority,ptype=tonumber(p),tonumber(vid),tonumber(priority),tonumber(ptype)
+            if not (p<=4 or p==16) or vid<1 or vid>4094 or priority>7 or ptype>2 or seenP[p] then return error_reply("invalid_physical_response") end
+            seenP[p]=true
+            ports[#ports+1]={port=p,pvid=vid,priority=priority,ptype=ptype}
+        else return error_reply("invalid_physical_response") end
+    end
+    if #vlans<5 or #vlans>7 or #ports~=6 then return error_reply("incomplete_physical_response") end
+    for v=1,5 do if not seenV[v] then return error_reply("incomplete_physical_response") end end
+    return reply({scope="sampled", correlation="best_effort", ingress="unknown", vlans=vlans, ports=ports})
+end
+
 local function op_save(body)
     local wan_vid, err = uint_value(body, "wan_vid", 1, 4094)
     if not wan_vid then return error_reply("bad_request", err) end
@@ -282,6 +329,7 @@ function dispatch(body)
     local ok, result = pcall(function()
         local operation = request_value(body, "operation") or "status"
         if operation == "status" then return op_status()
+        elseif operation == "physical" then return op_physical()
         elseif operation == "gateway_status" then return op_gateway_status()
         elseif operation == "gateway_auto" then return op_gateway_policy("set-auto")
         elseif operation == "gateway_auto_return_on" then return op_gateway_auto_return("1")

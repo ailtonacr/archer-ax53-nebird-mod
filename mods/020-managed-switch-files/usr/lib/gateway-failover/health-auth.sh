@@ -5,9 +5,13 @@ gf_hex_valid() {
     case "$1" in *[!0-9a-f]*|'') return 1;; esac
 }
 gf_health_key_ok() {
-    local key
+    local key owner
     [ -f "$1" ] && [ ! -L "$1" ] || return 1
-    [ "$(stat -c %a "$1")" = 600 ] || return 1
+    # Runtime service runs as root; unprivileged offline self-test uses
+    # its own private fixture. Always require actual effective ownership.
+    owner=$(id -u) || return 1
+    case "$owner" in ''|*[!0-9]*) return 1;; esac
+    LC_ALL=C ls -nd "$1" 2>/dev/null | awk -v owner="$owner" 'NR==1{ok=($1=="-rw-------"&&$3==owner)} END{exit !(NR==1&&ok)}' || return 1
     key=$(cat "$1") || return 1
     gf_hex_valid "$key" 64 || return 1
     [ "$(awk 'END {print NR}' "$1")" = 1 ]

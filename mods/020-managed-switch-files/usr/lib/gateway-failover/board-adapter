@@ -1,5 +1,6 @@
 #!/bin/sh
 set -eu
+export PATH=$PATH:/usr/sbin:/sbin:/usr/bin:/bin
 LIB="${GF_LIB_ROOT:-/usr/lib/gateway-failover}"
 # The platform implementation is packaged; it refuses to mutate anything
 # without board-specific qualification of readback, ingress, control, and

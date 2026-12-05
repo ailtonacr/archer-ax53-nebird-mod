@@ -41,7 +41,32 @@ with gzip.GzipFile(sys.argv[1], "wb", mtime=0) as gz:
     gz.write(text.encode())
 PY
 
-ROOTFS_DIR="$fake_root" bash -e mods/011-devssh.sh >/dev/null
+ssh-keygen -q -t ecdsa -b 256 -N '' -f "$tmp/test-key"
+if DEVSSH_AUTHORIZED_KEY_FILE= ROOTFS_DIR="$fake_root" bash -e mods/011-devssh.sh >/dev/null 2>&1; then fail "build accepted missing operator key"; fi
+printf 'not a public key\n' > "$tmp/invalid.pub"
+if DEVSSH_AUTHORIZED_KEY_FILE="$tmp/invalid.pub" ROOTFS_DIR="$fake_root" bash -e mods/011-devssh.sh >/dev/null 2>&1; then fail "build accepted invalid key"; fi
+DEVSSH_AUTHORIZED_KEY_FILE="$tmp/test-key.pub" ROOTFS_DIR="$fake_root" bash -e mods/011-devssh.sh >/dev/null
+cmp -s "$tmp/test-key.pub" "$fake_root/etc/dropbear/authorized_keys" || fail "wrong operator key packaged"
+grep -Fq 'HOSTKEY_DIR=/tp_data/devssh' "$fake_root/etc/init.d/devssh" || fail "volatile host identity"
+if grep -q 'stat -c' "$fake_root/etc/init.d/devssh"; then fail "stock BusyBox has no stat"; fi
+# Source init functions without calling start/stop. Fixtures model the native
+# ls -nd format and IP output; no Dropbear process or real interface is changed.
+(
+    . "$fake_root/etc/init.d/devssh"
+    uci(){ echo 192.168.0.1; }
+    ip(){ printf '%s\n' '    inet 172.24.0.2/24 scope global br-lan'; }
+    [ "$(get_lan_ip)" = 172.24.0.2 ] || fail "stale UCI address preferred"
+    lan_is_ready 172.24.0.2 || fail "live LAN not recognized"
+    ls(){ echo 'drwx------ 2 0 0 160 Dec 5 01:00 /tp_data/devssh'; }
+    root_mode /tp_data/devssh drwx------ || fail "root directory rejected"
+    ls(){ echo 'drwx------ 2 1000 1000 160 Dec 5 01:00 /tp_data/devssh'; }
+    if root_mode /tp_data/devssh drwx------; then fail "non-root key dir accepted"; fi
+    ls(){ echo '-rw-r--r-- 1 0 0 100 Dec 5 01:00 /tp_data/devssh/key'; }
+    if root_mode /tp_data/devssh/key -rw-------; then fail "world readable private key accepted"; fi
+)
+
+grep -Eq '^[[:space:]]*-s[[:space:]\\]*$' "$fake_root/etc/init.d/devssh" || fail "password login enabled"
+[ ! -e "$fake_root/tp_data/devssh/ecdsa_host_key" ] || fail "private host key packaged"
 ROOTFS_DIR="$fake_root" bash -e mods/020-managed-switch.sh >/dev/null
 # Guards must be idempotent, including direct vendor hook invocation.
 python3 scripts/patch-gateway-vendor-guards.py "$fake_root"
@@ -57,6 +82,22 @@ done
 
 [ -x "$fake_root/etc/init.d/devssh" ] || fail "devssh not packaged"
 grep -Fq 'HOSTKEY_DIR=/tp_data/devssh' "$fake_root/etc/init.d/devssh" || fail "volatile SSH identity"
+if grep -q 'stat -c' "$fake_root/etc/init.d/devssh"; then fail "stock BusyBox has no stat"; fi
+# Source init functions without calling start/stop. Fixtures model the native
+# ls -nd format and IP output; no Dropbear process or real interface is changed.
+(
+    . "$fake_root/etc/init.d/devssh"
+    uci(){ echo 192.168.0.1; }
+    ip(){ printf '%s\n' '    inet 172.24.0.2/24 scope global br-lan'; }
+    [ "$(get_lan_ip)" = 172.24.0.2 ] || fail "stale UCI address preferred"
+    lan_is_ready 172.24.0.2 || fail "live LAN not recognized"
+    ls(){ echo 'drwx------ 2 0 0 160 Dec 5 01:00 /tp_data/devssh'; }
+    root_mode /tp_data/devssh drwx------ || fail "root directory rejected"
+    ls(){ echo 'drwx------ 2 1000 1000 160 Dec 5 01:00 /tp_data/devssh'; }
+    if root_mode /tp_data/devssh drwx------; then fail "non-root key dir accepted"; fi
+    ls(){ echo '-rw-r--r-- 1 0 0 100 Dec 5 01:00 /tp_data/devssh/key'; }
+    if root_mode /tp_data/devssh/key -rw-------; then fail "world readable private key accepted"; fi
+)
 for f in 20-firewall 20-nat; do
     grep -Fq AX53_SYNC_VENDOR_CALLBACK "$fake_root/etc/hotplug.d/iface/$f" || fail "native callback escaped lease"
 done
@@ -226,4 +267,7 @@ if command -v luac >/dev/null 2>&1; then
     luac -p "$fake_root/usr/lib/lua/luci/controller/admin/managed_switch.lua" || fail "LuCI controller syntax invalid"
 fi
 
+[ -x "$fake_root/usr/lib/managed-switch/rtl-readback" ] || fail "physical reader missing"
+[ -r "$fake_root/usr/lib/managed-switch/rtl-log.awk" ] || fail "physical parser missing"
+python3 scripts/test-rtl-live-parser.py
 echo "OK: managed-switch CLI + stock TP-Link SPA/API contract + native route/nav menu model"

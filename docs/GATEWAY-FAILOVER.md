@@ -121,3 +121,28 @@ Reference: https://github.com/JiaY-shi/rtl83xx/blob/main/src/extphysw.c (tree 42
 - Packaged diagnostic and parsers, included in commissioning digest, and added tests to test-firmware. Four offline suites pass (managed-switch/Lua, failover/L3, control/full-inventory, source-derived getter and log-delta fixtures). Fixtures reproduce source format, not physical observations.
 
 Remaining P0: obtain actual AX53 stock getter output via trusted local access or matching kernel source, identify a reliable full VLAN enumeration and ingress-filter readback, confirm masks/port isolation and ownership, integrate proven live reader into qualification, then provision ASIC control VID and validate cold boot. No live network, firmware build or flash performed. No new GPL archive downloaded in this step; MR80X/ER7212PC remain reference candidates, not verified matching sources.
+
+### 2026-12-05 — stock diagnostic integration and Internet indicator
+
+Real Build 2: root SSH succeeds; qca-ssdk module hash matches the recovery
+reader. VID 2/4094 membership and PVID/ptype getters have been observed on
+hardware. VID1 retains mask 0x3001f, including WAN and access ports; this
+is a risk requiring ingress and traffic tests, not proof of leakage.
+The common custom network lock and native flock serialize UI sampling.
+The production layout verifier deliberately refuses authorization:
+the full VLAN inventory and ingress proof have not been established.
+The stock driver has no readable complete table, stat, timeout or setsid.
+The SSH shell PATH omits /sbin and /usr/sbin; ip/iptables/uci exist.
+Stock-compatible SSH/key packaging and health key ownership checks are
+ported from recovery. Do not deploy this experimental branch as auto.
+
+Internet LED: actual g_wan=0/o_wan=1 while OpenWrt responds, AX53 has no
+default route. Native ledcli WAN0_OFF + WAN1_ON produced green=1/orange=0
+for 5 seconds; WAN1_OFF + WAN0_ON restored the original state. Respect
+GENERAL/NIGHT configuration. Future LED ownership should follow verified
+active-gateway Internet health, not link or ping to the gateway alone.
+No persistent LED change or route addition has been applied.
+
+OpenWrt SSH is still blocked by an unverified host key; Proxmox SSH
+authentication is not available. No control VLAN, fencing, L3 transition,
+automatic return or cold boot test has been performed on the live network.

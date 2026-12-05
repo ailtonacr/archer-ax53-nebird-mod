@@ -54,6 +54,7 @@ firmware: test-md5-fix test-firmware
 		test "$$BUILD_NO" = "$(BUILD_NO)" || { echo "Error: BUILD changed after make parsed it" >&2; exit 1; }; \
 		test -f "$(STOCK)" || { echo "Error: stock image not found: $(STOCK)" >&2; exit 1; }; \
 		test "$(BUILD_WORKSPACE_CONFIRMED)" = 1 || { echo "Use a disposable private checkout; set BUILD_WORKSPACE_CONFIRMED=1 only after verifying it" >&2; exit 1; }; \
+		test -n "$$DEVSSH_AUTHORIZED_KEY_FILE" && test -f "$$DEVSSH_AUTHORIZED_KEY_FILE" || { echo "Operator public key required" >&2; exit 1; }; \
 		test ! -e "$(FIRMWARE_OUTPUT)" && test ! -L "$(FIRMWARE_OUTPUT)" || { echo "Refusing to replace an existing firmware image" >&2; exit 1; }; \
 		mkdir -p "$(dir $(FIRMWARE_OUTPUT))"; \
 		echo "=== Managed Switch Build $$BUILD_NO ==="; \

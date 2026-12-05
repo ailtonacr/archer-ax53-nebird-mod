@@ -18,7 +18,7 @@ gf_control_load() {
         {v[$1]=$2}
         END {
             if(bad || v["control_vid"]!~/^[1-9][0-9]?[0-9]?[0-9]?$/ ||
-                v["control_vid"]+0>4093 || v["control_vid"]+0==2 ||
+                v["control_vid"]+0>4093 || v["control_vid"]+0<=2 ||
                 !ipv4(v["control_ip"]) || !ipv4(v["peer_ip"]) ||
                 !private(v["control_ip"]) || !private(v["peer_ip"]) ||
                 v["control_ip"]==v["peer_ip"] ||

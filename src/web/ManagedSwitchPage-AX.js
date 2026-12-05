@@ -59,7 +59,7 @@ function template() {
 <header><div class="ms-top"><div><h1>Switch / VLAN</h1><div class="ms-muted">Archer AX53 · RTL8367S · Rede</div></div><button class="ms-secondary" data-act="close">Voltar</button></div></header>
 <main>
 <div data-role="toast" class="ms-toast"></div>
-<div class="ms-warn"><strong>Salvar não altera o switch.</strong> O RTL8367S só é reprogramado ao clicar em <strong>Aplicar agora</strong>. No primeiro cutover, mantenha acesso por Wi-Fi ou por uma porta access. Não use o perfil gerenciado simultaneamente com IPTV/VLAN customizado da TP-Link.</div>
+<div class="ms-warn"><strong>Salvar não altera o switch.</strong> <strong>Aplicar agora</strong> reprograma o RTL8367S; o perfil ativo também pode ser reaplicado no boot ou hotplug. No primeiro cutover, mantenha acesso por Wi-Fi ou por uma porta access. Não use o perfil gerenciado simultaneamente com IPTV/VLAN customizado da TP-Link.</div>
 <div class="ms-card"><h2 style="font-size:17px;margin-top:0">Modo de operação</h2><div data-role="gateway-state" class="ms-small">Consultando política…</div><div class="ms-actions"><button type="button" class="ms-secondary" data-act="mode-stock">Roteador stock</button><button type="button" class="ms-primary" data-act="mode-managed">Switch gerenciado</button><button type="button" class="ms-warning" data-act="mode-auto" disabled>Failover automático</button></div><div class="ms-actions"><button type="button" class="ms-secondary" data-act="observe">Configurar observação</button><button type="button" class="ms-secondary" data-act="observe-off">Desativar monitor</button><button type="button" class="ms-secondary" data-act="auto-return">Retorno automático</button><button type="button" class="ms-secondary" data-act="manual-return">Retornar ao OpenWrt</button></div><p class="ms-small">Modo stock restaura apenas o layout L2; desative a observação antes de restaurar e confirme DHCP, gateway e NAT pelos menus nativos. Observação configura a política e solicita a inicialização do serviço; confirme o estado e a última amostra. A alternância automática exige plataforma homologada.</p></div><div class="ms-grid"><section>
 <div class="ms-card"><div style="display:flex;justify-content:space-between;align-items:center;gap:10px"><h2 style="margin:0;font-size:17px">Perfil gerenciado</h2><span data-role="badge" class="ms-badge ms-off">Carregando…</span></div>
 <form data-role="form" style="margin-top:16px"><div class="ms-fields">
@@ -70,8 +70,8 @@ function template() {
 <div class="ms-advanced"><label><input data-f="cpuLan" type="checkbox"> CPU na VLAN LAN <span class="ms-small">(mantém eth1.2 / br-lan / Wi-Fi; exige VLAN LAN 2)</span></label><label><input data-f="cpuWan" type="checkbox"> CPU na VLAN WAN <span class="ms-small">(normalmente desligado; exige VLAN WAN 4094)</span></label></div>
 <div data-role="locked" class="ms-locked">O perfil está ativo. Desabilite/restaure stock antes de editar para evitar divergência entre estado persistente e tabela L2.</div>
 <div class="ms-actions"><button class="ms-primary" type="submit" data-act="save">Salvar configuração</button><button class="ms-warning" type="button" data-act="apply">Aplicar agora</button><button class="ms-danger" type="button" data-act="rollback">Rollback stock</button><button class="ms-secondary" type="button" data-act="refresh">Atualizar estado</button></div></form></div>
-<div class="ms-card"><h2 style="font-size:17px;margin-top:0">Topologia resultante</h2><table><thead><tr><th>Porta</th><th>Modo</th><th>Untagged/PVID</th><th>Tagged</th></tr></thead><tbody data-role="topology"></tbody></table></div>
-</section><aside><div class="ms-card"><h2 style="font-size:17px;margin-top:0">Estado persistente</h2><div data-role="summary" class="ms-small">Carregando…</div></div><div class="ms-card"><h2 style="font-size:17px;margin-top:0">Tabela VLAN ativa</h2><pre data-role="driver">Carregando…</pre></div></aside></div></main>`;
+<div class="ms-card"><h2 style="font-size:17px;margin-top:0">Topologia prevista pelo perfil</h2><table><thead><tr><th>Porta</th><th>Modo</th><th>Untagged/PVID</th><th>Tagged</th></tr></thead><tbody data-role="topology"></tbody></table></div>
+</section><aside><div class="ms-card"><h2 style="font-size:17px;margin-top:0">Estado persistente</h2><div data-role="summary" class="ms-small">Carregando…</div></div><div class="ms-card"><h2 style="font-size:17px;margin-top:0">Rede observada no Linux</h2><p class="ms-small">VLANs e bridges realmente presentes no kernel. Não comprova a tabela física do RTL8367S.</p><table><thead><tr><th>Interface</th><th>VID</th><th>Parent</th></tr></thead><tbody data-role="linux-vlans"></tbody></table><h3 style="font-size:14px">Bridges</h3><table><thead><tr><th>Bridge</th><th>Membro</th><th>Link</th></tr></thead><tbody data-role="linux-bridges"></tbody></table><h3 style="font-size:14px">Interfaces</h3><table><thead><tr><th>Interface</th><th>Estado</th></tr></thead><tbody data-role="linux-links"></tbody></table></div><div class="ms-card"><h2 style="font-size:17px;margin-top:0">Leitura física RTL8367S</h2><p data-role="driver-note" class="ms-small">Consulta sob demanda, amostra parcial; não é uma prova de isolamento.</p><button class="ms-secondary" type="button" data-act="physical">Consultar ASIC</button><div data-role="physical-result"></div><pre data-role="driver" hidden></pre></div></aside></div></main>`;
 }
 
 export function openManagedSwitch() {
@@ -121,9 +121,11 @@ export function openManagedSwitch() {
     const policyBlocked = !gateway || ["auto","lab"].includes(gateway.mode) || !["none","stable:NORMAL"].includes(gateway.journal);
     [f.wan,f.lan,f.trunk,f.cpuLan,f.cpuWan].forEach(el => el.disabled = busy || on || blocked || policyBlocked);
     qa('[data-role="ports"] input').forEach(el => el.disabled = busy || on || blocked || policyBlocked || el.value === f.trunk.value);
+    q('[data-act="physical"]').disabled = busy || !state || pending();
+    q('[data-act="refresh"]').disabled = busy;
     q('[data-act="save"]').disabled = busy || on || blocked || policyBlocked || !changed;
-    q('[data-act="apply"]').disabled = busy || blocked || changed;
-    q('[data-act="rollback"]').disabled = busy || !state;
+    q('[data-act="apply"]').disabled = busy || blocked || changed || policyBlocked;
+    q('[data-act="rollback"]').disabled = busy || !state || policyBlocked || gateway.mode === "observe";
     q('[data-role="locked"]').className = "ms-locked" + (on ? " show" : "");
 
     q('[data-act="mode-stock"]').disabled = busy || !state || policyBlocked || gateway.mode === "observe";
@@ -173,14 +175,63 @@ export function openManagedSwitch() {
     if(f.cpuWan.checked&&wan!==4094)return "Com CPU na WAN habilitada, a VLAN WAN deve permanecer 4094";
     return "";
   }
+  function clearPhysical() {
+    q('[data-role="physical-result"]').textContent="";
+    q('[data-role="driver-note"]').textContent="Consulta sob demanda, amostra parcial; não é uma prova de isolamento.";
+  }
+  async function readPhysical() {
+    if(busy||!state)return;
+    busy=true;syncControls();clearPhysical();
+    const target=q('[data-role="physical-result"]');
+    target.textContent="Consultando RTL8367S…";
+    try {
+      const r=unwrap(await req("physical"));
+      if(!r||r.scope!=="sampled"||!Array.isArray(r.vlans)||!Array.isArray(r.ports))throw new Error("Leitura física incompleta ou indisponível.");
+      target.textContent="";
+      const portName=p=>p===0?"WAN":p>=1&&p<=4?"LAN"+p:p===16?"CPU 16":"Porta "+p;
+      const names=mask=>Array.from({length:32},(_,p)=>p).filter(p=>Math.floor(mask/2**p)%2>=1).map(portName).join(", ")||"—";
+      const table=(head,rows)=>{
+        const t=document.createElement("table"), h=document.createElement("thead"), hr=document.createElement("tr"), b=document.createElement("tbody");
+        for(const v of head){const c=document.createElement("th");c.textContent=v;hr.appendChild(c);}
+        h.appendChild(hr);t.appendChild(h);
+        for(const row of rows){const tr=document.createElement("tr");for(const v of row){const c=document.createElement("td");c.textContent=String(v);tr.appendChild(c);}b.appendChild(tr);}
+        t.appendChild(b);target.appendChild(t);
+      };
+      table(["VID","Membros","Untagged"],r.vlans.map(x=>[x.vid,names(x.members),names(x.untag)]));
+      table(["Porta","PVID","Prioridade","Tipo bruto"],r.ports.map(x=>[portName(x.port),x.pvid,x.priority,x.ptype]));
+      const shared=r.vlans.filter(x=>x.members%2>=1 && Array.from({length:4},(_,p)=>p+1).some(p=>Math.floor(x.members/2**p)%2>=1 && p!==Number(state.trunk_port)));
+      const warning=document.createElement("p");warning.className="ms-small";
+      warning.textContent=shared.length?"Atenção: WAN e portas LAN não-trunk compartilham VID(s) "+shared.map(x=>x.vid).join(", ")+". Investigar isolamento; não comprova vazamento.":"Nenhuma WAN/LAN access compartilhada nos VIDs consultados.";
+      target.appendChild(warning);
+      q('[data-role="driver-note"]').textContent="Amostra física lida duas vezes sob a trava do switch. Correlação pelo log: melhor esforço; filtro de ingresso e inventário completo ainda desconhecidos.";
+    } catch(e){target.textContent="Leitura física indisponível: "+errMsg(e);}
+    finally{busy=false;syncControls();}
+  }
   function fill(value) {
     const d=unwrap(value);
     if(!d || d.wan_vid===undefined || d.lan_vid===undefined || d.trunk_port===undefined || !["idle","pending","deferred"].includes(d.transition)) throw new Error("Resposta de status incompleta do roteador.");
-    state=d; f.wan.value=d.wan_vid; f.lan.value=d.lan_vid; currentTrunk=String(d.trunk_port); f.trunk.value=currentTrunk;
+    clearPhysical(); state=d; f.wan.value=d.wan_vid; f.lan.value=d.lan_vid; currentTrunk=String(d.trunk_port); f.trunk.value=currentTrunk;
     draftAccess=new Set(String(d.access_ports||"").split(/\s+/).filter(Boolean)); draftAccess.delete(currentTrunk);
     f.cpuLan.checked=Number(d.cpu_lan)===1; f.cpuWan.checked=Number(d.cpu_wan)===1;
     q('[data-role="summary"]').textContent="Perfil: "+(d.profile||"—")+"\nConfig: "+(d.config||"—")+"\nTrunk: LAN"+d.trunk_port+"\nAccess: "+(d.access_ports||"—")+"\nCPU LAN: "+(Number(d.cpu_lan)===1?"sim":"não")+"\nCPU WAN: "+(Number(d.cpu_wan)===1?"sim":"não");
-    q('[data-role="driver"]').textContent=d.driver_vlan||"Tabela não disponível";
+    const array = value => Array.isArray(value) ? value : [];
+    const links = array(d.linux_links);
+    const states = new Map(links.map(x=>[x.iface,x.state]));
+    function rows(role, values, cols) {
+      const body=q('[data-role="'+role+'"]'); body.textContent="";
+      for (const valuesRow of values) {
+        const tr=document.createElement("tr");
+        for (const value of valuesRow) { const td=document.createElement("td"); td.textContent=String(value??"—"); tr.appendChild(td); }
+        body.appendChild(tr);
+      }
+      if(!values.length){const tr=document.createElement("tr");const td=document.createElement("td");td.colSpan=cols;td.textContent="Sem dados disponíveis";tr.appendChild(td);body.appendChild(tr);}
+    }
+    rows("linux-vlans",array(d.linux_vlans).map(x=>[x.iface,x.vid,x.parent]),3);
+    rows("linux-bridges",array(d.linux_bridges).map(x=>[x.bridge,x.iface,states.get(x.iface)]),3);
+    rows("linux-links",links.map(x=>[x.iface,x.state]),2);
+    const raw=[d.driver_vlan&&"VLAN:\n"+d.driver_vlan,d.driver_port&&"Portas:\n"+d.driver_port].filter(Boolean).join("\n\n");
+    q('[data-role="driver"]').textContent=raw;
+    q('[data-role="driver"]').hidden=!raw;
     renderPorts();
   }
   async function readGateway(operation="gateway_status") {
@@ -199,7 +250,7 @@ export function openManagedSwitch() {
   }
   async function gatewayPolicy(operation) {
     if (busy) return;
-    busy=true;syncControls();
+    clearPhysical();busy=true;syncControls();
     try {
       await readGateway(operation);
       if (operation==="gateway_manual_return" && gateway && gateway.journal==="stable:FAILOVER")
@@ -211,14 +262,14 @@ export function openManagedSwitch() {
   }
   async function refresh() {
     if (busy) return;
-    busy=true;syncControls();
+    clearPhysical();busy=true;syncControls();
     try { fill(await req("status")); await readGateway(); }
     catch(e){ state=null; toast(errMsg(e),false); }
     finally { busy=false;syncControls(); }
   }
   async function action(operation, payload, success) {
     if (busy) return false;
-    busy=true;syncControls();
+    clearPhysical();busy=true;syncControls();
     try { fill(await req(operation,payload)); await readGateway(); toast(success,true); return true; }
     catch(e){ state=null; toast(errMsg(e),false); return false; }
     finally { busy=false;syncControls(); }
@@ -226,6 +277,7 @@ export function openManagedSwitch() {
 
   q('[data-act="close"]').onclick=close;
   q('[data-act="refresh"]').onclick=refresh;
+  q('[data-act="physical"]').onclick=readPhysical;
   f.trunk.onchange=()=>{const next=f.trunk.value;if(currentTrunk&&currentTrunk!==next)draftAccess.add(currentTrunk);draftAccess.delete(next);currentTrunk=next;renderPorts()};
   [f.wan,f.lan,f.cpuLan,f.cpuWan].forEach(el=>el.oninput=()=>{renderTopology();syncControls()});
   q('[data-role="form"]').onsubmit=e=>{e.preventDefault();if(!gateway || ["auto","lab"].includes(gateway.mode) || !["none","stable:NORMAL"].includes(gateway.journal) || pending())return toast("Política bloqueia edição.",false);if(enabled())return toast("Desabilite/restaure stock antes de editar.",false);const error=validate();if(error)return toast(error,false);action("save",draft(),"Configuração salva; switch físico não foi alterado.")};

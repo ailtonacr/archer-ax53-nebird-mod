@@ -2,6 +2,7 @@
 # Gateway failover policy runner. Hardware operations are delegated to an
 # explicitly qualified board adapter; never infer qualification from ping.
 set -eu
+export PATH=$PATH:/usr/sbin:/sbin:/usr/bin:/bin
 umask 077
 ETC=${GF_ETC_ROOT:-/etc}
 DATA=${GF_DATA_ROOT:-/tp_data}
@@ -116,7 +117,7 @@ freeze_writers() {
     trap 'rm -f "$ARM"; gf_lock_release "$LOCK" || :' EXIT
     trap 'exit 1' HUP INT TERM PIPE
     n=0
-    until writers_quiescent "\${1:-qualification}"; do
+    until writers_quiescent "${1:-qualification}"; do
         [ "$n" -lt 4 ] || die "vendor writers not quiescent or qualification unavailable"
         n=$((n+1)); sleep 1
     done
@@ -538,7 +539,7 @@ case "${1:-}" in
         gf_managed_profile_matches "$DATA/managed-switch/config" || die "managed switch profile required for diagnostic writer leases"
         freeze_writers diagnostic
         # Candidate diagnostics only. Never writes the receipt or policy.
-        timeout -k 2 90 "$LIB/rtl-getter-probe" "$3" "$4"
+        "$LIB/rtl-getter-probe" "$3" "$4"
         ;;
     diagnostics)
         # Read only; no config creation or secret disclosure.
