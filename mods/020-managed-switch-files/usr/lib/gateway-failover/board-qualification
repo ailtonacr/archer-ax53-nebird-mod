@@ -5,6 +5,7 @@ umask 077
 LIB="${GF_LIB_ROOT:-/usr/lib/gateway-failover}"
 DATA="${GF_DATA_ROOT:-/tp_data}/gateway-failover"
 . "$LIB/control-profile.sh"
+. "$LIB/control-contract.sh"
 . "$LIB/health-auth.sh"
 . "$LIB/platform-l3.sh"
 . "$LIB/process-lock.sh"
@@ -27,7 +28,9 @@ control_matches() {
     printf '%s\n' "$link" | grep -Eq "vlan .*id $GF_CONTROL_VID([[:space:]]|$)" || return 1
     [ -r "/sys/class/net/$GF_CONTROL_IF/iflink" ] &&
         [ "$(cat "/sys/class/net/$GF_CONTROL_IF/iflink")" = "$(cat /sys/class/net/eth1/ifindex)" ] || return 1
-    gf_has_addr "$GF_CONTROL_IF" "$GF_CONTROL_IP/30" || return 1
+    gf_control_addresses_verify && gf_control_firewall_verify || return 1
+    # Read only; unsupported IPv6 configuration is not a qualified link.
+    [ "$(sysctl -n "net/ipv6/conf/$GF_CONTROL_IF/disable_ipv6" 2>/dev/null)" = 1 ] || return 1
     [ ! -e "/sys/class/net/$GF_CONTROL_IF/master" ] || return 1
     route=$(ip -4 route get "$GF_PEER_IP" from "$GF_CONTROL_IP") || return 1
     printf '%s\n' "$route" | awk -v i="$GF_CONTROL_IF" -v p="$GF_PEER_IP" '
@@ -119,13 +122,17 @@ health() { control_matches && gf_health_fetch "$KEY" "$GF_PEER_IP"; }
 preflight() {
     local cmd
     firmware_matches && gf_managed_profile_matches "${GF_DATA_ROOT:-/tp_data}/managed-switch/config" || return 1
-    for cmd in ip iptables sha256sum awk stat timeout wget od tr; do command -v "$cmd" >/dev/null || return 1; done
+    for cmd in ip iptables sysctl sha256sum awk stat timeout wget od tr; do command -v "$cmd" >/dev/null || return 1; done
     [ -z "$GF_LEGACY_DNS" ] || command -v arping >/dev/null || return 1
     gf_health_key_ok "$KEY" && gf_hmac_selftest && control_matches && native_off || return 1
-    layout_matches primary || layout_matches fenced || layout_matches fallback || layout_matches wan-test
+    if layout_matches primary || layout_matches fenced || layout_matches fallback || layout_matches wan-test; then return 0; fi
+    # Recognized intermediate layouts are admitted only for pending recovery.
+    [ -f "$DATA/journal" ] && grep -Eq '^pending:(takeover|return)$' "$DATA/journal" &&
+        { layout_matches wan-fenced || layout_matches lan-fenced || layout_matches wan-test-pvid; }
 }
 case "${1:-}" in
     preflight) preflight;;
+    control-plan) gf_control_manifest;;
     control-vid) printf '%s\n' "$GF_CONTROL_VID";;
     verify-control) [ "$#" -eq 2 ] && [ "$2" = "$GF_CONTROL_VID" ] && control_matches;;
     verify-layout) [ "$#" -eq 3 ] && [ "$3" = "$GF_CONTROL_VID" ] && layout_matches "$2";;
@@ -163,10 +170,10 @@ case "${1:-}" in
     verify-writers-quiescent) ax53_vendor_quiescent;;
     commission-token)
         # Bind explicit operator commissioning to the exact profile and code.
-        digest=$(sha256sum "$DATA/board.conf" "$DATA/platform.conf"             "$DATA/../managed-switch/config" /etc/partition_config/soft-version             "$LIB/rtl-readback.awk" "$LIB/board-qualification"             "$LIB/qualified-platform" "$LIB/rtl8367s.sh" "$LIB/platform-l3.sh"             "$LIB/transition.sh" "$LIB/control-profile.sh" "$LIB/health-auth.sh"             "$LIB/vendor-guard.sh" "$LIB/process-lock.sh") || exit 1
+        digest=$(sha256sum "$DATA/board.conf" "$DATA/platform.conf"             "$DATA/../managed-switch/config" /etc/partition_config/soft-version             "$LIB/rtl-readback.awk" "$LIB/board-qualification"             "$LIB/qualified-platform" "$LIB/rtl8367s.sh" "$LIB/platform-l3.sh"             "$LIB/transition.sh" "$LIB/control-contract.sh" "$LIB/control-profile.sh" "$LIB/health-auth.sh"             "$LIB/rtl-readback" "$LIB/board-adapter" "$LIB/layout.sh" "$LIB/managed-profile.sh" "$LIB/core.sh" "$LIB/vendor-guard.sh" "$LIB/process-lock.sh" /usr/sbin/ax53-failover /usr/sbin/ax53-switch /etc/init.d/gateway-failover /etc/init.d/managed-switch /etc/inittab) || exit 1
         printf '%s\n' "$digest" | sha256sum | awk '{print $1}';;
     diagnostics)
-        for m in primary fenced fallback wan-test; do
+        for m in primary fenced fallback wan-test wan-fenced lan-fenced wan-test-pvid; do
             if layout_matches "$m"; then printf 'layout=%s\n' "$m"; fi
         done
         if native_off; then echo native_services=off; else echo native_services=unverified; fi

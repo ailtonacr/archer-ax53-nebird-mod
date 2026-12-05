@@ -11,6 +11,7 @@ platform() {
     "$PLATFORM" "$@"
 }
 case "${1:-}" in
+    control-plan) platform control-plan; exit $?;;
     plan)
         [ "$#" -eq 3 ] || exit 2
         gf_layout "$2" "$3"; exit $?;;

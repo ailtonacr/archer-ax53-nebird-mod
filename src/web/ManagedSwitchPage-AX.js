@@ -118,7 +118,7 @@ export function openManagedSwitch() {
   function pending() { return !!state && state.transition === "pending"; }
   function syncControls() {
     const on = enabled(), changed = dirty(), blocked = !state || pending();
-    const policyBlocked = !gateway || gateway.mode === "auto" || !["none","stable:NORMAL"].includes(gateway.journal);
+    const policyBlocked = !gateway || ["auto","lab"].includes(gateway.mode) || !["none","stable:NORMAL"].includes(gateway.journal);
     [f.wan,f.lan,f.trunk,f.cpuLan,f.cpuWan].forEach(el => el.disabled = busy || on || blocked || policyBlocked);
     qa('[data-role="ports"] input').forEach(el => el.disabled = busy || on || blocked || policyBlocked || el.value === f.trunk.value);
     q('[data-act="save"]').disabled = busy || on || blocked || policyBlocked || !changed;
@@ -130,7 +130,7 @@ export function openManagedSwitch() {
     q('[data-act="mode-managed"]').disabled = busy || blocked || changed || policyBlocked;
     q('[data-act="observe"]').disabled = busy || blocked || !on || policyBlocked || (gateway.mode === "observe" && gateway.running==="yes");
     q('[data-act="mode-auto"]').disabled = busy || blocked || !on || !gateway || gateway.adapter !== "qualified" || gateway.commissioned !== "yes" || !["none","stable:NORMAL"].includes(gateway.journal) || (gateway.mode === "auto" && gateway.running === "yes");
-    q('[data-act="observe-off"]').disabled = busy || !gateway || !["observe","auto"].includes(gateway.mode) || !["none","stable:NORMAL"].includes(gateway.journal);
+    q('[data-act="observe-off"]').disabled = busy || !gateway || !["observe","lab","auto"].includes(gateway.mode) || !["none","stable:NORMAL"].includes(gateway.journal);
     q('[data-act="auto-return"]').disabled = busy || !gateway || gateway.mode !== "auto" || gateway.commissioned !== "yes" || !["stable:NORMAL","stable:FAILOVER"].includes(gateway.journal);
     q('[data-act="auto-return"]').textContent = gateway && gateway.auto_return==="1" ? "Desativar retorno automático" : "Ativar retorno automático";
     q('[data-act="manual-return"]').disabled = busy || !gateway || gateway.mode !== "auto" || gateway.phase !== "RECOVERY" || gateway.journal !== "stable:FAILOVER";
@@ -188,7 +188,7 @@ export function openManagedSwitch() {
     const el=q('[data-role="gateway-state"]');
     try {
       const data=unwrap(await req(operation));
-      if (!data || !["disabled","observe","auto"].includes(data.mode) || !data.phase) throw new Error("Política indisponível");
+      if (!data || !["disabled","observe","lab","auto"].includes(data.mode) || !data.phase) throw new Error("Política indisponível");
       gateway=data;
       el.textContent="Política: "+data.mode+" | Estado registrado: "+data.phase+" | Adaptador: "+data.adapter+
         " | Monitor: "+(data.running==="yes"?"em execução":"parado/não confirmado")+" | Amostra: "+data.freshness+" | Homologação: "+data.commissioned+" | Journal: "+data.journal;
@@ -228,7 +228,7 @@ export function openManagedSwitch() {
   q('[data-act="refresh"]').onclick=refresh;
   f.trunk.onchange=()=>{const next=f.trunk.value;if(currentTrunk&&currentTrunk!==next)draftAccess.add(currentTrunk);draftAccess.delete(next);currentTrunk=next;renderPorts()};
   [f.wan,f.lan,f.cpuLan,f.cpuWan].forEach(el=>el.oninput=()=>{renderTopology();syncControls()});
-  q('[data-role="form"]').onsubmit=e=>{e.preventDefault();if(!gateway || gateway.mode==="auto" || !["none","stable:NORMAL"].includes(gateway.journal) || pending())return toast("Política bloqueia edição.",false);if(enabled())return toast("Desabilite/restaure stock antes de editar.",false);const error=validate();if(error)return toast(error,false);action("save",draft(),"Configuração salva; switch físico não foi alterado.")};
+  q('[data-role="form"]').onsubmit=e=>{e.preventDefault();if(!gateway || ["auto","lab"].includes(gateway.mode) || !["none","stable:NORMAL"].includes(gateway.journal) || pending())return toast("Política bloqueia edição.",false);if(enabled())return toast("Desabilite/restaure stock antes de editar.",false);const error=validate();if(error)return toast(error,false);action("save",draft(),"Configuração salva; switch físico não foi alterado.")};
   q('[data-act="apply"]').onclick=async()=>{if(!state)return;if(dirty())return toast("Salve as alterações antes de aplicar.",false);if(!confirm("Isso reprograma o RTL8367S imediatamente. Confirme que o Proxmox está preparado, IPTV/VLAN custom está desabilitado e sua sessão não está na porta trunk. Aplicar agora?"))return;await action("apply",{},"Aplicação solicitada; confira a tabela VLAN física.")};
   q('[data-act="rollback"]').onclick=()=>{if(confirm("Executar rollback para o pipeline/layout stock e desabilitar o perfil gerenciado?"))action("rollback",{},"Rollback solicitado; perfil gerenciado desabilitado.")};
   q('[data-act="mode-stock"]').onclick=()=>q('[data-act="rollback"]').click();

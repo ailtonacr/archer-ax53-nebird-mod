@@ -426,12 +426,15 @@ gf_l3_verify() {
     gf_routing_verify &&
     gf_dns_config_matches && gf_l3_dns_running
 }
-gf_l3_off() {
+gf_l3_addresses_services_off() {
     gf_no_addr "$GF_LAN" "$GF_GW/24" &&
     gf_no_addr "$GF_WAN" "$GF_WAN_IP/24" && gf_legacy_off &&
     [ "$(gf_forwarding_get)" = 0 ] &&
     [ ! -e "$GF_RUN/dnsmasq.pid" ] && [ ! -e "$GF_RUN/dnsmasq.identity" ] &&
-    gf_routing_off &&
+    gf_routing_off
+}
+gf_l3_off() {
+    gf_l3_addresses_services_off &&
     gf_ipt -S INPUT >/dev/null && gf_ipt -S FORWARD >/dev/null &&
     gf_ipt -t nat -S POSTROUTING >/dev/null &&
     gf_chain_absent filter AX53GF_IN &&

@@ -41,6 +41,14 @@ mkdir -p "$GF_DATA_ROOT/managed-switch"
 printf 'enabled=1\n' > "$GF_DATA_ROOT/managed-switch/config"
 sh "$CLI" set-observe
 sh "$CLI" status | grep -qx 'mode=observe'
+# A request is not evidence of a running supervisor. This test never launches
+# a real PID1 service; verify policy and request lifecycle only.
+sh "$CLI" request-monitor observe
+grep -qx observe "$GF_RUN_ROOT/gateway-failover.monitor-request"
+sh "$CLI" status | grep -qx running=no
+sh "$CLI" stop-monitor
+[ ! -e "$GF_RUN_ROOT/gateway-failover.monitor-request" ]
+if sh "$CLI" supervise; then exit 1; fi
 touch "$GF_DATA_ROOT/managed-switch/transition.pending"
 sh "$CLI" set-disabled
 [ -f "$GF_DATA_ROOT/managed-switch/transition.pending" ]
@@ -69,6 +77,19 @@ sed 's/mode=auto/mode=disabled/' "$GF_DATA_ROOT/gateway-failover/config" > "$tmp
 mv "$tmp/c" "$GF_DATA_ROOT/gateway-failover/config"
 echo healthy > "$GF_DATA_ROOT/probe"
 if sh "$CLI" set-auto; then exit 1; fi
+if sh "$CLI" authorize-auto --validated-local-lab; then exit 1; fi
+sh "$CLI" set-lab --confirmed-local-lab
+if sh "$CLI" authorize-auto --validated-local-lab; then exit 1; fi
+echo down > "$GF_DATA_ROOT/probe"
+for n in 1 2 3 4 5 6 7; do tick; done
+grep -qx stable:NORMAL "$GF_DATA_ROOT/gateway-failover/journal"
+sh "$CLI" manual-takeover --confirmed-local-lab
+grep -qx stable:FAILOVER "$GF_DATA_ROOT/gateway-failover/journal"
+if sh "$CLI" set-disabled; then exit 1; fi
+echo healthy > "$GF_DATA_ROOT/probe"
+if sh "$CLI" manual-return; then exit 1; fi
+sh "$CLI" manual-return --confirmed-local-lab
+grep -qx stable:NORMAL "$GF_DATA_ROOT/gateway-failover/journal"
 sh "$CLI" authorize-auto --validated-local-lab
 sh "$CLI" set-auto
 sh "$CLI" status | grep -qx 'commissioned=yes'

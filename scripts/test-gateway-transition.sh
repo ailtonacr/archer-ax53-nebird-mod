@@ -20,9 +20,9 @@ local-services-off
 snapshot-profile
 fence-primary
 verify-fenced
+prepare-firewall
 enable-local-wan
 verify-fenced
-prepare-firewall
 claim-gateway
 start-routing
 start-dns-dhcp
@@ -58,8 +58,8 @@ for direction in takeover return; do
 close-primary-wan-test
 verify-isolated-layout
 local-services-off
-restore-local-wan
 restore-firewall
+restore-local-wan
 restore-gateway
 restore-routing
 restore-dns-dhcp
@@ -69,8 +69,8 @@ verify-local-gateway"; fi
 refence-primary
 verify-isolated-layout
 local-services-off
-restore-local-wan
 restore-firewall
+restore-local-wan
 restore-gateway
 restore-routing
 restore-dns-dhcp
@@ -80,7 +80,8 @@ verify-local-gateway"; fi
     done
 done
 unset FAIL_STEP
-recovery='close-wan-test-if-open
+recovery='normalize-fence
+close-wan-test-if-open
 verify-fenced
 recover-l3
 recover-local-wan
@@ -107,8 +108,8 @@ for direction in recover_isolated recover_primary; do
 close-primary-wan-test
 verify-isolated-layout
 local-services-off
-restore-local-wan
 restore-firewall
+restore-local-wan
 restore-gateway
 restore-routing
 restore-dns-dhcp
@@ -118,8 +119,8 @@ verify-local-gateway"; fi
 refence-primary
 verify-isolated-layout
 local-services-off
-restore-local-wan
 restore-firewall
+restore-local-wan
 restore-gateway
 restore-routing
 restore-dns-dhcp
@@ -161,7 +162,9 @@ rtl_verify() { printf 'verify %s %s\n' "$@" >> "$tmp/log"; }
 : > "$tmp/log"; rtl_fence 99
 expect 'verify primary 99
 vlan set 4094 1 1
+verify wan-fenced 99
 vlan set 2 65564 28
+verify lan-fenced 99
 port pvid set 1 99 0
 verify fenced 99'
 : > "$tmp/log"; rtl_enable_local_wan 99
@@ -175,6 +178,7 @@ verify fenced 99'
 : > "$tmp/log"; rtl_reconnect 99
 expect 'verify wan-test 99
 port pvid set 1 2 0
+verify wan-test-pvid 99
 vlan set 2 65566 28
 verify primary 99'
 : > "$tmp/log"; rtl_open_wan_test 99
@@ -186,6 +190,26 @@ expect 'verify wan-test 99
 vlan set 4094 1 1
 verify fenced 99'
 : > "$tmp/log"; if rtl_fence 2; then exit 1; fi
+[ ! -s "$tmp/log" ]
+# Stateful mock: known intermediate layouts converge to fenced;
+# unknown state makes no writes.
+rtl_verify() { [ "$1" = "$mock_layout" ]; }
+rtl_write() {
+    printf '%s\n' "$*" >> "$tmp/log"
+    case "$mock_layout:$*" in
+        'wan-fenced:vlan set 2 65564 28'|'wan-test-pvid:vlan set 4094 1 1') mock_layout=lan-fenced;;
+        'lan-fenced:port pvid set 1 99 0') mock_layout=fenced;;
+        *) return 1;;
+    esac
+}
+for initial in wan-fenced lan-fenced wan-test-pvid fenced; do
+    mock_layout=$initial
+    : > "$tmp/log"
+    rtl_normalize_fence 99
+    [ "$mock_layout" = fenced ]
+done
+mock_layout=unknown; : > "$tmp/log"
+if rtl_normalize_fence 99; then exit 1; fi
 [ ! -s "$tmp/log" ]
 # Data-only L3 profile validation, using documentation-only test addresses.
 . "$LIB/platform-l3.sh"

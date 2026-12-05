@@ -7,9 +7,9 @@ gf_takeover() {
     platform snapshot-profile || return 1
     platform fence-primary || return 1
     platform verify-fenced || return 1
+    platform prepare-firewall || return 1
     platform enable-local-wan || return 1
     platform verify-fenced || return 1
-    platform prepare-firewall || return 1
     platform claim-gateway || return 1
     platform start-routing || return 1
     platform start-dns-dhcp || return 1
@@ -36,6 +36,7 @@ gf_verify_return() {
 # Explicit recovery, not automatic retry. Requires already verified fencing
 # and independent ownership of every candidate resource being removed.
 gf_recover_isolated() {
+    platform normalize-fence || return 1
     platform close-wan-test-if-open || return 1
     platform verify-fenced || return 1
     platform recover-l3 || return 1
@@ -73,8 +74,8 @@ gf_finish_return() {
 gf_restore_fallback() {
     platform verify-isolated-layout || return 1
     platform local-services-off || return 1
-    platform restore-local-wan || return 1
     platform restore-firewall || return 1
+    platform restore-local-wan || return 1
     platform restore-gateway || return 1
     platform restore-routing || return 1
     platform restore-dns-dhcp || return 1

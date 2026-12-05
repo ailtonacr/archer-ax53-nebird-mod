@@ -314,3 +314,7 @@ Auto controls, policy-pinned runner, authenticated OpenWrt control peer, commiss
 ### Correções pós-auditoria — 2026-12-05
 
 Validação integral de regras e rotas de fallback; retorno compensatório quando WAN ou teste LAN do primário falha, com registro estável FAILOVER somente após nova verificação. DNS legado .53 opcional, desativado por padrão; exige isolamento e teste de ARP/DNS. Watchdog mantém execução com backoff em erro, mas ainda falta supervisão de morte do processo. Ver [GATEWAY-FAILOVER.md](GATEWAY-FAILOVER.md) para bloqueantes físicos, provisionamento e boot. Não houve alteração de runtime ou flash.
+
+### Laboratório e recuperação intermediária — 2026-12-05
+
+Modo lab local sem transições automáticas, ciclo manual verificado antes do recibo de homologação, recuperação restrita a três layouts intermediários reconhecidos, firewall antes da WAN CPU, snapshots dos três perfis e supervisor BusyBox init. O firmware stock rastreado não foi alterado; o respawn é adicionado apenas ao rootfs extraído. Controle possui contrato declarativo e verificação estrita, não provisionamento automático. Boot frio, formato real do driver e exclusividade dos escritores ainda exigem evidência física. Ver [GATEWAY-FAILOVER.md](GATEWAY-FAILOVER.md).

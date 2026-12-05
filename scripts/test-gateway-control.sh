@@ -3,6 +3,7 @@ set -eu
 ROOT=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
 LIB="$ROOT/mods/020-managed-switch-files/usr/lib/gateway-failover"
 . "$LIB/control-profile.sh"
+. "$LIB/control-contract.sh"
 . "$LIB/health-auth.sh"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
@@ -24,6 +25,39 @@ firmware_sha256=0000000000000000000000000000000000000000000000000000000000000000
 PROFILE
 gf_control_load "$tmp/profile"
 [ "$GF_CONTROL_VID" = 99 ] && [ "$GF_CONTROL_IF" = eth1.99 ]
+gf_control_manifest > "$tmp/manifest"
+grep -qx 'member_mask=65538' "$tmp/manifest"
+grep -qx 'forwarding=deny' "$tmp/manifest"
+cat > "$tmp/filter" <<'FILTER'
+-N AX53CTRL_IN
+-N AX53CTRL_FWD
+-A INPUT -i eth1.99 -j AX53CTRL_IN
+-A FORWARD -i eth1.99 -j AX53CTRL_FWD
+-A FORWARD -o eth1.99 -j AX53CTRL_FWD
+-A AX53CTRL_IN -s 192.168.250.2/32 -m state --state RELATED,ESTABLISHED -j ACCEPT
+-A AX53CTRL_IN -j DROP
+-A AX53CTRL_FWD -j DROP
+FILTER
+gf_ipt() { [ "$*" = "-t filter -S" ] && cat "$tmp/filter"; }
+gf_control_firewall_verify
+cp "$tmp/filter" "$tmp/filter.good"
+sed '/^-A AX53CTRL_FWD/d' "$tmp/filter.good" > "$tmp/filter"
+if gf_control_firewall_verify; then exit 1; fi
+cp "$tmp/filter.good" "$tmp/filter"
+{ printf '%s\n' '-A INPUT -j ACCEPT'; cat "$tmp/filter.good"; } > "$tmp/filter"
+if gf_control_firewall_verify; then exit 1; fi
+cp "$tmp/filter.good" "$tmp/filter"
+gf_ip() {
+    case "$*" in
+        '-4 addr show dev eth1.99') printf '%s\n' 'inet 192.168.250.1/30 scope global eth1.99';;
+        '-6 addr show dev eth1.99') printf '%s' "${MOCK_V6:-}";;
+        *) return 1;;
+    esac
+}
+gf_control_addresses_verify
+MOCK_V6='inet6 fe80::1/64 scope link'
+if gf_control_addresses_verify; then exit 1; fi
+unset MOCK_V6
 sh "$ROOT/openwrt/gateway-failover/control-uci.sh" "$tmp/profile" eth0 > "$tmp/uci"
 grep -Fq "option ipaddr '192.168.250.2'" "$tmp/uci"
 grep -Fq "option src_ip '192.168.250.1'" "$tmp/uci"
@@ -51,6 +85,14 @@ sed 's/^4094 3 /4094 1 /' "$tmp/wan" > "$tmp/fenced"
 check fenced "$tmp/fenced"
 sed 's/^4094 1 /4094 65537 /' "$tmp/fenced" > "$tmp/fallback"
 check fallback "$tmp/fallback"
+sed 's/^4094 3 /4094 1 /' "$tmp/primary" > "$tmp/wan-fenced"
+check wan-fenced "$tmp/wan-fenced"
+sed 's/^2 65566 /2 65564 /' "$tmp/wan-fenced" > "$tmp/lan-fenced"
+check lan-fenced "$tmp/lan-fenced"
+sed 's/^1 99 1 /1 2 1 /' "$tmp/wan" > "$tmp/wan-test-pvid"
+check wan-test-pvid "$tmp/wan-test-pvid"
+if check fallback "$tmp/lan-fenced"; then exit 1; fi
+if check primary "$tmp/wan-test-pvid"; then exit 1; fi
 for bad in '2 65566 29' '2 65564 28' '2 65566 28
 100 2 0'; do
     BAD="$bad" awk '/^2 65566 /{print ENVIRON["BAD"];next}{print}' "$tmp/primary" > "$tmp/bad"

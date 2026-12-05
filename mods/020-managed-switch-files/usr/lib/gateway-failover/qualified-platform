@@ -41,7 +41,9 @@ rtl_verify() {
 }
 profile_matches() {
     [ -f "$DATA/transaction.profile" ] &&
-        cmp -s "$DATA/platform.conf" "$DATA/transaction.profile"
+        cmp -s "$DATA/platform.conf" "$DATA/transaction.profile" &&
+        cmp -s "$DATA/board.conf" "$DATA/transaction.board" &&
+        cmp -s "$DATA/../managed-switch/config" "$DATA/transaction.managed"
 }
 journal_pending() {
     [ -f "$DATA/journal" ] || return 1
@@ -59,7 +61,7 @@ require_intent() {
         profile_matches && "$QUAL" verify-native-services-off || return 1
     case "$2" in
         fence-primary|refence-primary) rtl_verify primary "$control" || return 1;;
-        enable-local-wan|open-primary-wan-test|restore-local-wan) rtl_verify fenced "$control" || return 1;;
+        enable-local-wan|prepare-firewall|restore-firewall|open-primary-wan-test|restore-local-wan) rtl_verify fenced "$control" || return 1;;
         close-primary-wan-test|reconnect-primary) rtl_verify wan-test "$control" || return 1;;
         *) rtl_verify fallback "$control" || return 1;;
     esac
@@ -70,8 +72,13 @@ snapshot_profile() {
     grep -qx 'pending:takeover' "$DATA/journal" || return 1
     rtl_verify primary "$control" && gf_l3_off &&
         "$QUAL" verify-native-services-off && "$QUAL" verify-l3-off || return 1
+    # All three inputs must match the exact pre-takeover configuration.
     cp "$DATA/platform.conf" "$DATA/transaction.profile.tmp.$$" &&
+        cp "$DATA/board.conf" "$DATA/transaction.board.tmp.$$" &&
+        cp "$DATA/../managed-switch/config" "$DATA/transaction.managed.tmp.$$" &&
         mv "$DATA/transaction.profile.tmp.$$" "$DATA/transaction.profile" &&
+        mv "$DATA/transaction.board.tmp.$$" "$DATA/transaction.board" &&
+        mv "$DATA/transaction.managed.tmp.$$" "$DATA/transaction.managed" &&
         sync && profile_matches && record_step snapshot-profile
 }
 require_recovery() {
@@ -82,6 +89,7 @@ require_recovery() {
         record_step "$1"
 }
 case "${1:-}" in
+    control-plan) "$QUAL" control-plan; exit $?;;
     preflight) preflight || fail "board/readback/control/L3 qualification incomplete"; exit 0;;
     diagnostics)
         printf '%s\n' 'Platform dispatcher present; qualification required.'
@@ -112,6 +120,12 @@ case "$1" in
             "$QUAL" verify-l3-off && rtl_open_wan_test "$control";;
     close-primary-wan-test)
         require_intent return "$1" && gf_l3_off && rtl_close_wan_test "$control";;
+    normalize-fence)
+        # Normal/fallback/wan-test already have their own recovery path.
+        if rtl_verify fenced "$control" || rtl_verify fallback "$control" || rtl_verify wan-test "$control"; then exit 0; fi
+        journal_pending && profile_matches && gf_l3_off &&
+            "$QUAL" verify-native-services-off && "$QUAL" verify-l3-off &&
+            record_step normalize-fence && rtl_normalize_fence "$control";;
     close-wan-test-if-open)
         if rtl_verify wan-test "$control"; then
             require_intent return close-primary-wan-test && gf_l3_off &&
@@ -122,8 +136,11 @@ case "$1" in
     verify-local-gateway)
         profile_matches && rtl_verify fallback "$control" && gf_l3_verify && "$QUAL" verify-native-services-off && "$QUAL" verify-l3-fallback;;
     fence-primary) require_intent takeover "$1" && rtl_fence "$control";;
-    enable-local-wan) require_intent takeover "$1" && rtl_enable_local_wan "$control";;
-    prepare-firewall) require_intent takeover "$1" && gf_l3_prepare_firewall;;
+    enable-local-wan)
+        require_intent takeover "$1" && gf_l3_addresses_services_off && gf_firewall_verify &&
+            rtl_enable_local_wan "$control";;
+    prepare-firewall)
+        require_intent takeover "$1" && gf_l3_off && gf_l3_prepare_firewall && gf_firewall_verify;;
     claim-gateway) require_intent takeover "$1" && gf_l3_claim;;
     start-routing) require_intent takeover "$1" && gf_l3_start_routing;;
     start-dns-dhcp) require_intent takeover "$1" && gf_l3_start_dns;;
@@ -134,8 +151,10 @@ case "$1" in
     refence-primary)
         require_intent return "$1" && gf_l3_off && "$QUAL" verify-l3-off && rtl_fence "$control";;
     restore-local-wan)
-        require_intent return "$1" && gf_l3_off && "$QUAL" verify-l3-off && rtl_enable_local_wan "$control";;
-    restore-firewall) require_intent return "$1" && gf_l3_prepare_firewall;;
+        require_intent return "$1" && gf_l3_addresses_services_off && gf_firewall_verify &&
+            rtl_enable_local_wan "$control";;
+    restore-firewall)
+        require_intent return "$1" && gf_l3_off && gf_l3_prepare_firewall && gf_firewall_verify;;
     restore-gateway) require_intent return "$1" && gf_l3_claim;;
     restore-routing) require_intent return "$1" && gf_l3_start_routing;;
     restore-dns-dhcp) require_intent return "$1" && gf_l3_start_dns;;

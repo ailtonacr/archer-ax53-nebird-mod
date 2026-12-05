@@ -31,11 +31,11 @@ $0=="PORT PVID INGRESS ACCEPT" || $0=="port pvid ingress accept" {if(!vhdr || ph
 END {
     if(!vhdr||!phdr)bad=1
     for(port in ports)if(!seen_port[port])bad=1
-    if(mode=="primary" || mode=="unarmed" || mode=="wan-test")want(4094,3,1)
-    else if(mode=="fenced")want(4094,1,1)
+    if(mode=="primary" || mode=="unarmed" || mode=="wan-test" || mode=="wan-test-pvid")want(4094,3,1)
+    else if(mode=="fenced" || mode=="wan-fenced" || mode=="lan-fenced")want(4094,1,1)
     else if(mode=="fallback")want(4094,65537,1)
     else bad=1
-    if(mode=="primary" || mode=="unarmed")want(2,65566,28)
+    if(mode=="primary" || mode=="unarmed" || mode=="wan-fenced")want(2,65566,28)
     else want(2,65564,28)
     if(mode=="unarmed") {
         if(seen_vlan[control] && members[control]!=0)bad=1
@@ -43,7 +43,7 @@ END {
     if(pvid[0]!=4094 || type[16]!="tagged")bad=1
     for(port=2;port<=4;port++)if(pvid[port]!=2 || type[port]=="tagged")bad=1
     if(type[0]=="tagged")bad=1
-    if(mode=="primary"||mode=="unarmed") {if(pvid[1]!=2)bad=1}
+    if(mode=="primary"||mode=="unarmed"||mode=="wan-fenced"||mode=="lan-fenced"||mode=="wan-test-pvid") {if(pvid[1]!=2)bad=1}
     else if(pvid[1]!=control)bad=1
     if(mode!="unarmed" && type[1]!="tagged")bad=1
     exit bad?1:0

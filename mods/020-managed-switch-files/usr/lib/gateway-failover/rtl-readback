@@ -3,7 +3,7 @@
 set -eu
 LIB="${GF_LIB_ROOT:-/usr/lib/gateway-failover}"
 [ "$#" -eq 2 ] || exit 2
-case "$1" in primary|unarmed|fenced|fallback|wan-test) ;; *) exit 2;; esac
+case "$1" in primary|unarmed|fenced|fallback|wan-test|wan-fenced|lan-fenced|wan-test-pvid) ;; *) exit 2;; esac
 case "$2" in ''|0*|*[!0-9]*) exit 2;; esac
 [ "$2" -le 4093 ] && [ "$2" -ne 2 ] || exit 2
 vlan=$(cat /proc/driver/rtl8367s/vlan) || exit 1

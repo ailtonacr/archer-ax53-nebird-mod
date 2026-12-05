@@ -18,8 +18,11 @@ ADAPTER="$LIB/board-adapter"
 . "$LIB/process-lock.sh"
 MAINTENANCE="$RUN/ax53-lock-recovery.lock"
 RUNNER="$RUN/gateway-failover.runner"
+MONITOR_REQUEST="$RUN/gateway-failover.monitor-request"
+MONITOR_ACTIVE="$RUN/gateway-failover.monitor-active"
 ARM="$RUN/gateway-failover.arm.pending"
 RECEIPT="$DATA/gateway-failover/commissioned.digest"
+LAB_RECEIPT="$DATA/gateway-failover/lab-return.digest"
 die() { echo "ax53-failover: $*" >&2; exit 1; }
 say() { logger -t ax53-failover "$*" 2>/dev/null || :; echo "$*"; }
 atomic() {
@@ -51,7 +54,7 @@ read_conf() {
     for key in mode interval fail_samples recovery_samples auto_return; do
         case " $seen " in *" $key "*) ;; *) die "missing configuration key: $key";; esac
     done
-    case "$mode" in disabled|observe|auto) ;; *) die "invalid mode";; esac
+    case "$mode" in disabled|observe|lab|auto) ;; *) die "invalid mode";; esac
     case "$auto_return" in 0|1) ;; *) die "invalid auto_return";; esac
     for num in "$interval" "$fail_samples" "$recovery_samples"; do
         case "$num" in ''|0*|*[!0-9]*) die "invalid positive integer";; esac
@@ -97,6 +100,7 @@ save_policy() {
     atomic "$CONF" "$(printf 'mode=%s\ninterval=%s\nfail_samples=%s\nrecovery_samples=%s\nauto_return=%s' "$mode" "$interval" "$fail_samples" "$recovery_samples" "$auto_return")"
     sync
     rm -f "$STATE"
+    case "$mode" in disabled|lab) rm -f "$MONITOR_REQUEST";; esac
 }
 freeze_writers() {
     [ ! -e "$ARM" ] || die "unresolved arming freeze"
@@ -170,8 +174,11 @@ probe_primary() {
 }
 transition() {
     direction=$1
-    [ "$mode" = auto ] || die "transition requires auto mode"
-    auto_allowed || die "board commissioning invalid"
+    case "$mode" in
+        auto) auto_allowed || die "board commissioning invalid";;
+        lab) ;;
+        *) die "transition requires lab or auto ownership";;
+    esac
     adapter_ok || die "board adapter not qualified"
     # Durable intent precedes any hardware mutation. Interrupted transitions
     # require explicit reconciliation; boot must never blindly retry.
@@ -190,6 +197,10 @@ transition() {
         atomic "$JOURNAL" "stable:$next"
         sync || die "cannot sync transition completion"
         phase=$next; reset_samples; save_state
+        if [ "$mode" = lab ] && [ "$direction" = return ]; then
+            token=$(commission_token) || die "lab completed but token unavailable"
+            atomic "$LAB_RECEIPT" "$token"; sync
+        fi
         say "transition verified: $next"
     else
         phase=ERROR; reset_samples; action=blocked; save_state
@@ -210,9 +221,10 @@ reconcile() {
     else
         physical=NORMAL; verify=verify-return
     fi
-    if [ "$mode" = auto ]; then
+    if [ "$mode" = auto ] || [ "$mode" = lab ]; then
         [ ! -f "$SWITCH_PENDING" ] || block "switch transition pending"
-        auto_allowed && adapter_ok || die "auto refused: qualification or commissioning invalid"
+        if [ "$mode" = auto ]; then auto_allowed || die "auto refused: commissioning invalid"; fi
+        adapter_ok || die "board qualification invalid"
         # Verify layout, NOT reachability of the failed gateway. Adapter
         # verification must be defined to succeed for a fenced/down primary.
         bounded_adapter 15 "$verify" || block "physical layout not reconciled"
@@ -228,11 +240,18 @@ tick() {
     acquire
     read_conf
     if [ -n "${1:-}" ] && [ "$mode" != "$1" ]; then return 0; fi
+    # Supervised ticks are permitted only while the explicit request is
+    # present. The manual tick command remains available for local testing.
+    if [ "${2:-}" = supervised ]; then
+        [ -f "$MONITOR_REQUEST" ] && [ "$(cat "$MONITOR_REQUEST")" = "$mode" ] || return 0
+    fi
     if [ "$mode" = disabled ]; then
         # Disabled ticks cannot mutate hardware or discard unresolved evidence.
         if [ ! -f "$JOURNAL" ]; then rm -f "$STATE"; fi
         return 0
     fi
+    # Local lab has no scheduled transitions, even if a user calls tick.
+    [ "$mode" != lab ] || return 0
     load_state
     if [ "$mode" = observe ]; then
         [ ! -f "$SWITCH_PENDING" ] || block "switch transition pending"
@@ -273,6 +292,68 @@ tick() {
         case "$action" in takeover|return) transition "$action";; esac
     fi
 }
+monitor_active() {
+    local pid birth selected extra current requested
+    [ -r "$MONITOR_REQUEST" ] && [ -r "$MONITOR_ACTIVE" ] || return 1
+    read -r pid birth selected extra < "$MONITOR_ACTIVE" || return 1
+    [ -z "$extra" ] || return 1
+    case "$selected" in observe|auto) ;; *) return 1;; esac
+    requested=$(cat "$MONITOR_REQUEST") || return 1
+    [ "$requested" = "$selected" ] || return 1
+    [ -z "${1:-}" ] || [ "$1" = "$selected" ] || return 1
+    current=$(gf_proc_start "$pid") || return 1
+    [ "$current" = "$birth" ] && [ "$(gf_proc_parent "$pid")" = 1 ] || return 1
+    tr '\000' '\n' < "/proc/$pid/cmdline" | grep -Fxq /usr/sbin/ax53-failover || return 1
+    tr '\000' '\n' < "/proc/$pid/cmdline" | grep -Fxq supervise || return 1
+    [ "$(gf_proc_start "$pid")" = "$birth" ]
+}
+supervise() {
+    # Only the stock init respawn entry is allowed to supervise. No service
+    # invocation can create duplicate persistent supervisors.
+    [ "$(gf_proc_parent "$$")" = 1 ] || die "supervisor must be launched by init"
+    mkdir -p "$RUN"
+    trap 'rm -f "$MONITOR_ACTIVE"' EXIT
+    trap 'exit 0' HUP INT TERM
+    selected=none
+    while :; do
+        requested=$(cat "$MONITOR_REQUEST" 2>/dev/null) || requested=none
+        case "$requested" in observe|auto) ;; *)
+            rm -f "$MONITOR_ACTIVE"; selected=none; sleep 2; continue;;
+        esac
+        if snapshot=$("$0" runner-policy); then
+            set -- $snapshot
+            if [ "$1" != "$requested" ]; then
+                rm -f "$MONITOR_ACTIVE"; selected=none; sleep 2; continue
+            fi
+            delay=$2
+        else
+            rm -f "$MONITOR_ACTIVE"; selected=none; sleep 2; continue
+        fi
+        # A new/restarted supervisor must requalify before advertising an
+        # active auto runner. Never steal a stale network lock or retry
+        # a pending journal after a kill. Observe is non-mutating.
+        if [ "$selected" != "$requested" ]; then
+            rm -f "$MONITOR_ACTIVE"
+            if [ "$requested" = auto ] && ! "$0" boot-check; then
+                sleep 15; continue
+            fi
+            identity=$(gf_identity "$$") || exit 1
+            atomic "$MONITOR_ACTIVE" "$identity $requested"
+            selected=$requested
+        fi
+        # The one-shot tick owns the common network lock. A child surviving
+        # a supervisor crash cannot overlap any new mutation.
+        if "$0" "tick-$requested" supervised; then sleep "$delay"
+        else
+            rc=$?
+            if [ "$rc" -eq 75 ]; then sleep 2
+            else
+                logger -t ax53-failover "supervised tick blocked (rc=$rc)" 2>/dev/null || :
+                sleep 15
+            fi
+        fi
+    done
+}
 status_snapshot() {
     freshness=never
         if [ "$mode" = disabled ]; then freshness=disabled
@@ -283,7 +364,7 @@ status_snapshot() {
         printf 'mode=%s\nphase=%s\nconsecutive=%s\nprobe=%s\naction=%s\nlast_sample=%s\nfirst_sample=%s\n' "$mode" "$phase" "$count" "$probe" "$action" "$last" "$since"
         printf 'freshness=%s\n' "$freshness"
         running=no
-        if gf_observer_pid "$RUNNER" "$mode" >/dev/null; then running=yes; fi
+        if monitor_active "$mode" || gf_observer_pid "$RUNNER" "$mode" >/dev/null; then running=yes; fi
         printf 'running=%s\nauto_return=%s\n' "$running" "$auto_return"
         if adapter_ok; then echo adapter=qualified; else echo adapter=unqualified; fi
         if auto_allowed; then echo commissioned=yes; else echo commissioned=no; fi
@@ -291,11 +372,25 @@ status_snapshot() {
 }
 case "${1:-}" in
     init) acquire; read_conf ;;
+    set-lab)
+        [ "$#" -eq 2 ] && [ "$2" = --confirmed-local-lab ] || die "local lab access required"
+        acquire; read_conf
+        case "$mode" in disabled|observe) ;; *) die "disarm existing owner first";; esac
+        verified_normal || die "normal layout not qualified"
+        freeze_writers
+        verified_normal && [ "$(probe_primary)" = healthy ] || die "primary verification failed"
+        rm -f "$LAB_RECEIPT" "$RECEIPT"
+        atomic "$JOURNAL" stable:NORMAL; sync
+        mode=lab; auto_return=0; save_policy
+        say "local manual lab mode; automatic transitions disabled"
+        ;;
     authorize-auto)
         [ "$#" -eq 2 ] && [ "$2" = --validated-local-lab ] ||
             die "requires physical lab qualification, local access and verified rollback"
         acquire; read_conf
-        [ "$mode" != auto ] || die "disarm before commissioning"
+        [ "$mode" = lab ] || die "complete manual lab before commissioning"
+        token=$(commission_token) || die "lab token unavailable"
+        [ -f "$LAB_RECEIPT" ] && [ "$(cat "$LAB_RECEIPT")" = "$token" ] || die "verified manual takeover/return cycle required"
         verified_normal || die "normal layout not qualified"
         freeze_writers
         verified_normal && [ "$(probe_primary)" = healthy ] || die "primary health not qualified"
@@ -323,8 +418,8 @@ case "${1:-}" in
         ;;
     set-observe|set-disabled)
         acquire; read_conf
-        if [ "$mode" = auto ]; then
-            verified_normal || die "auto owner requires verified normal before disarm"
+        if [ "$mode" = auto ] || [ "$mode" = lab ]; then
+            verified_normal || die "gateway owner requires verified normal before disarm"
         fi
         if [ "$1" = set-observe ]; then
             [ ! -f "$SWITCH_PENDING" ] || die "switch transition pending"
@@ -344,6 +439,7 @@ case "${1:-}" in
         atomic "$CONF" "$(printf 'mode=%s\ninterval=%s\nfail_samples=%s\nrecovery_samples=%s\nauto_return=%s' "$mode" "$interval" "$fail_samples" "$recovery_samples" "$auto_return")"
         sync
         rm -f "$STATE"
+        if [ "$mode" = disabled ]; then rm -f "$MONITOR_REQUEST"; fi
         ;;
     status)
         acquire; read_conf; load_state
@@ -353,7 +449,7 @@ case "${1:-}" in
         printf '%s\n' "$snapshot" ;;
     reconcile-normal|reconcile-fallback)
         acquire; read_conf
-        [ "$mode" = auto ] || die "reconciliation requires auto policy"
+        [ "$mode" = auto ] || [ "$mode" = lab ] || die "reconciliation requires owned policy"
         [ ! -f "$SWITCH_PENDING" ] || die "switch transition pending"
         adapter_ok || die "unqualified platform"
         case "$1" in
@@ -369,11 +465,12 @@ case "${1:-}" in
         ;;
     recover-isolated|recover-primary)
         acquire; read_conf
-        [ "$mode" = auto ] || die "recovery requires auto policy"
+        [ "$mode" = auto ] || [ "$mode" = lab ] || die "recovery requires owned policy"
         [ ! -f "$SWITCH_PENDING" ] || die "managed-switch transition pending"
         [ -f "$JOURNAL" ] || die "no unresolved gateway transition"
         case "$(cat "$JOURNAL")" in pending:takeover|pending:return) ;; *) die "journal not pending";; esac
-        auto_allowed && adapter_ok || die "unqualified platform or invalid commissioning"
+        if [ "$mode" = auto ]; then auto_allowed || die "invalid commissioning"; fi
+        adapter_ok || die "unqualified platform"
         if [ "$1" = recover-isolated ]; then
             bounded_adapter 90 recover-isolated && bounded_adapter 15 verify-isolated ||
                 die "isolated recovery incomplete; journal retained"
@@ -429,7 +526,24 @@ case "${1:-}" in
         fi
         # No durable journal or switch intent is erased.
         ;;
-    observer-running) gf_observer_pid "$RUNNER" "${2:-}" >/dev/null ;;
+    supervise) supervise ;;
+    request-monitor)
+        [ "$#" -eq 2 ] || die "monitor policy required"
+        case "$2" in observe|auto) ;; *) die "invalid monitor policy";; esac
+        acquire; read_conf
+        [ "$mode" = "$2" ] || die "monitor policy changed"
+        [ "$(gf_lock_state "$RUNNER")" = absent ] || die "legacy runner active or stale"
+        if [ "$mode" = auto ]; then load_state; reconcile; fi
+        atomic "$MONITOR_REQUEST" "$mode"
+        ;;
+    stop-monitor)
+        acquire
+        rm -f "$MONITOR_REQUEST" || die "cannot stop monitor"
+        # No signal to the tick process: acquire above ensures no mutation
+        # is running. The supervisor will see the missing request.
+        ;;
+    observer-running)
+        monitor_active "${2:-}" || gf_observer_pid "$RUNNER" "${2:-}" >/dev/null ;;
     observer-stop)
         case "$(gf_lock_state "$RUNNER")" in
             absent) exit 0;;
@@ -446,17 +560,27 @@ case "${1:-}" in
         [ "$(gf_lock_state "$RUNNER")" = absent ] || die "observer lock needs recovery"
         ;;
     tick) tick ;;
-    tick-observe) tick observe ;;
-    tick-auto) tick auto ;;
+    tick-observe) tick observe "${2:-}" ;;
+    tick-auto) tick auto "${2:-}" ;;
     manual-takeover)
         [ "$#" -eq 2 ] && [ "$2" = --confirmed-local-lab ] || die "local lab access required"
         acquire; read_conf
-        [ "$mode" = auto ] && auto_allowed && verified_normal || die "commissioned normal auto policy required"
+        case "$mode" in lab) ;; auto) auto_allowed || die "commissioning invalid";; *) die "owned policy required";; esac
+        verified_normal || die "verified normal required"
+        [ "$mode" != lab ] || rm -f "$LAB_RECEIPT"
         load_state; reconcile
         transition takeover ;;
     manual-return)
         acquire; read_conf
-        [ "$mode" = auto ] || die "manual return requires auto mode"
+        if [ "$mode" = lab ]; then
+            [ "$#" -eq 2 ] && [ "$2" = --confirmed-local-lab ] || die "local lab access required"
+            load_state; reconcile
+            [ -f "$JOURNAL" ] && grep -qx stable:FAILOVER "$JOURNAL" || die "fallback not verified"
+            [ "$(probe_primary)" = healthy ] || die "primary not ready"
+            transition return
+            exit $?
+        fi
+        [ "$mode" = auto ] || die "manual return requires owned mode"
         load_state; reconcile
         [ "$phase" = RECOVERY ] && [ "$count" -ge "$recovery_samples" ] || die "primary recovery not stable"
         [ -f "$JOURNAL" ] && grep -qx "stable:FAILOVER" "$JOURNAL" || die "fallback journal not stable"
@@ -474,6 +598,7 @@ case "${1:-}" in
         gf_lock_acquire "$RUNNER" "$MAINTENANCE" || die "runner active or recovery required"
         trap 'gf_lock_release "$RUNNER" || :' EXIT
         trap 'exit 0' HUP INT TERM
+        [ ! -e "$MONITOR_REQUEST" ] || die "init-supervised monitor requested"
         while :; do
             if snapshot=$("$0" runner-policy); then
                 set -- $snapshot
@@ -502,5 +627,5 @@ case "${1:-}" in
         load_state; reconcile
         ;;
     runner-policy) acquire; read_conf; printf '%s %s\n' "$mode" "$interval" ;;
-    *) die "usage: ax53-failover init|status|tick|run|run-auto|authorize-auto --validated-local-lab|set-auto|set-auto-return 0|1|manual-takeover --confirmed-local-lab|manual-return|set-observe|set-disabled|reconcile-normal|reconcile-fallback|recover-isolated|recover-primary|lock-status|recover-locks --confirmed-quiescent" ;;
+    *) die "usage: ax53-failover init|status|tick|run|run-auto|set-lab --confirmed-local-lab|authorize-auto --validated-local-lab|set-auto|set-auto-return 0|1|manual-takeover --confirmed-local-lab|manual-return|set-observe|set-disabled|reconcile-normal|reconcile-fallback|recover-isolated|recover-primary|lock-status|recover-locks --confirmed-quiescent" ;;
 esac

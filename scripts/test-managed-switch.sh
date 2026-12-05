@@ -19,7 +19,7 @@ trap 'rm -rf "$tmp"' EXIT INT TERM
 fake_root="$tmp/rootfs"
 mkdir -p "$fake_root/etc/rc.d" "$fake_root/etc/dropbear" "$fake_root/www/webpages/js" "$fake_root/etc/init.d" "$fake_root/etc/hotplug.d/switch" "$fake_root/etc/hotplug.d/iface" "$fake_root/lib/iptv"
 # Exact stock files are copied as inert fixtures; no vendor code is executed.
-for f in etc/init.d/switch etc/hotplug.d/switch/65-iptv lib/iptv/iptv_core.sh \
+for f in etc/inittab etc/init.d/switch etc/hotplug.d/switch/65-iptv lib/iptv/iptv_core.sh \
     etc/init.d/firewall etc/init.d/nat etc/init.d/network etc/init.d/networkx \
     etc/init.d/dnsmasq etc/init.d/radvd etc/init.d/dhcp6s \
     etc/hotplug.d/iface/20-firewall etc/hotplug.d/iface/20-nat \
@@ -66,6 +66,7 @@ done
 [ -L "$fake_root/etc/rc.d/S99managed-switch" ] || fail "S99managed-switch missing"
 [ -L "$fake_root/etc/rc.d/S99gateway-failover" ] || fail "observer boot link missing"
 [ -L "$fake_root/etc/rc.d/K04gateway-failover" ] || fail "observer shutdown link missing"
+[ "$(grep -Fxc '::respawn:/usr/sbin/ax53-failover supervise' "$fake_root/etc/inittab")" -eq 1 ] || fail "init supervisor missing"
 [ -x "$fake_root/usr/lib/gateway-failover/qualified-platform" ] || fail "platform dispatcher missing"
 [ -x "$fake_root/usr/lib/gateway-failover/board-qualification" ] || fail "qualification implementation missing"
 [ ! -e "$fake_root/etc/gateway-failover/control.key" ] || fail "control secret packaged"

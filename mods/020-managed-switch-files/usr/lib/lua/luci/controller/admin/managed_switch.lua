@@ -161,7 +161,7 @@ local function gateway_status()
             data[key] = value
         end
     end
-    local modes = {disabled=true, observe=true, auto=true}
+    local modes = {disabled=true, observe=true, lab=true, auto=true}
     local phases = {NORMAL=true, SUSPECT=true, FAILOVER=true, RECOVERY=true, ERROR=true}
     if not modes[data.mode] or not phases[data.phase]
         or (data.adapter ~= "qualified" and data.adapter ~= "unqualified") then

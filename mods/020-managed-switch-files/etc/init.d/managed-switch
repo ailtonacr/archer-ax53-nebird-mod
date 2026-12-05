@@ -8,7 +8,7 @@ start()
     # Never reset a commissioned or interrupted gateway layout during boot.
     status=$(/usr/sbin/ax53-failover status) || return 1
     mode=$(printf '%s\n' "$status" | sed -n 's/^mode=//p')
-    if [ "$mode" = auto ]; then
+    if [ "$mode" = auto ] || [ "$mode" = lab ]; then
         /etc/init.d/gateway-failover start
         return $?
     fi

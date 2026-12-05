@@ -87,7 +87,7 @@ mkdir -p "$R/etc/gateway-failover" "$R/usr/lib/gateway-failover"
 cp "$FILES/etc/gateway-failover/default.conf" "$R/etc/gateway-failover/default.conf"
 cp "$FILES/etc/init.d/gateway-failover" "$R/etc/init.d/gateway-failover"
 cp "$FILES/usr/sbin/ax53-failover" "$R/usr/sbin/ax53-failover"
-for file in board-adapter qualified-platform board-qualification rtl-readback rtl-readback.awk control-profile.sh health-auth.sh core.sh layout.sh rtl8367s.sh transition.sh vendor-guard.sh platform-l3.sh process-lock.sh managed-profile.sh; do
+for file in board-adapter qualified-platform board-qualification rtl-readback rtl-readback.awk control-profile.sh control-contract.sh health-auth.sh core.sh layout.sh rtl8367s.sh transition.sh vendor-guard.sh platform-l3.sh process-lock.sh managed-profile.sh; do
   cp "$FILES/usr/lib/gateway-failover/$file" "$R/usr/lib/gateway-failover/$file"
 done
 python3 "$PROJECT_ROOT/scripts/patch-gateway-vendor-guards.py" "$R"
@@ -102,4 +102,13 @@ chmod 0644 "$R/usr/lib/gateway-failover/"*.sh "$R/etc/gateway-failover/default.c
 grep -Fxq 'mode=disabled' "$R/etc/gateway-failover/default.conf" || exit 1
 ln -sfn "../init.d/gateway-failover" "$R/etc/rc.d/S99gateway-failover"
 ln -sfn "../init.d/gateway-failover" "$R/etc/rc.d/K04gateway-failover"
+# Stock BusyBox init supports respawn and is the owner of the foreground
+# supervisor. Install idempotently only against the known boot contract.
+grep -Fxq '::sysinit:/etc/init.d/rcS S boot' "$R/etc/inittab" || exit 1
+grep -Fxq '::shutdown:/etc/init.d/rcS K shutdown' "$R/etc/inittab" || exit 1
+entry='::respawn:/usr/sbin/ax53-failover supervise'
+if ! grep -Fxq "$entry" "$R/etc/inittab"; then
+    printf '\n%s\n' "$entry" >> "$R/etc/inittab"
+fi
+[ "$(grep -Fxc "$entry" "$R/etc/inittab")" -eq 1 ] || exit 1
 echo "### Managed switch installed (disabled by default, stock SPA/API integration) ###"
