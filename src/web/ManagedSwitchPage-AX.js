@@ -200,7 +200,12 @@ export function openManagedSwitch() {
   async function gatewayPolicy(operation) {
     if (busy) return;
     busy=true;syncControls();
-    try { await readGateway(operation); toast("Operação confirmada; confira o estado e o journal.",true); }
+    try {
+      await readGateway(operation);
+      if (operation==="gateway_manual_return" && gateway && gateway.journal==="stable:FAILOVER")
+        toast("Retorno não concluído; contingência AX53 restaurada.",false);
+      else toast("Operação confirmada; confira o estado e o journal.",true);
+    }
     catch(e){ toast(errMsg(e),false); }
     finally { busy=false;syncControls(); }
   }

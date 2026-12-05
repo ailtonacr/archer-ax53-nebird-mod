@@ -6,3 +6,7 @@ dhcp_start=
 dhcp_end=
 dns1=
 dns2=
+# Optional compatibility alias for old leases. Requires proof the original
+# Technitium 172.24.0.53 is exclusively behind the fenced primary trunk and
+# ARP/DNS tests. none disables the alias; no automatic production choice.
+legacy_dns_alias=none

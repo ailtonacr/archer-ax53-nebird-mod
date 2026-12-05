@@ -58,8 +58,8 @@ require_intent() {
     [ -f "$DATA/journal" ] && grep -qx "pending:$1" "$DATA/journal" &&
         profile_matches && "$QUAL" verify-native-services-off || return 1
     case "$2" in
-        fence-primary) rtl_verify primary "$control" || return 1;;
-        enable-local-wan|open-primary-wan-test) rtl_verify fenced "$control" || return 1;;
+        fence-primary|refence-primary) rtl_verify primary "$control" || return 1;;
+        enable-local-wan|open-primary-wan-test|restore-local-wan) rtl_verify fenced "$control" || return 1;;
         close-primary-wan-test|reconnect-primary) rtl_verify wan-test "$control" || return 1;;
         *) rtl_verify fallback "$control" || return 1;;
     esac
@@ -103,6 +103,7 @@ case "$1" in
     verify-writers-quiescent) "$QUAL" verify-writers-quiescent;;
     commission-token) "$QUAL" commission-token;;
     primary-ready-isolated) "$QUAL" verify-primary-ready-isolated;;
+    verify-primary-forwarding) "$QUAL" verify-primary-forwarding;;
     verify-primary-wan)
         rtl_verify wan-test "$control" && gf_l3_off &&
             "$QUAL" verify-native-services-off && "$QUAL" verify-primary-wan;;
@@ -130,6 +131,14 @@ case "$1" in
     stop-routing) require_intent return "$1" && "$QUAL" verify-recovery-ownership "$DATA/transaction.profile" && gf_l3_stop_routing;;
     release-gateway) require_intent return "$1" && "$QUAL" verify-recovery-ownership "$DATA/transaction.profile" && gf_l3_release;;
     disable-local-wan) require_intent return "$1" && "$QUAL" verify-recovery-ownership "$DATA/transaction.profile" && rtl_disable_local_wan "$control";;
+    refence-primary)
+        require_intent return "$1" && gf_l3_off && "$QUAL" verify-l3-off && rtl_fence "$control";;
+    restore-local-wan)
+        require_intent return "$1" && gf_l3_off && "$QUAL" verify-l3-off && rtl_enable_local_wan "$control";;
+    restore-firewall) require_intent return "$1" && gf_l3_prepare_firewall;;
+    restore-gateway) require_intent return "$1" && gf_l3_claim;;
+    restore-routing) require_intent return "$1" && gf_l3_start_routing;;
+    restore-dns-dhcp) require_intent return "$1" && gf_l3_start_dns;;
     recover-l3) require_recovery "$1" && gf_l3_recover;;
     recover-local-wan)
         require_recovery "$1" && gf_l3_off || exit 1

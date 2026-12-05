@@ -105,3 +105,57 @@ printf '%s\n' '-N AX53GF_IN' '-A FORWARD -j AX53GF_IN' >> "$tmp/filter"
 if gf_remove_chain filter INPUT AX53GF_IN; then fail "foreign jump accepted"; fi
 ! grep -Eq '(^| )-(D|F|X)( |$)' "$tmp/ipt.calls" || fail "foreign firewall changed"
 echo "OK: partial IPv4 recovery, repeated cleanup and resource ownership guards (mock)"
+
+# Stable-state verification must not confuse owned partial resources with a
+# functioning firewall. No network commands are invoked by this fixture.
+cat > "$tmp/filter" <<'FILTER'
+-P INPUT ACCEPT
+-P FORWARD DROP
+-N AX53GF_IN
+-N AX53GF_FWD
+-A INPUT -j AX53GF_IN
+-A FORWARD -j AX53GF_FWD
+-A AX53GF_IN -i eth1.4094 -m state --state RELATED,ESTABLISHED -j ACCEPT
+-A AX53GF_IN -i eth1.4094 -j DROP
+-A AX53GF_IN -d 172.24.0.1/32 -i br-lan -p udp -m udp --dport 53 -j ACCEPT
+-A AX53GF_IN -d 172.24.0.1/32 -i br-lan -p tcp -m tcp --dport 53 -j ACCEPT
+-A AX53GF_IN -i br-lan -p udp -m udp --dport 67 -j ACCEPT
+-A AX53GF_IN -j RETURN
+-A AX53GF_FWD -s 172.24.0.0/24 -i br-lan -o eth1.4094 -j ACCEPT
+-A AX53GF_FWD -d 172.24.0.0/24 -i eth1.4094 -o br-lan -m state --state RELATED,ESTABLISHED -j ACCEPT
+-A AX53GF_FWD -j DROP
+FILTER
+cat > "$tmp/nat" <<'NAT'
+-P POSTROUTING ACCEPT
+-N AX53GF_NAT
+-A POSTROUTING -j AX53GF_NAT
+-A AX53GF_NAT -s 172.24.0.0/24 -o eth1.4094 -j MASQUERADE
+NAT
+gf_firewall_verify || fail "complete firewall rejected"
+cp "$tmp/filter" "$tmp/filter.good"; cp "$tmp/nat" "$tmp/nat.good"
+sed '/^-A AX53GF_/d' "$tmp/filter.good" > "$tmp/filter"
+sed '/^-A AX53GF_/d' "$tmp/nat.good" > "$tmp/nat"
+if gf_firewall_verify; then fail "empty chains accepted"; fi
+cp "$tmp/filter.good" "$tmp/filter"; cp "$tmp/nat.good" "$tmp/nat"
+sed '/MASQUERADE/d' "$tmp/nat.good" > "$tmp/nat"
+if gf_firewall_verify; then fail "missing NAT accepted"; fi
+cp "$tmp/nat.good" "$tmp/nat"
+printf '%s\n' '10303: from 172.24.0.0/24 lookup 203' '10304: from 192.168.0.250 lookup 203' > "$tmp/rules"
+printf '%s\n' 'default via 192.168.0.1 dev eth1.4094' > "$tmp/routes"
+if gf_routing_verify; then fail "missing connected routes accepted"; fi
+printf '%s\n' '192.168.0.0/24 dev eth1.4094 scope link' '172.24.0.0/24 dev br-lan scope link' >> "$tmp/routes"
+gf_routing_verify || fail "complete routes rejected"
+echo "OK: exact stable firewall and routing verification (mock)"
+
+# Existing lease DNS is optional; missing compatibility rules must fail.
+GF_LEGACY_DNS=172.24.0.53
+if gf_firewall_verify; then fail "legacy DNS rules missing"; fi
+awk '/^-A AX53GF_IN -i br-lan -p udp -m udp --dport 67 / {
+    print "-A AX53GF_IN -d 172.24.0.53/32 -i br-lan -p udp -m udp --dport 53 -j ACCEPT"
+    print "-A AX53GF_IN -d 172.24.0.53/32 -i br-lan -p tcp -m tcp --dport 53 -j ACCEPT"
+} {print}' "$tmp/filter.good" > "$tmp/filter"
+gf_firewall_verify || fail "legacy DNS rules rejected"
+printf '%s\n' 'inet 172.24.0.53/32 scope global br-lan' >> "$tmp/lan"
+gf_legacy_verify || fail "DNS alias missing"
+if gf_legacy_off; then fail "active legacy alias accepted as off"; fi
+echo "OK: optional DNS compatibility and exact firewall verification (mock)"

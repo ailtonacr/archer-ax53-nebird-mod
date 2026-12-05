@@ -41,7 +41,8 @@ open-primary-wan-test
 verify-primary-wan
 reconnect-primary
 local-services-off
-primary-layout'
+primary-layout
+verify-primary-forwarding'
 : > "$tmp/log"; gf_takeover; expect "$takeover"
 : > "$tmp/log"; gf_return; expect "$ret"
 # A failed phase must prevent subsequent phases, especially gateway claim
@@ -54,7 +55,27 @@ for direction in takeover return; do
         if "gf_$direction"; then echo "unexpected success: $step" >&2; exit 1; fi
         expected_prefix=$(printf '%s\n' "$expected" | awk -v step="$step" '{print} $0 == step {exit}')
         if [ "$step" = verify-primary-wan ]; then expected_prefix="$expected_prefix
-close-primary-wan-test"; fi
+close-primary-wan-test
+verify-isolated-layout
+local-services-off
+restore-local-wan
+restore-firewall
+restore-gateway
+restore-routing
+restore-dns-dhcp
+verify-fenced
+verify-local-gateway"; fi
+        if [ "$step" = verify-primary-forwarding ]; then expected_prefix="$expected_prefix
+refence-primary
+verify-isolated-layout
+local-services-off
+restore-local-wan
+restore-firewall
+restore-gateway
+restore-routing
+restore-dns-dhcp
+verify-fenced
+verify-local-gateway"; fi
         expect "$expected_prefix"
     done
 done
@@ -73,7 +94,8 @@ open-primary-wan-test
 verify-primary-wan
 reconnect-primary
 local-services-off
-primary-layout'
+primary-layout
+verify-primary-forwarding'
 : > "$tmp/log"; gf_recover_primary; expect "$primary_recovery"
 for direction in recover_isolated recover_primary; do
     case "$direction" in recover_isolated) expected=$recovery;; *) expected=$primary_recovery;; esac
@@ -82,10 +104,45 @@ for direction in recover_isolated recover_primary; do
         if "gf_$direction"; then exit 1; fi
         expected_prefix=$(printf '%s\n' "$expected" | awk -v step="$step" '{print} $0 == step {exit}')
         if [ "$step" = verify-primary-wan ]; then expected_prefix="$expected_prefix
-close-primary-wan-test"; fi
+close-primary-wan-test
+verify-isolated-layout
+local-services-off
+restore-local-wan
+restore-firewall
+restore-gateway
+restore-routing
+restore-dns-dhcp
+verify-fenced
+verify-local-gateway"; fi
+        if [ "$step" = verify-primary-forwarding ]; then expected_prefix="$expected_prefix
+refence-primary
+verify-isolated-layout
+local-services-off
+restore-local-wan
+restore-firewall
+restore-gateway
+restore-routing
+restore-dns-dhcp
+verify-fenced
+verify-local-gateway"; fi
         expect "$expected_prefix"
     done
 done
+unset FAIL_STEP
+# Failed WAN trial is a recoverable outcome only after every fallback step.
+: > "$tmp/log"
+FAIL_STEP=verify-primary-wan
+rc=0; gf_return || rc=$?
+[ "$rc" -eq 42 ]
+platform() {
+    echo "$1" >> "$tmp/log"
+    [ "$1" != verify-primary-wan ] && [ "$1" != restore-routing ]
+}
+: > "$tmp/log"
+rc=0; gf_return || rc=$?
+[ "$rc" -eq 1 ]
+! grep -qx restore-dns-dhcp "$tmp/log"
+! grep -qx reconnect-primary "$tmp/log"
 unset FAIL_STEP
 # VID 99 is only a test fixture, never a production allocation.
 [ "$(gf_layout primary 99)" = "$(printf '%s\n' '4094 3 1' '2 65566 28' '99 65538 0')" ]

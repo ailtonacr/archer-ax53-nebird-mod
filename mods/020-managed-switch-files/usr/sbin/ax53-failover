@@ -177,7 +177,15 @@ transition() {
     # require explicit reconciliation; boot must never blindly retry.
     atomic "$JOURNAL" "pending:$direction"
     sync || die "cannot sync transition intent"
-    if bounded_adapter 60 "$direction" && bounded_adapter 15 "verify-$direction"; then
+    result=0
+    bounded_adapter 180 "$direction" || result=$?
+    if [ "$result" -eq 42 ] && [ "$direction" = return ] && bounded_adapter 25 verify-takeover; then
+        atomic "$JOURNAL" stable:FAILOVER; sync
+        phase=FAILOVER; reset_samples; save_state
+        say "primary WAN trial failed; verified AX53 contingency restored"
+        return 0
+    fi
+    if [ "$result" -eq 0 ] && bounded_adapter 25 "verify-$direction"; then
         case "$direction" in takeover) next=FAILOVER;; return) next=NORMAL;; esac
         atomic "$JOURNAL" "stable:$next"
         sync || die "cannot sync transition completion"
@@ -347,7 +355,7 @@ case "${1:-}" in
         acquire; read_conf
         [ "$mode" = auto ] || die "reconciliation requires auto policy"
         [ ! -f "$SWITCH_PENDING" ] || die "switch transition pending"
-        auto_allowed && adapter_ok || die "unqualified platform or invalid commissioning"
+        adapter_ok || die "unqualified platform"
         case "$1" in
             reconcile-normal) phase=NORMAL; verification=verify-return;;
             reconcile-fallback) phase=FAILOVER; verification=verify-takeover;;
@@ -375,7 +383,16 @@ case "${1:-}" in
             # Operator explicitly requests return; the adapter must freshly
             # verify isolated primary readiness before reconnecting.
             atomic "$JOURNAL" "pending:return"; sync
-            bounded_adapter 90 recover-primary && bounded_adapter 15 verify-return ||
+            result=0
+            bounded_adapter 180 recover-primary || result=$?
+            if [ "$result" -eq 42 ] && bounded_adapter 25 verify-takeover; then
+                atomic "$JOURNAL" stable:FAILOVER; sync
+                policy="$mode:$interval:$fail_samples:$recovery_samples:$auto_return"
+                phase=FAILOVER; reset_samples; save_state
+                say "primary recovery failed; verified AX53 contingency restored"
+                exit 0
+            fi
+            [ "$result" -eq 0 ] && bounded_adapter 25 verify-return ||
                 die "primary recovery incomplete; journal retained"
             atomic "$JOURNAL" "stable:NORMAL"; sync
             policy="$mode:$interval:$fail_samples:$recovery_samples:$auto_return"
@@ -400,6 +417,16 @@ case "${1:-}" in
         done
         gf_lock_recover_stale "$LOCK" && gf_lock_recover_stale "$RUNNER" ||
             die "lock recovery failed"
+        if [ -e "$ARM" ]; then
+            read -r owner birth extra < "$ARM" || die "unreadable arming freeze"
+            case "$owner" in ''|*[!0-9]*) die "invalid arming owner";; esac
+            case "$birth" in ''|*[!0-9]*) die "invalid arming identity";; esac
+            [ -z "$extra" ] && [ "$owner" -gt 1 ] || die "invalid arming freeze"
+            if current=$(gf_proc_start "$owner"); then
+                [ "$current" != "$birth" ] || die "arming owner still active"
+            elif [ -d "/proc/$owner" ]; then die "arming owner unverifiable"; fi
+            rm -f "$ARM" || die "cannot remove stale arming freeze"
+        fi
         # No durable journal or switch intent is erased.
         ;;
     observer-running) gf_observer_pid "$RUNNER" "${2:-}" >/dev/null ;;
@@ -421,6 +448,12 @@ case "${1:-}" in
     tick) tick ;;
     tick-observe) tick observe ;;
     tick-auto) tick auto ;;
+    manual-takeover)
+        [ "$#" -eq 2 ] && [ "$2" = --confirmed-local-lab ] || die "local lab access required"
+        acquire; read_conf
+        [ "$mode" = auto ] && auto_allowed && verified_normal || die "commissioned normal auto policy required"
+        load_state; reconcile
+        transition takeover ;;
     manual-return)
         acquire; read_conf
         [ "$mode" = auto ] || die "manual return requires auto mode"
@@ -453,7 +486,13 @@ case "${1:-}" in
             fi
             if "$0" "$tick_cmd"; then :; else
                 rc=$?
-                [ "$rc" -eq 75 ] || { say "watchdog stopped (rc=$rc)" >&2; exit "$rc"; }
+                if [ "$rc" -ne 75 ]; then
+                    # Pending journal and ERROR continue to block mutations.
+                    # Keep monitoring alive so explicit recovery is possible.
+                    logger -t ax53-failover "tick blocked (rc=$rc); inspect journal" 2>/dev/null || :
+                    sleep 15
+                    continue
+                fi
             fi
             sleep "$delay"
         done ;;
@@ -463,5 +502,5 @@ case "${1:-}" in
         load_state; reconcile
         ;;
     runner-policy) acquire; read_conf; printf '%s %s\n' "$mode" "$interval" ;;
-    *) die "usage: ax53-failover init|status|tick|run|run-auto|authorize-auto --validated-local-lab|set-auto|set-auto-return 0|1|manual-return|set-observe|set-disabled|reconcile-normal|reconcile-fallback|recover-isolated|recover-primary|lock-status|recover-locks --confirmed-quiescent" ;;
+    *) die "usage: ax53-failover init|status|tick|run|run-auto|authorize-auto --validated-local-lab|set-auto|set-auto-return 0|1|manual-takeover --confirmed-local-lab|manual-return|set-observe|set-disabled|reconcile-normal|reconcile-fallback|recover-isolated|recover-primary|lock-status|recover-locks --confirmed-quiescent" ;;
 esac

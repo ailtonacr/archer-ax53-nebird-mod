@@ -54,7 +54,8 @@ if sh "$CLI" tick; then echo "FAIL unqualified auto" >&2; exit 1; fi
 cat > "$GF_LIB_ROOT/board-adapter" <<'EOF'
 #!/bin/sh
 case "$1" in
- preflight|takeover|verify-takeover|return|verify-return|verify-writers-quiescent) exit 0;;
+ preflight|takeover|verify-takeover|verify-return|verify-writers-quiescent) exit 0;;
+ return) [ ! -f "$GF_DATA_ROOT/compensated-return" ] || exit 42; exit 0;;
  recover-isolated) [ ! -e "$GF_DATA_ROOT/recovery-fail" ] && : > "$GF_DATA_ROOT/isolated";;
  verify-isolated) [ -f "$GF_DATA_ROOT/isolated" ];;
  recover-primary) [ -f "$GF_DATA_ROOT/isolated" ] && : > "$GF_DATA_ROOT/recovered-primary";;
@@ -94,6 +95,16 @@ for n in $(seq 1 25); do tick; done
 sh "$CLI" set-auto-return 1
 for n in $(seq 1 25); do tick; done
 grep -qx 'stable:NORMAL' "$GF_DATA_ROOT/gateway-failover/journal"
+# Distinct result 42 is committed only as a verified fallback.
+sh "$CLI" manual-takeover --confirmed-local-lab
+grep -qx 'stable:FAILOVER' "$GF_DATA_ROOT/gateway-failover/journal"
+: > "$GF_DATA_ROOT/compensated-return"
+for n in $(seq 1 25); do tick; done
+grep -qx 'stable:FAILOVER' "$GF_DATA_ROOT/gateway-failover/journal"
+grep -q '^FAILOVER 0 ' "$GF_RUN_ROOT/gateway-failover.state"
+rm "$GF_DATA_ROOT/compensated-return"
+for n in $(seq 1 25); do tick; done
+grep -qx 'stable:NORMAL' "$GF_DATA_ROOT/gateway-failover/journal"
 # An old runtime phase must not win over a verified durable journal.
 printf 'FAILOVER 0 unknown none 0 0 auto:5:6:24:1\n' > "$GF_RUN_ROOT/gateway-failover.state"
 tick
@@ -108,6 +119,10 @@ sh "$CLI" lock-status | grep -qx 'network=stale'
 if sh "$CLI" recover-locks; then exit 1; fi
 sh "$CLI" recover-locks --confirmed-quiescent
 [ ! -e "$GF_RUN_ROOT/ax53-network.lock" ]
+printf '2147483647 1\n' > "$GF_RUN_ROOT/gateway-failover.arm.pending"
+sh "$CLI" recover-locks --confirmed-quiescent
+[ ! -e "$GF_RUN_ROOT/gateway-failover.arm.pending" ]
+grep -qx stable:NORMAL "$GF_DATA_ROOT/gateway-failover/journal"
 # A boot-created observe runner cannot execute a tick under auto policy.
 sh "$CLI" tick-observe
 echo pending:takeover > "$GF_DATA_ROOT/gateway-failover/journal"

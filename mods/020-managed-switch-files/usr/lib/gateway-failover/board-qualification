@@ -70,13 +70,17 @@ owned_rules() {
         {bad=1}END{exit bad}' || return 1
     filter=$(gf_ipt -t filter -S) || return 1
     nat=$(gf_ipt -t nat -S) || return 1
-    printf '%s\n%s\n' "$filter" "$nat" | awk -v lan="$GF_LAN" -v wan="$GF_WAN" -v gw="$GF_GW" -v net="$GF_NET" '
+    printf '%s\n%s\n' "$filter" "$nat" | awk -v lan="$GF_LAN" -v wan="$GF_WAN" -v gw="$GF_GW" -v net="$GF_NET" -v alias="$GF_LEGACY_DNS" '
         BEGIN {
             a["-A AX53GF_IN -i " wan " -m state --state RELATED,ESTABLISHED -j ACCEPT"]=1
             a["-A AX53GF_IN -i " wan " -m state --state ESTABLISHED,RELATED -j ACCEPT"]=1
             a["-A AX53GF_IN -i " wan " -j DROP"]=1
-            a["-A AX53GF_IN -i " lan " -d " gw "/32 -p udp -m udp --dport 53 -j ACCEPT"]=1
-            a["-A AX53GF_IN -i " lan " -d " gw "/32 -p tcp -m tcp --dport 53 -j ACCEPT"]=1
+            a["-A AX53GF_IN -d " gw "/32 -i " lan " -p udp -m udp --dport 53 -j ACCEPT"]=1
+            a["-A AX53GF_IN -d " gw "/32 -i " lan " -p tcp -m tcp --dport 53 -j ACCEPT"]=1
+            if(alias!=""){
+                a["-A AX53GF_IN -d " alias "/32 -i " lan " -p udp -m udp --dport 53 -j ACCEPT"]=1
+                a["-A AX53GF_IN -d " alias "/32 -i " lan " -p tcp -m tcp --dport 53 -j ACCEPT"]=1
+            }
             a["-A AX53GF_IN -i " lan " -p udp -m udp --dport 67 -j ACCEPT"]=1
             a["-A AX53GF_IN -j RETURN"]=1
             a["-A AX53GF_FWD -s " net " -i " lan " -o " wan " -j ACCEPT"]=1
@@ -89,11 +93,34 @@ owned_rules() {
         $1=="-A" && /AX53GF_/ {if(!a[$0]||seen[$0]++)bad=1}
         END{exit bad}'
 }
+primary_forwarding() {
+    local target route tested=0 failures=0 rc
+    for target in 1.1.1.1 8.8.8.8; do
+        route=$(ip -4 route get "$target" from 172.24.0.2) || continue
+        printf '%s\n' "$route" | awk '
+            NR==1 {
+                for(i=1;i<NF;i++){
+                    if($i=="via" && $(i+1)=="172.24.0.1")gw=1
+                    if($i=="dev" && $(i+1)=="br-lan")lan=1
+                }
+            }
+            END{exit !(gw&&lan)}' || continue
+        tested=$((tested+1))
+        if ping -I 172.24.0.2 -c 1 -W 1 "$target" >/dev/null 2>&1; then return 0
+        else rc=$?; [ "$rc" -ne 1 ] || failures=$((failures+1)); fi
+    done
+    # Two confirmed failures on commissioned paths, with a healthy signed
+    # WAN reply, indicate primary forwarding failure. Unsupported probes
+    # or missing/incorrect routes remain unknown.
+    [ "$tested" -eq 2 ] && [ "$failures" -eq 2 ] && return 1
+    return 2
+}
 health() { control_matches && gf_health_fetch "$KEY" "$GF_PEER_IP"; }
 preflight() {
     local cmd
     firmware_matches && gf_managed_profile_matches "${GF_DATA_ROOT:-/tp_data}/managed-switch/config" || return 1
     for cmd in ip iptables sha256sum awk stat timeout wget od tr; do command -v "$cmd" >/dev/null || return 1; done
+    [ -z "$GF_LEGACY_DNS" ] || command -v arping >/dev/null || return 1
     gf_health_key_ok "$KEY" && gf_hmac_selftest && control_matches && native_off || return 1
     layout_matches primary || layout_matches fenced || layout_matches fallback || layout_matches wan-test
 }
@@ -112,7 +139,7 @@ case "${1:-}" in
             case "$result" in
                 healthy)
                     if layout_matches primary; then
-                        if ping -I "$GF_LAN" -c 1 -W 1 "$GF_GW" >/dev/null 2>&1; then echo healthy
+                        if primary_forwarding; then echo healthy
                         else rc=$?; if [ "$rc" -eq 1 ]; then echo down; else echo unknown; fi; fi
                     else echo healthy; fi;;
                 ready|upstream-down)
@@ -132,6 +159,7 @@ case "${1:-}" in
         result=$(health) || exit 1
         case "$result" in ready|healthy|upstream-down) exit 0;; *) exit 1;; esac;;
     verify-primary-wan) [ "$(health)" = healthy ];;
+    verify-primary-forwarding) layout_matches primary && primary_forwarding;;
     verify-writers-quiescent) ax53_vendor_quiescent;;
     commission-token)
         # Bind explicit operator commissioning to the exact profile and code.

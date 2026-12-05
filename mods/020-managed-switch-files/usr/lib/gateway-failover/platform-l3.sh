@@ -8,6 +8,7 @@ GF_NET=172.24.0.0/24
 GF_UPSTREAM=192.168.0.1
 GF_TABLE=203
 GF_RULE=10303
+GF_LEGACY_DNS=
 GF_RUN="${GF_RUN_ROOT:-/var/run}/ax53-fallback"
 gf_ip() { ip "$@"; }
 gf_ipt() { iptables "$@"; }
@@ -102,20 +103,25 @@ gf_l3_load() {
             return 1
         }
         /^#/ || /^$/ {next}
-        NF!=2 || $1 !~ /^(wan_ip|dhcp_start|dhcp_end|dns1|dns2)$/ || seen[$1]++ {bad=1; next}
+        NF!=2 || $1 !~ /^(wan_ip|dhcp_start|dhcp_end|dns1|dns2|legacy_dns_alias)$/ || seen[$1]++ {bad=1; next}
         {v[$1]=$2}
         END {
             if(bad || !host(v["wan_ip"],"192.168.0.") || v["wan_ip"]=="192.168.0.1" || v["wan_ip"]=="192.168.0.3" ||
                 !host(v["dhcp_start"],"172.24.0.") || !host(v["dhcp_end"],"172.24.0.") ||
                 !safe_dns(v["dns1"]) || !safe_dns(v["dns2"]) || v["dns1"]==v["dns2"] ||
                 v["dns1"]==v["wan_ip"] || v["dns2"]==v["wan_ip"]) exit 1
+            if(v["legacy_dns_alias"]!="" && v["legacy_dns_alias"]!="none" && v["legacy_dns_alias"]!="172.24.0.53")exit 1
+            if(v["legacy_dns_alias"]=="")v["legacy_dns_alias"]="none"
             split(v["dhcp_start"],a,"."); split(v["dhcp_end"],b,".")
             if(a[4]<3 || a[4]>b[4] || (a[4]<=53 && b[4]>=53) || (a[4]<=200 && b[4]>=200))exit 1
-            print v["wan_ip"],v["dhcp_start"],v["dhcp_end"],v["dns1"],v["dns2"]
+            print v["wan_ip"],v["dhcp_start"],v["dhcp_end"],v["dns1"],v["dns2"],v["legacy_dns_alias"]
         }' "$f") || return 1
     set -- $row
-    [ "$#" -eq 5 ] || return 1
+    [ "$#" -eq 6 ] || return 1
     GF_WAN_IP=$1 GF_POOL_START=$2 GF_POOL_END=$3 GF_DNS1=$4 GF_DNS2=$5
+    GF_LEGACY_DNS=$6
+    [ "$GF_LEGACY_DNS" != none ] || GF_LEGACY_DNS=
+    return 0
 }
 gf_has_addr() {
     local output
@@ -153,6 +159,7 @@ gf_l3_prepare_firewall() {
     gf_ipt -A AX53GF_IN -i "$GF_WAN" -j DROP &&
     gf_ipt -A AX53GF_IN -i "$GF_LAN" -d "$GF_GW" -p udp --dport 53 -j ACCEPT &&
     gf_ipt -A AX53GF_IN -i "$GF_LAN" -d "$GF_GW" -p tcp --dport 53 -j ACCEPT &&
+    gf_legacy_firewall &&
     gf_ipt -A AX53GF_IN -i "$GF_LAN" -p udp --dport 67 -j ACCEPT &&
     gf_ipt -A AX53GF_IN -j RETURN &&
     gf_ipt -A AX53GF_FWD -i "$GF_LAN" -o "$GF_WAN" -s "$GF_NET" -j ACCEPT &&
@@ -163,13 +170,38 @@ gf_l3_prepare_firewall() {
     gf_ipt -I FORWARD 1 -j AX53GF_FWD &&
     gf_ipt -t nat -I POSTROUTING 1 -j AX53GF_NAT
 }
+gf_legacy_off() {
+    [ -z "$GF_LEGACY_DNS" ] || gf_no_addr "$GF_LAN" "$GF_LEGACY_DNS/32"
+}
+gf_legacy_claim() {
+    [ -z "$GF_LEGACY_DNS" ] && return 0
+    command -v arping >/dev/null || return 1
+    gf_no_addr "$GF_LAN" "$GF_LEGACY_DNS/32" &&
+        gf_ip addr add "$GF_LEGACY_DNS/32" dev "$GF_LAN" &&
+        gf_has_addr "$GF_LAN" "$GF_LEGACY_DNS/32"
+}
+gf_legacy_release() {
+    [ -z "$GF_LEGACY_DNS" ] || gf_addr_remove "$GF_LAN" "$GF_LEGACY_DNS/32"
+}
+gf_legacy_verify() {
+    [ -z "$GF_LEGACY_DNS" ] || gf_has_addr "$GF_LAN" "$GF_LEGACY_DNS/32"
+}
+gf_legacy_announce() {
+    [ -z "$GF_LEGACY_DNS" ] && return 0
+    arping -U -I "$GF_LAN" -c 3 "$GF_LEGACY_DNS" >/dev/null 2>&1
+}
+gf_legacy_firewall() {
+    [ -z "$GF_LEGACY_DNS" ] && return 0
+    gf_ipt -A AX53GF_IN -i "$GF_LAN" -d "$GF_LEGACY_DNS" -p udp --dport 53 -j ACCEPT &&
+        gf_ipt -A AX53GF_IN -i "$GF_LAN" -d "$GF_LEGACY_DNS" -p tcp --dport 53 -j ACCEPT
+}
 gf_l3_claim() {
     gf_no_addr "$GF_LAN" "$GF_GW/24" || return 1
-    gf_no_addr "$GF_WAN" "$GF_WAN_IP/24" || return 1
+    gf_no_addr "$GF_WAN" "$GF_WAN_IP/24" && gf_legacy_off || return 1
     gf_ip link set "$GF_WAN" up &&
     gf_ip addr add "$GF_WAN_IP/24" dev "$GF_WAN" &&
     gf_ip addr add "$GF_GW/24" dev "$GF_LAN" &&
-    gf_has_addr "$GF_LAN" "$GF_GW/24" && gf_has_addr "$GF_WAN" "$GF_WAN_IP/24"
+    gf_has_addr "$GF_LAN" "$GF_GW/24" && gf_has_addr "$GF_WAN" "$GF_WAN_IP/24" && gf_legacy_claim
 }
 gf_l3_start_routing() {
     # A dedicated table gives forwarded clients and locally sourced DNS a
@@ -204,13 +236,10 @@ gf_l3_dns_record() {
         tr '\000' '\n' < "/proc/$pid/cmdline" | grep -Fxq "$GF_RUN/dnsmasq.conf" || return 1
     printf '%s\n' "$identity" > "$GF_RUN/dnsmasq.identity"
 }
-gf_l3_start_dns() {
-    [ ! -e "$GF_RUN/dnsmasq.pid" ] && [ ! -e "$GF_RUN/dnsmasq.identity" ] || return 1
-    mkdir -p "$GF_RUN" || return 1
-    umask 077
-    cat > "$GF_RUN/dnsmasq.conf" <<EOF
+gf_dns_config() {
+    cat <<EOF
 interface=$GF_LAN
-listen-address=$GF_GW
+listen-address=$GF_GW${GF_LEGACY_DNS:+,$GF_LEGACY_DNS}
 bind-interfaces
 no-resolv
 no-hosts
@@ -224,9 +253,21 @@ dhcp-option=6,$GF_GW
 dhcp-leasefile=$GF_RUN/dhcp.leases
 pid-file=$GF_RUN/dnsmasq.pid
 EOF
+}
+gf_dns_config_matches() {
+    local expected actual
+    expected=$(gf_dns_config) || return 1
+    actual=$(cat "$GF_RUN/dnsmasq.conf") || return 1
+    [ "$expected" = "$actual" ]
+}
+gf_l3_start_dns() {
+    [ ! -e "$GF_RUN/dnsmasq.pid" ] && [ ! -e "$GF_RUN/dnsmasq.identity" ] || return 1
+    mkdir -p "$GF_RUN" || return 1
+    umask 077
+    gf_dns_config > "$GF_RUN/dnsmasq.conf" || return 1
     /usr/sbin/dnsmasq --test -C "$GF_RUN/dnsmasq.conf" &&
         /usr/sbin/dnsmasq -C "$GF_RUN/dnsmasq.conf" &&
-        gf_l3_dns_record && gf_l3_dns_running
+        gf_l3_dns_record && gf_l3_dns_running && gf_legacy_announce
 }
 gf_l3_stop_dns() {
     local pid recorded current n=0
@@ -296,7 +337,7 @@ gf_remove_chain() {
 gf_l3_release() {
     [ ! -e "$GF_RUN/dnsmasq.pid" ] && [ ! -e "$GF_RUN/dnsmasq.identity" ] || return 1
     [ "$(gf_forwarding_get)" = 0 ] || return 1
-    gf_addr_remove "$GF_LAN" "$GF_GW/24" &&
+    gf_legacy_release && gf_addr_remove "$GF_LAN" "$GF_GW/24" &&
     gf_addr_remove "$GF_WAN" "$GF_WAN_IP/24" &&
     gf_remove_chain nat POSTROUTING AX53GF_NAT &&
     gf_remove_chain filter FORWARD AX53GF_FWD &&
@@ -311,27 +352,83 @@ gf_hook_first() {
     first=$(printf '%s\n' "$listing" | awk '$1=="-A" {print;exit}')
     [ "$first" = "-A $parent -j $chain" ]
 }
+gf_firewall_verify() {
+    local table listing
+    for table in filter nat; do
+        listing=$(gf_ipt -t "$table" -S) || return 1
+        printf '%s\n' "$listing" | awk -v table="$table" -v lan="$GF_LAN" -v wan="$GF_WAN" -v gw="$GF_GW" -v net="$GF_NET" -v alias="$GF_LEGACY_DNS" '
+            function expected(c,s){want[c,++total[c]]=s}
+            BEGIN {
+                if(table=="filter"){
+                    expected("AX53GF_IN","-i " wan " -m state --state ESTABLISHED,RELATED -j ACCEPT")
+                    expected("AX53GF_IN","-i " wan " -j DROP")
+                    expected("AX53GF_IN","-d " gw "/32 -i " lan " -p udp -m udp --dport 53 -j ACCEPT")
+                    expected("AX53GF_IN","-d " gw "/32 -i " lan " -p tcp -m tcp --dport 53 -j ACCEPT")
+                    if(alias!=""){
+                        expected("AX53GF_IN","-d " alias "/32 -i " lan " -p udp -m udp --dport 53 -j ACCEPT")
+                        expected("AX53GF_IN","-d " alias "/32 -i " lan " -p tcp -m tcp --dport 53 -j ACCEPT")
+                    }
+                    expected("AX53GF_IN","-i " lan " -p udp -m udp --dport 67 -j ACCEPT")
+                    expected("AX53GF_IN","-j RETURN")
+                    expected("AX53GF_FWD","-s " net " -i " lan " -o " wan " -j ACCEPT")
+                    expected("AX53GF_FWD","-d " net " -i " wan " -o " lan " -m state --state ESTABLISHED,RELATED -j ACCEPT")
+                    expected("AX53GF_FWD","-j DROP")
+                    parent["AX53GF_IN"]="INPUT"; parent["AX53GF_FWD"]="FORWARD"
+                } else {
+                    expected("AX53GF_NAT","-s " net " -o " wan " -j MASQUERADE")
+                    parent["AX53GF_NAT"]="POSTROUTING"
+                }
+            }
+            $1=="-N" && $2 in total {declared[$2]++;next}
+            $1=="-A" {
+                c=$2
+                if(c in total){
+                    line=$0;sub(/^-A [^ ]+ /,"",line)
+                    gsub(/RELATED,ESTABLISHED/,"ESTABLISHED,RELATED",line)
+                    # Canonical iptables -S order: address selectors precede interfaces.
+                    if(line!=want[c,++count[c]])bad=1
+                }
+                for(i=3;i<NF;i++)if(($i=="-j"||$i=="-g") && $(i+1) in total){
+                    target=$(i+1)
+                    if($0!="-A " parent[target] " -j " target)bad=1
+                    refs[target]++
+                }
+                if(c=="INPUT"||c=="FORWARD"||c=="POSTROUTING"){
+                    if(++pos[c]==1)first[c]=$0
+                }
+            }
+            END{
+                for(c in total)if(declared[c]!=1||count[c]!=total[c]||refs[c]!=1||
+                    first[parent[c]]!="-A " parent[c] " -j " c)bad=1
+                exit bad
+            }' || return 1
+    done
+}
 gf_routing_verify() {
     local rules routes
     rules=$(gf_rules_read) || return 1
     routes=$(gf_table_read) || return 1
     gf_rule_matches "$(gf_rule_at "$rules" "$GF_RULE")" "$GF_RULE" "$GF_NET" &&
     gf_rule_matches "$(gf_rule_at "$rules" "$((GF_RULE+1))")" "$((GF_RULE+1))" "$GF_WAN_IP/32" &&
-    printf '%s\n' "$routes" | grep -Fq "default via $GF_UPSTREAM dev $GF_WAN"
+    printf '%s\n' "$routes" | awk -v lan="$GF_LAN" -v wan="$GF_WAN" -v gw="$GF_UPSTREAM" -v net="$GF_NET" '
+        NF==0 {next}
+        $0=="default via " gw " dev " wan {seen["default"]++;next}
+        $0=="192.168.0.0/24 dev " wan " scope link" {seen["wan"]++;next}
+        $0==net " dev " lan " scope link" {seen["lan"]++;next}
+        {bad=1}
+        END{exit !(seen["default"]==1&&seen["wan"]==1&&seen["lan"]==1&&!bad)}'
 }
 gf_l3_verify() {
     gf_has_addr "$GF_LAN" "$GF_GW/24" &&
-    gf_has_addr "$GF_WAN" "$GF_WAN_IP/24" &&
+    gf_has_addr "$GF_WAN" "$GF_WAN_IP/24" && gf_legacy_verify &&
     [ "$(gf_forwarding_get)" = 1 ] &&
-    gf_hook_first filter INPUT AX53GF_IN &&
-    gf_hook_first filter FORWARD AX53GF_FWD &&
-    gf_hook_first nat POSTROUTING AX53GF_NAT &&
+    gf_firewall_verify &&
     gf_routing_verify &&
-    gf_l3_dns_running
+    gf_dns_config_matches && gf_l3_dns_running
 }
 gf_l3_off() {
     gf_no_addr "$GF_LAN" "$GF_GW/24" &&
-    gf_no_addr "$GF_WAN" "$GF_WAN_IP/24" &&
+    gf_no_addr "$GF_WAN" "$GF_WAN_IP/24" && gf_legacy_off &&
     [ "$(gf_forwarding_get)" = 0 ] &&
     [ ! -e "$GF_RUN/dnsmasq.pid" ] && [ ! -e "$GF_RUN/dnsmasq.identity" ] &&
     gf_routing_off &&

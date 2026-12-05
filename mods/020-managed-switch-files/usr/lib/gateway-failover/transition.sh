@@ -56,8 +56,27 @@ gf_finish_return() {
     platform open-primary-wan-test || return 1
     if ! platform verify-primary-wan; then
         platform close-primary-wan-test || return 1
-        return 1
+        # The primary LAN is still fenced. Restore the previous gateway
+        # under the same pending:return journal, never reconnect blindly.
+        gf_restore_fallback || return 1
+        return 42
     fi
     platform reconnect-primary || return 1
-    gf_verify_return
+    gf_verify_return || return 1
+    if ! platform verify-primary-forwarding; then
+        platform refence-primary || return 1
+        gf_restore_fallback || return 1
+        return 42
+    fi
+}
+
+gf_restore_fallback() {
+    platform verify-isolated-layout || return 1
+    platform local-services-off || return 1
+    platform restore-local-wan || return 1
+    platform restore-firewall || return 1
+    platform restore-gateway || return 1
+    platform restore-routing || return 1
+    platform restore-dns-dhcp || return 1
+    gf_verify_takeover
 }

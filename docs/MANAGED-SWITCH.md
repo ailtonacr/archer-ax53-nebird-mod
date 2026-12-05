@@ -310,3 +310,7 @@ O lock compartilhado agora identifica PID e início do processo; status coleta o
 ### Gateway failover candidate — 2026-12-05
 
 Auto controls, policy-pinned runner, authenticated OpenWrt control peer, commissioning receipt and WAN-only return trial are implemented. Factory mode stays disabled. See [qualification and recovery](GATEWAY-FAILOVER.md); actual RTL8367S readback, reserved control network, vendor ownership, cold-boot safety and hardware lab validation are required. The synthetic parser fixtures are not production evidence.
+
+### Correções pós-auditoria — 2026-12-05
+
+Validação integral de regras e rotas de fallback; retorno compensatório quando WAN ou teste LAN do primário falha, com registro estável FAILOVER somente após nova verificação. DNS legado .53 opcional, desativado por padrão; exige isolamento e teste de ARP/DNS. Watchdog mantém execução com backoff em erro, mas ainda falta supervisão de morte do processo. Ver [GATEWAY-FAILOVER.md](GATEWAY-FAILOVER.md) para bloqueantes físicos, provisionamento e boot. Não houve alteração de runtime ou flash.
