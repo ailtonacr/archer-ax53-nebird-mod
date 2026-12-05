@@ -10,7 +10,7 @@ STOCK ?= stock_decrypted.bin
 BUILD_NO := $(shell test -f BUILD && tr -d '[:space:]' < BUILD || echo 1)
 FIRMWARE_OUTPUT ?= work/Archer-AX53-ManagedSwitch-build-$(BUILD_NO).bin
 
-.PHONY: all setup tools clean test test-firmware firmware
+.PHONY: all setup tools clean test test-firmware test-md5-fix firmware
 
 all: $(TARGET)
 
@@ -42,13 +42,18 @@ test-firmware:
 	for f in mods/020-managed-switch-files/usr/lib/gateway-failover/board-qualification mods/020-managed-switch-files/usr/lib/gateway-failover/rtl-readback openwrt/gateway-failover/* scripts/test-gateway-control.sh; do sh -n "$$f" || exit 1; done
 	sh scripts/test-gateway-control.sh
 
-firmware: $(TARGET) test-firmware
+test-md5-fix: $(TARGET)
+	$(PYTHON) scripts/test-md5-fix.py $(TARGET)
+
+firmware: test-md5-fix test-firmware
 	@bash -o pipefail -c 'set -e; \
 		BUILD_NO="$$(tr -d "[:space:]" < BUILD)"; \
 		case "$$BUILD_NO" in ""|*[!0-9]*) echo "Error: BUILD must contain a positive integer" >&2; exit 1;; esac; \
 		test "$$BUILD_NO" -ge 1 || { echo "Error: BUILD must be >= 1" >&2; exit 1; }; \
 		test "$$BUILD_NO" = "$(BUILD_NO)" || { echo "Error: BUILD changed after make parsed it" >&2; exit 1; }; \
 		test -f "$(STOCK)" || { echo "Error: stock image not found: $(STOCK)" >&2; exit 1; }; \
+		test "$(BUILD_WORKSPACE_CONFIRMED)" = 1 || { echo "Use a disposable private checkout; set BUILD_WORKSPACE_CONFIRMED=1 only after verifying it" >&2; exit 1; }; \
+		test ! -e "$(FIRMWARE_OUTPUT)" && test ! -L "$(FIRMWARE_OUTPUT)" || { echo "Refusing to replace an existing firmware image" >&2; exit 1; }; \
 		mkdir -p "$(dir $(FIRMWARE_OUTPUT))"; \
 		echo "=== Managed Switch Build $$BUILD_NO ==="; \
 		echo "=== [1/6] Unpacking stock firmware ==="; \
@@ -85,7 +90,6 @@ firmware: $(TARGET) test-firmware
 		grep -Fxq "wan_vid=4094" rootfs/etc/managed-switch/default.conf || { echo "Error: stock-compatible WAN VID missing" >&2; exit 1; }; \
 		grep -Fxq "lan_vid=2" rootfs/etc/managed-switch/default.conf || { echo "Error: stock-compatible LAN VID missing" >&2; exit 1; }; \
 		echo "=== [5/6] Repacking firmware ==="; \
-		rm -f "$(FIRMWARE_OUTPUT)"; \
 		bash 02-repack-ubi.sh "$(FIRMWARE_OUTPUT)" 2>&1 | tail -8; \
 		test -s "$(FIRMWARE_OUTPUT)" || { echo "Error: firmware output missing/empty" >&2; exit 1; }; \
 		echo "=== [6/6] Firmware ready ==="; \

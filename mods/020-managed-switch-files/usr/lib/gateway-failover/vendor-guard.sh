@@ -14,6 +14,11 @@ ax53_vendor_policy_allows() {
     fi
     return 0
 }
+ax53_vendor_vlan_allowed() {
+    local data="${GF_DATA_ROOT:-/tp_data}/gateway-failover"
+    [ ! -e "$data/control.profile" ] || return 1
+    ax53_vendor_allowed && [ ! -e "$data/control.profile" ]
+}
 ax53_vendor_allowed() {
     local lib="${GF_LIB_ROOT:-/usr/lib/gateway-failover}" run="${GF_RUN_ROOT:-/var/run}"
     local identity pid start lease

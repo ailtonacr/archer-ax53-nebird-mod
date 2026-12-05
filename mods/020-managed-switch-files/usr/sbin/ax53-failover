@@ -372,7 +372,7 @@ status_snapshot() {
 }
 case "${1:-}" in
     init) acquire; read_conf ;;
-    prepare-control-linux|remove-control-linux)
+    prepare-control-linux|remove-control-linux|recover-control-linux)
         [ "$#" -eq 2 ] && [ "$2" = --confirmed-local-lab ] || die "local recovery access required"
         acquire; read_conf
         case "$mode" in disabled|observe) ;; *) die "gateway owner must be disarmed";; esac
@@ -653,5 +653,5 @@ case "${1:-}" in
         load_state; reconcile
         ;;
     runner-policy) acquire; read_conf; printf '%s %s\n' "$mode" "$interval" ;;
-    *) die "usage: ax53-failover init|status|tick|run|run-auto|prepare-control-linux --confirmed-local-lab|remove-control-linux --confirmed-local-lab|prepare-ecm --confirmed-local-lab|set-lab --confirmed-local-lab|authorize-auto --validated-local-lab|set-auto|set-auto-return 0|1|manual-takeover --confirmed-local-lab|manual-return|set-observe|set-disabled|reconcile-normal|reconcile-fallback|recover-isolated|recover-primary|diagnostics|lock-status|recover-locks --confirmed-quiescent" ;;
+    *) die "usage: ax53-failover init|status|tick|run|run-auto|prepare-control-linux --confirmed-local-lab|remove-control-linux --confirmed-local-lab|recover-control-linux --confirmed-local-lab|prepare-ecm --confirmed-local-lab|set-lab --confirmed-local-lab|authorize-auto --validated-local-lab|set-auto|set-auto-return 0|1|manual-takeover --confirmed-local-lab|manual-return|set-observe|set-disabled|reconcile-normal|reconcile-fallback|recover-isolated|recover-primary|diagnostics|lock-status|recover-locks --confirmed-quiescent" ;;
 esac

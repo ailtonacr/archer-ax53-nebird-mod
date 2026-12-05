@@ -56,6 +56,10 @@ for f in 20-firewall 20-nat 01-ipv6 03-lanv6; do
 done
 
 [ -x "$fake_root/etc/init.d/devssh" ] || fail "devssh not packaged"
+grep -Fq 'HOSTKEY_DIR=/tp_data/devssh' "$fake_root/etc/init.d/devssh" || fail "volatile SSH identity"
+for f in 20-firewall 20-nat; do
+    grep -Fq AX53_SYNC_VENDOR_CALLBACK "$fake_root/etc/hotplug.d/iface/$f" || fail "native callback escaped lease"
+done
 [ -x "$fake_root/usr/sbin/ax53-switch" ] || fail "ax53-switch not packaged"
 [ -x "$fake_root/etc/init.d/managed-switch" ] || fail "managed-switch init not packaged"
 [ -x "$fake_root/etc/hotplug.d/switch/99-managed-switch" ] || fail "managed-switch hotplug not packaged"
@@ -196,6 +200,13 @@ echo apply > "$state/managed-switch/transition.pending"
 env $ENV "$CLI" apply >/dev/null 2>&1 && fail "interrupted transition retried"
 env $ENV "$CLI" rollback >/dev/null
 [ ! -f "$state/managed-switch/transition.pending" ] || fail "rollback left pending intent"
+# A committed control profile protects physical membership, even disarmed.
+mkdir -p "$state/gateway-failover"
+: > "$state/gateway-failover/control.profile"
+: > "$log"
+env $ENV "$CLI" apply --force >/dev/null 2>&1 && fail "owned control membership reset"
+[ ! -s "$log" ] || fail "driver changed under control ownership"
+rm "$state/gateway-failover/control.profile"
 # Persistent config is data, not executable shell.
 cp "$state/managed-switch/config" "$tmp/config-good"
 printf '\nunknown=$(touch %s)\n' "$tmp/executed" >> "$state/managed-switch/config"

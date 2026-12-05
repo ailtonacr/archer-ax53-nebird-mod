@@ -151,7 +151,13 @@ gf_chain_create() {
 gf_l3_prepare_firewall() {
     # All mutating work follows fencing and durable intent. Forwarding is
     # still disabled. Chain creation is intentionally not blindly replayable.
+    local input_pos=1 forward_pos=1 rules
     [ "$(gf_forwarding_get)" = 0 ] || return 1
+    if [ -n "${GF_CONTROL_IF:-}" ]; then
+        gf_control_firewall_verify || return 1
+        input_pos=2; forward_pos=3
+    fi
+    rules=$(gf_rules_read) && gf_policy_precedence "$rules" || return 1
     gf_chain_create filter AX53GF_IN &&
     gf_chain_create filter AX53GF_FWD &&
     gf_chain_create nat AX53GF_NAT &&
@@ -166,8 +172,8 @@ gf_l3_prepare_firewall() {
     gf_ipt -A AX53GF_FWD -i "$GF_WAN" -o "$GF_LAN" -d "$GF_NET" -m state --state ESTABLISHED,RELATED -j ACCEPT &&
     gf_ipt -A AX53GF_FWD -j DROP &&
     gf_ipt -t nat -A AX53GF_NAT -s "$GF_NET" -o "$GF_WAN" -j MASQUERADE &&
-    gf_ipt -I INPUT 1 -j AX53GF_IN &&
-    gf_ipt -I FORWARD 1 -j AX53GF_FWD &&
+    gf_ipt -I INPUT "$input_pos" -j AX53GF_IN &&
+    gf_ipt -I FORWARD "$forward_pos" -j AX53GF_FWD &&
     gf_ipt -t nat -I POSTROUTING 1 -j AX53GF_NAT
 }
 gf_legacy_off() {
@@ -212,7 +218,9 @@ gf_l3_claim() {
 gf_l3_start_routing() {
     # A dedicated table gives forwarded clients and locally sourced DNS a
     # fallback route without replacing the existing management default route.
-    gf_routing_off || return 1
+    local rules
+    rules=$(gf_rules_read) || return 1
+    gf_routing_off && gf_policy_precedence "$rules" || return 1
     gf_ip route add "$GF_NET" dev "$GF_LAN" scope link table "$GF_TABLE" &&
     gf_ip route add 192.168.0.0/24 dev "$GF_WAN" scope link table "$GF_TABLE" &&
     gf_ip route add default via "$GF_UPSTREAM" dev "$GF_WAN" table "$GF_TABLE" &&
@@ -364,9 +372,10 @@ gf_hook_first() {
 }
 gf_firewall_verify() {
     local table listing
+    if [ -n "${GF_CONTROL_IF:-}" ]; then gf_control_firewall_verify || return 1; fi
     for table in filter nat; do
         listing=$(gf_ipt -t "$table" -S) || return 1
-        printf '%s\n' "$listing" | awk -v table="$table" -v lan="$GF_LAN" -v wan="$GF_WAN" -v gw="$GF_GW" -v net="$GF_NET" -v alias="$GF_LEGACY_DNS" '
+        printf '%s\n' "$listing" | awk -v table="$table" -v lan="$GF_LAN" -v wan="$GF_WAN" -v gw="$GF_GW" -v net="$GF_NET" -v alias="$GF_LEGACY_DNS" -v ctrl="${GF_CONTROL_IF:-}" '
             function expected(c,s){want[c,++total[c]]=s}
             BEGIN {
                 if(table=="filter"){
@@ -384,9 +393,11 @@ gf_firewall_verify() {
                     expected("AX53GF_FWD","-d " net " -i " wan " -o " lan " -m state --state ESTABLISHED,RELATED -j ACCEPT")
                     expected("AX53GF_FWD","-j DROP")
                     parent["AX53GF_IN"]="INPUT"; parent["AX53GF_FWD"]="FORWARD"
+                    position["INPUT"]=(ctrl!=""?2:1)
+                    position["FORWARD"]=(ctrl!=""?3:1)
                 } else {
                     expected("AX53GF_NAT","-s " net " -o " wan " -j MASQUERADE")
-                    parent["AX53GF_NAT"]="POSTROUTING"
+                    parent["AX53GF_NAT"]="POSTROUTING"; position["POSTROUTING"]=1
                 }
             }
             $1=="-N" && $2 in total {declared[$2]++;next}
@@ -404,7 +415,7 @@ gf_firewall_verify() {
                     refs[target]++
                 }
                 if(c=="INPUT"||c=="FORWARD"||c=="POSTROUTING"){
-                    if(++pos[c]==1)first[c]=$0
+                    if(++pos[c]==position[c])first[c]=$0
                 }
             }
             END{
@@ -414,10 +425,27 @@ gf_firewall_verify() {
             }' || return 1
     done
 }
+# A conservative RPDB contract: do not override or delete vendor policy.
+# Any non-local rule ahead of the fallback priorities requires review,
+# even if an operator believes its selectors are disjoint.
+gf_policy_precedence() {
+    printf '%s\n' "$1" | awk -v first="$GF_RULE" -v second="$((GF_RULE+1))" -v table="$GF_TABLE" '
+        NF==0 {next}
+        $1!~/^[0-9]+:$/ {bad=1;next}
+        {
+            p=$1; sub(/:$/,"",p); p+=0
+            if(p==0){if($0!~/^0:[[:space:]]+from all lookup local$/ || ++local_count!=1)bad=1;next}
+            if(p<second && p!=first)bad=1
+            if(p!=first && p!=second)for(i=2;i<NF;i++)
+                if(($i=="lookup"||$i=="table")&&$(i+1)==table)bad=1
+        }
+        END{exit !(local_count==1&&!bad)}'
+}
 gf_routing_verify() {
     local rules routes
     rules=$(gf_rules_read) || return 1
     routes=$(gf_table_read) || return 1
+    gf_policy_precedence "$rules" &&
     gf_rule_matches "$(gf_rule_at "$rules" "$GF_RULE")" "$GF_RULE" "$GF_NET" &&
     gf_rule_matches "$(gf_rule_at "$rules" "$((GF_RULE+1))")" "$((GF_RULE+1))" "$GF_WAN_IP/32" &&
     printf '%s\n' "$routes" | awk -v lan="$GF_LAN" -v wan="$GF_WAN" -v gw="$GF_UPSTREAM" -v net="$GF_NET" '
@@ -428,12 +456,37 @@ gf_routing_verify() {
         {bad=1}
         END{exit !(seen["default"]==1&&seen["wan"]==1&&seen["lan"]==1&&!bad)}'
 }
+gf_route_via_wan() {
+    local target="$1" source="$2" incoming="$3" output
+    if [ -n "$incoming" ]; then
+        output=$(gf_ip -4 route get "$target" from "$source" iif "$incoming") || return 1
+    else
+        output=$(gf_ip -4 route get "$target" from "$source") || return 1
+    fi
+    printf '%s\n' "$output" | awk -v target="$target" -v dev="$GF_WAN" -v gateway="$GF_UPSTREAM" '
+        NR==1 {
+            if($1!=target)bad=1
+            for(i=1;i<NF;i++){
+                if($i=="dev"){nd++;if($(i+1)!=dev)bad=1}
+                if($i=="via"){ng++;if($(i+1)!=gateway)bad=1}
+            }
+        }
+        END {exit !(nd==1&&ng==1&&!bad)}'
+}
+gf_routing_paths_verify() {
+    # Verify actual FIB lookup for the locally sourced gateway, WAN
+    # address and a representative forwarded client. Unsupported kernel
+    # lookup syntax is a failed qualification, never a presumed route.
+    gf_route_via_wan 1.1.1.1 "$GF_GW" "" &&
+    gf_route_via_wan 1.1.1.1 "$GF_WAN_IP" "" &&
+    gf_route_via_wan 1.1.1.1 "$GF_POOL_START" "$GF_LAN"
+}
 gf_l3_verify() {
     gf_has_addr "$GF_LAN" "$GF_GW/24" &&
     gf_has_addr "$GF_WAN" "$GF_WAN_IP/24" && gf_legacy_verify &&
     [ "$(gf_forwarding_get)" = 1 ] &&
     gf_firewall_verify &&
-    gf_routing_verify &&
+    gf_routing_verify && gf_routing_paths_verify &&
     gf_dns_config_matches && gf_l3_dns_running
 }
 gf_l3_addresses_services_off() {

@@ -15,6 +15,7 @@ mac=$(gf_hmac "$tmp/key" "GF1 response $nonce healthy")
 [ "$(gf_health_reply "GF1 $nonce healthy $mac" "$nonce" "$tmp/key")" = healthy ]
 if gf_health_reply "GF1 $nonce upstream-down $mac" "$nonce" "$tmp/key"; then exit 1; fi
 if gf_health_reply "GF1 $nonce healthy $mac" 00000000000000000000000000000000 "$tmp/key"; then exit 1; fi
+if gf_health_reply "$(printf 'GF1 %s\nhealthy %s' "$nonce" "$mac")" "$nonce" "$tmp/key"; then exit 1; fi
 chmod 644 "$tmp/key"
 if gf_health_key_ok "$tmp/key"; then exit 1; fi
 cat > "$tmp/profile" <<'PROFILE'
@@ -40,12 +41,24 @@ cat > "$tmp/filter" <<'FILTER'
 FILTER
 gf_ipt() { [ "$*" = "-t filter -S" ] && cat "$tmp/filter"; }
 gf_control_firewall_verify
+gf_control_partial_owned
 cp "$tmp/filter" "$tmp/filter.good"
+sed '/^-A AX53CTRL_IN -j DROP/d' "$tmp/filter.good" > "$tmp/filter"
+gf_control_partial_owned
+printf '%s\n' '-A AX53CTRL_IN -j ACCEPT' >> "$tmp/filter"
+if gf_control_partial_owned; then exit 1; fi
+cp "$tmp/filter.good" "$tmp/filter"
 sed '/^-A AX53CTRL_FWD/d' "$tmp/filter.good" > "$tmp/filter"
 if gf_control_firewall_verify; then exit 1; fi
 cp "$tmp/filter.good" "$tmp/filter"
 { printf '%s\n' '-A INPUT -j ACCEPT'; cat "$tmp/filter.good"; } > "$tmp/filter"
 if gf_control_firewall_verify; then exit 1; fi
+{ printf '%s\n' '-A INPUT -j AX53GF_IN' '-A FORWARD -j AX53GF_FWD' '-A AX53GF_IN -j ACCEPT' '-A AX53GF_FWD -j ACCEPT'; cat "$tmp/filter.good"; } > "$tmp/filter"
+if gf_control_firewall_verify; then exit 1; fi
+cp "$tmp/filter.good" "$tmp/filter"
+# Correct control hooks remain first even while fallback chains exist.
+printf '%s\n' '-A INPUT -j AX53GF_IN' '-A FORWARD -j AX53GF_FWD' '-A AX53GF_IN -j DROP' '-A AX53GF_FWD -j DROP' >> "$tmp/filter"
+gf_control_firewall_verify
 cp "$tmp/filter.good" "$tmp/filter"
 gf_ip() {
     case "$*" in

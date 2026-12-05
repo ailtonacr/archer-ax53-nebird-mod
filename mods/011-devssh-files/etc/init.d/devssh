@@ -5,7 +5,8 @@ STOP=10
 
 PROG=/usr/sbin/dropbear
 PIDFILE=/var/run/devssh.pid
-HOSTKEY=/tmp/devssh_ecdsa_host_key
+HOSTKEY_DIR=/tp_data/devssh
+HOSTKEY="$HOSTKEY_DIR/ecdsa_host_key"
 PORT=2222
 
 get_lan_ip()
@@ -28,6 +29,27 @@ lan_is_ready()
     ifconfig br-lan 2>/dev/null | grep -q "$ip"
 }
 
+prepare_hostkey()
+(
+    umask 077
+    [ -d /tp_data ] && [ ! -L /tp_data ] || exit 1
+    [ -d "$HOSTKEY_DIR" ] || mkdir -m 0700 "$HOSTKEY_DIR" || exit 1
+    [ ! -L "$HOSTKEY_DIR" ] && [ "$(stat -c '%u:%a' "$HOSTKEY_DIR")" = 0:700 ] || exit 1
+    if [ ! -e "$HOSTKEY" ] && [ ! -L "$HOSTKEY" ]; then
+        tmp=$(mktemp -d "$HOSTKEY_DIR/.generate.XXXXXX") || exit 1
+        trap 'rm -f "$tmp/key"; rmdir "$tmp"' EXIT
+        trap 'exit 1' HUP INT TERM
+        /usr/bin/dropbearkey -t ecdsa -f "$tmp/key" -s 521 >/dev/null 2>&1 || exit 1
+        chmod 0600 "$tmp/key" && sync || exit 1
+        # Link without replacing any identity created concurrently.
+        ln "$tmp/key" "$HOSTKEY" || exit 1
+        sync || exit 1
+    fi
+    [ -f "$HOSTKEY" ] && [ ! -L "$HOSTKEY" ] && [ -s "$HOSTKEY" ] &&
+        [ "$(stat -c '%u:%a' "$HOSTKEY")" = 0:600 ] &&
+        /usr/bin/dropbearkey -y -f "$HOSTKEY" >/dev/null 2>&1
+)
+
 start()
 {
     local lan_ip
@@ -47,10 +69,7 @@ start()
         return 1
     fi
 
-    if [ ! -s "$HOSTKEY" ]; then
-        /usr/bin/dropbearkey -t ecdsa -f "$HOSTKEY" -s 521 >/dev/null 2>&1
-    fi
-    [ -s "$HOSTKEY" ] || {
+    prepare_hostkey || {
         logger -t devssh "Unable to generate host key"
         return 1
     }

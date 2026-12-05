@@ -5,7 +5,7 @@
 #
 # Public-key login is proven on real hardware. Password authentication keeps
 # the vendor/system-account path intact; no password is embedded by this mod.
-# The host key is ephemeral under /tmp and forwarding is disabled.
+# The host key is generated on-device under /tp_data/devssh and forwarding is disabled.
 #
 # authorized_keys contains only a public key.
 

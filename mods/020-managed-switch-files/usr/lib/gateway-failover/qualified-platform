@@ -10,6 +10,8 @@ DRIVER=/proc/driver/rtl8367s
 . "$LIB/layout.sh"
 . "$LIB/rtl8367s.sh"
 . "$LIB/platform-l3.sh"
+. "$LIB/control-profile.sh"
+. "$LIB/control-contract.sh"
 . "$LIB/process-lock.sh"
 . "$LIB/managed-profile.sh"
 
@@ -23,7 +25,9 @@ preflight() {
     [ -x "$QUAL" ] || return 1
     "$QUAL" preflight || return 1
     gf_managed_profile_matches "${GF_DATA_ROOT:-/tp_data}/managed-switch/config" || return 1
+    gf_control_load "$DATA/board.conf" || return 1
     control=$("$QUAL" control-vid) || return 1
+    [ "$control" = "$GF_CONTROL_VID" ] || return 1
     gf_layout primary "$control" >/dev/null || return 1
     [ -w "$DRIVER/vlan" ] && [ -w "$DRIVER/port" ] || return 1
     [ -x /usr/sbin/ip ] && [ -x /usr/sbin/dnsmasq ] && command -v iptables >/dev/null || return 1
@@ -70,6 +74,7 @@ require_intent() {
 snapshot_profile() {
     gf_lock_owned_by_ancestor "$RUN/ax53-network.lock" || return 1
     grep -qx 'pending:takeover' "$DATA/journal" || return 1
+    rules=$(gf_rules_read) && gf_policy_precedence "$rules" || return 1
     rtl_verify primary "$control" && gf_l3_off &&
         "$QUAL" verify-native-services-off && "$QUAL" verify-l3-off || return 1
     # All three inputs must match the exact pre-takeover configuration.
@@ -91,7 +96,7 @@ require_recovery() {
 case "${1:-}" in
     control-plan) "$QUAL" control-plan; exit $?;;
     prepare-ecm) "$QUAL" prepare-ecm; exit $?;;
-    prepare-control-linux|remove-control-linux|verify-writers-quiescent) "$QUAL" "$1"; exit $?;;
+    prepare-control-linux|remove-control-linux|recover-control-linux|verify-writers-quiescent) "$QUAL" "$1"; exit $?;;
     preflight) preflight || fail "board/readback/control/L3 qualification incomplete"; exit 0;;
     diagnostics)
         printf '%s\n' 'Platform dispatcher present; qualification required.'

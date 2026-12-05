@@ -149,6 +149,7 @@ preflight() {
     firmware_matches && gf_managed_profile_matches "${GF_DATA_ROOT:-/tp_data}/managed-switch/config" || return 1
     for cmd in ip iptables sysctl sha256sum awk stat timeout wget od tr; do command -v "$cmd" >/dev/null || return 1; done
     command -v arping >/dev/null || return 1
+    [ -f "$DATA/control.profile" ] && cmp -s "$DATA/board.conf" "$DATA/control.profile" || return 1
     gf_health_key_ok "$KEY" && gf_hmac_selftest && control_matches && native_off || return 1
     if layout_matches primary || layout_matches fenced || layout_matches fallback || layout_matches wan-test; then return 0; fi
     # Recognized intermediate layouts are admitted only for pending recovery.
@@ -162,9 +163,20 @@ control_maintenance_gate() {
     mode=$(sed -n 's/^mode=//p' "$DATA/config") || return 1
     case "$mode" in disabled|observe) ;; *) return 1;; esac
     if [ -f "$DATA/journal" ]; then grep -qx stable:NORMAL "$DATA/journal" || return 1; fi
-    [ ! -e "$DATA/control.pending" ] || return 1
+    if [ "$1" = recover ]; then
+        [ -f "$DATA/control.profile" ] && cmp -s "$DATA/board.conf" "$DATA/control.profile" || return 1
+        if [ -e "$DATA/control.pending" ]; then
+            grep -Eq '^(install|remove)$' "$DATA/control.pending" || return 1
+        else
+            # A power loss after snapshot but before intent, or after
+            # clearing intent: never touch an active interface here.
+            [ ! -e "/sys/class/net/$GF_CONTROL_IF" ] && gf_control_chains_absent || return 1
+        fi
+    else
+        [ ! -e "$DATA/control.pending" ] || return 1
+    fi
     firmware_matches && gf_managed_profile_matches "$DATA/../managed-switch/config" &&
-        { layout_matches primary || { [ "$1" = remove ] && layout_matches unarmed; }; } &&
+        { layout_matches primary || { [ "$1" != install ] && layout_matches unarmed; }; } &&
         gf_l3_off && native_off && ax53_vendor_quiescent
 }
 control_begin() {
@@ -202,7 +214,32 @@ remove_control_linux() {
         vconfig rem "$GF_CONTROL_IF" &&
         [ ! -e "/sys/class/net/$GF_CONTROL_IF" ] &&
         gf_control_remove_firewall && { layout_matches primary || layout_matches unarmed; } || return 1
-    rm -f "$DATA/control.profile" "$DATA/control.pending" && sync
+    rm -f "$DATA/control.pending" && sync && rm -f "$DATA/control.profile" && sync
+}
+recover_control_linux() {
+    local link addresses
+    control_maintenance_gate recover || return 1
+    gf_control_partial_owned || return 1
+    if [ -e "/sys/class/net/$GF_CONTROL_IF" ]; then
+        link=$(ip -d link show dev "$GF_CONTROL_IF") || return 1
+        printf '%s\n' "$link" | grep -Eq "vlan .*id $GF_CONTROL_VID([[:space:]]|$)" || return 1
+        [ "$(cat "/sys/class/net/$GF_CONTROL_IF/iflink")" = "$(cat /sys/class/net/eth1/ifindex)" ] &&
+            [ ! -e "/sys/class/net/$GF_CONTROL_IF/master" ] || return 1
+        addresses=$(ip -4 addr show dev "$GF_CONTROL_IF") || return 1
+        printf '%s\n' "$addresses" | awk -v addr="$GF_CONTROL_IP/30" '$1=="inet" && $2!=addr{bad=1}END{exit bad}' || return 1
+        # IPv6 link-local may be present if install stopped before disabling
+        # IPv6. Never remove an interface carrying another IPv6 address.
+        addresses=$(ip -6 addr show dev "$GF_CONTROL_IF") || return 1
+        printf '%s\n' "$addresses" | awk '$1=="inet6" && $0!~/scope link([[:space:]]|$)/{bad=1}END{exit bad}' || return 1
+        command -v vconfig >/dev/null || return 1
+        gf_ip link set dev "$GF_CONTROL_IF" down && vconfig rem "$GF_CONTROL_IF" || return 1
+    fi
+    [ ! -e "/sys/class/net/$GF_CONTROL_IF" ] &&
+        gf_control_remove_partial && { layout_matches primary || layout_matches unarmed; } || return 1
+    # Clear intent only after cleanup. An orphan profile is recoverable
+    # only when the interface and both chains are independently absent.
+    rm -f "$DATA/control.pending" && sync &&
+        rm -f "$DATA/control.profile" && sync
 }
 case "${1:-}" in
     preflight) [ ! -e "$DATA/control.pending" ] && preflight;;
@@ -210,6 +247,7 @@ case "${1:-}" in
     prepare-ecm) prepare_ecm;;
     prepare-control-linux) prepare_control_linux;;
     remove-control-linux) remove_control_linux;;
+    recover-control-linux) recover_control_linux;;
     control-vid) printf '%s\n' "$GF_CONTROL_VID";;
     verify-control) [ "$#" -eq 2 ] && [ "$2" = "$GF_CONTROL_VID" ] && control_matches;;
     verify-layout) [ "$#" -eq 3 ] && [ "$3" = "$GF_CONTROL_VID" ] && layout_matches "$2";;

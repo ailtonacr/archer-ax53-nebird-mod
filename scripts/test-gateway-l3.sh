@@ -140,12 +140,39 @@ cp "$tmp/filter.good" "$tmp/filter"; cp "$tmp/nat.good" "$tmp/nat"
 sed '/MASQUERADE/d' "$tmp/nat.good" > "$tmp/nat"
 if gf_firewall_verify; then fail "missing NAT accepted"; fi
 cp "$tmp/nat.good" "$tmp/nat"
-printf '%s\n' '10303: from 172.24.0.0/24 lookup 203' '10304: from 192.168.0.250 lookup 203' > "$tmp/rules"
+printf '%s\n' '0: from all lookup local' '10303: from 172.24.0.0/24 lookup 203' '10304: from 192.168.0.250 lookup 203' > "$tmp/rules"
 printf '%s\n' 'default via 192.168.0.1 dev eth1.4094' > "$tmp/routes"
 if gf_routing_verify; then fail "missing connected routes accepted"; fi
 printf '%s\n' '192.168.0.0/24 dev eth1.4094 scope link' '172.24.0.0/24 dev br-lan scope link' >> "$tmp/routes"
 gf_routing_verify || fail "complete routes rejected"
+cp "$tmp/rules" "$tmp/rules.good"
+printf '%s\n' '100: from 172.24.0.0/24 lookup main' >> "$tmp/rules"
+if gf_routing_verify; then fail "shadowing RPDB rule accepted"; fi
+cp "$tmp/rules.good" "$tmp/rules"
+printf '%s\n' '20000: from all lookup 203' >> "$tmp/rules"
+if gf_routing_verify; then fail "foreign fallback table rule accepted"; fi
+cp "$tmp/rules.good" "$tmp/rules"
 echo "OK: exact stable firewall and routing verification (mock)"
+# Validate the combined filter layout, not just each chain independently.
+. "$LIB/control-contract.sh"
+GF_CONTROL_IF=eth1.99 GF_PEER_IP=192.168.250.2
+cat > "$tmp/control-prefix" <<'CTRL'
+-N AX53CTRL_IN
+-N AX53CTRL_FWD
+-A INPUT -i eth1.99 -j AX53CTRL_IN
+-A FORWARD -i eth1.99 -j AX53CTRL_FWD
+-A FORWARD -o eth1.99 -j AX53CTRL_FWD
+-A AX53CTRL_IN -s 192.168.250.2/32 -m state --state RELATED,ESTABLISHED -j ACCEPT
+-A AX53CTRL_IN -j DROP
+-A AX53CTRL_FWD -j DROP
+CTRL
+cat "$tmp/control-prefix" "$tmp/filter.good" > "$tmp/filter"
+gf_firewall_verify || fail "combined control/fallback chains rejected"
+{ printf '%s\n' '-A INPUT -j ACCEPT'; cat "$tmp/control-prefix" "$tmp/filter.good"; } > "$tmp/filter"
+if gf_firewall_verify; then fail "combined firewall bypass accepted"; fi
+unset GF_CONTROL_IF GF_PEER_IP
+cp "$tmp/filter.good" "$tmp/filter"
+
 
 # Existing lease DNS is optional; missing compatibility rules must fail.
 GF_LEGACY_DNS=172.24.0.53
@@ -159,3 +186,18 @@ printf '%s\n' 'inet 172.24.0.53/32 scope global br-lan' >> "$tmp/lan"
 gf_legacy_verify || fail "DNS alias missing"
 if gf_legacy_off; then fail "active legacy alias accepted as off"; fi
 echo "OK: optional DNS compatibility and exact firewall verification (mock)"
+
+GF_POOL_START=172.24.0.210
+gf_ip() {
+    case "$*" in
+        '-4 route get 1.1.1.1 from 172.24.0.1'|'-4 route get 1.1.1.1 from 192.168.0.250')
+            echo "1.1.1.1 via 192.168.0.1 dev eth1.4094";;
+        '-4 route get 1.1.1.1 from 172.24.0.210 iif br-lan')
+            echo "1.1.1.1 via 192.168.0.1 dev ${MOCK_OUT:-eth1.4094}";;
+        *) return 99;;
+    esac
+}
+gf_routing_paths_verify || fail "valid route lookups rejected"
+MOCK_OUT=br-lan
+if gf_routing_paths_verify; then fail "wrong actual forwarding path accepted"; fi
+echo "OK: actual routing lookup contract (mock)"

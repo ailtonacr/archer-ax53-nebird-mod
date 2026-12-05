@@ -321,3 +321,6 @@ Modo lab local sem transições automáticas, ciclo manual verificado antes do r
 
 ### SDK oficial recuperado — 2026-12-05
 Arquivo GPL completo validado, fonte QCASPF11_4/Iplatform fora do Git. Integração ECM pelo serviço stock, isolamento WAN antes de remover firewall, ARP do gateway e provisionamento Linux de controle com journal. A interface ASIC /proc não foi localizada nos fontes Linux pesquisados; programação física, boot frio e testes reais continuam bloqueados. Ver [GATEWAY-FAILOVER.md](GATEWAY-FAILOVER.md).
+
+### Correções de precedência e build — 2026-12-05
+Controle precede firewall de contingência; regras RPDB conflitantes são rejeitadas; perfil controle impede reset; recuperação Linux parcial explícita. SSH dev passa a gerar identidade persistente localmente. md5-fix possui teste próprio antes de firmware, com confirmação de checkout descartável. Ver [GATEWAY-FAILOVER.md](GATEWAY-FAILOVER.md). Boot frio e ASIC continuam sem homologação.

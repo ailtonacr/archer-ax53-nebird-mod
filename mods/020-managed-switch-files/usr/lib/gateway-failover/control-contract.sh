@@ -25,12 +25,11 @@ gf_control_firewall_verify() {
             }
             if(c=="INPUT"||c=="FORWARD"){
                 position[c]++
-                if(position[c]==1 && $0=="-A " c " -j AX53GF_" (c=="INPUT"?"IN":"FWD"))offset[c]=1
                 if($0 in want){
                     seen[$0]++
-                    # Candidate fallback chains can precede the control hook;
-                    # other stock accepts may not.
-                    if(position[c]-offset[c]>(c=="INPUT"?1:2))bad=1
+                    # Isolation MUST precede every fallback/vendor chain,
+                    # including while that other chain is being recovered.
+                    if(position[c]>(c=="INPUT"?1:2))bad=1
                 }
             }
             for(i=3;i<NF;i++)if(($i=="-j"||$i=="-g")&&($(i+1)=="AX53CTRL_IN"||$(i+1)=="AX53CTRL_FWD")){
@@ -99,4 +98,39 @@ gf_control_route_available() {
             if(int(addr/(2^(32-q)))==int(n(a[1])/(2^(32-q))))bad=1
         }
         END{exit bad}'
+}
+
+gf_control_partial_owned() {
+    local listing
+    listing=$(gf_ipt -t filter -S) || return 1
+    printf '%s\n' "$listing" | awk -v peer="$GF_PEER_IP/32" -v dev="$GF_CONTROL_IF" '
+        BEGIN {
+            allowed["-N AX53CTRL_IN"]=1;allowed["-N AX53CTRL_FWD"]=1
+            allowed["-A AX53CTRL_IN -s " peer " -m state --state ESTABLISHED,RELATED -j ACCEPT"]=1
+            allowed["-A AX53CTRL_IN -j DROP"]=1
+            allowed["-A AX53CTRL_FWD -j DROP"]=1
+            allowed["-A INPUT -i " dev " -j AX53CTRL_IN"]=1
+            allowed["-A FORWARD -i " dev " -j AX53CTRL_FWD"]=1
+            allowed["-A FORWARD -o " dev " -j AX53CTRL_FWD"]=1
+        }
+        /AX53CTRL_/ {
+            line=$0;gsub(/RELATED,ESTABLISHED/,"ESTABLISHED,RELATED",line)
+            if(!allowed[line]||seen[line]++)bad=1
+        }
+        END{exit bad}'
+}
+gf_control_remove_partial() {
+    local listing
+    gf_control_partial_owned || return 1
+    listing=$(gf_ipt -t filter -S) || return 1
+    if printf '%s\n' "$listing" | grep -Fxq -- "-A INPUT -i $GF_CONTROL_IF -j AX53CTRL_IN"; then
+        gf_ipt -D INPUT -i "$GF_CONTROL_IF" -j AX53CTRL_IN || return 1
+    fi
+    for direction in -i -o; do
+        if printf '%s\n' "$listing" | grep -Fxq -- "-A FORWARD $direction $GF_CONTROL_IF -j AX53CTRL_FWD"; then
+            gf_ipt -D FORWARD "$direction" "$GF_CONTROL_IF" -j AX53CTRL_FWD || return 1
+        fi
+    done
+    gf_remove_chain filter INPUT AX53CTRL_IN &&
+        gf_remove_chain filter FORWARD AX53CTRL_FWD && gf_control_chains_absent
 }

@@ -37,17 +37,18 @@ gf_health_nonce() {
     gf_hex_valid "$nonce" 32 || return 1
     printf '%s\n' "$nonce"
 }
-gf_health_reply() {
+gf_health_reply() (
     local line="$1" nonce="$2" key="$3" expected
     set -f
     set -- $line
     [ "$#" -eq 4 ] && [ "$1" = GF1 ] && [ "$2" = "$nonce" ] || return 1
     case "$3" in ready|healthy|upstream-down|not-ready) ;; *) return 1;; esac
+    [ "$line" = "GF1 $2 $3 $4" ] || return 1
     gf_hex_valid "$4" 64 || return 1
     expected=$(gf_hmac "$key" "GF1 response $2 $3") || return 1
     [ "$4" = "$expected" ] || return 1
     printf '%s\n' "$3"
-}
+)
 gf_health_fetch() {
     local nonce mac body
     nonce=$(gf_health_nonce) || return 1
