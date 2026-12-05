@@ -102,13 +102,21 @@ save_policy() {
     rm -f "$STATE"
     case "$mode" in disabled|lab) rm -f "$MONITOR_REQUEST";; esac
 }
+writers_quiescent() {
+    if [ "$1" = diagnostic ]; then
+        . "$LIB/vendor-guard.sh"
+        ax53_vendor_quiescent
+    else
+        bounded_adapter 15 verify-writers-quiescent >/dev/null 2>&1
+    fi
+}
 freeze_writers() {
     [ ! -e "$ARM" ] || die "unresolved arming freeze"
     atomic "$ARM" "$(gf_identity "$$")"
     trap 'rm -f "$ARM"; gf_lock_release "$LOCK" || :' EXIT
     trap 'exit 1' HUP INT TERM PIPE
     n=0
-    until bounded_adapter 15 verify-writers-quiescent >/dev/null 2>&1; do
+    until writers_quiescent "\${1:-qualification}"; do
         [ "$n" -lt 4 ] || die "vendor writers not quiescent or qualification unavailable"
         n=$((n+1)); sleep 1
     done
@@ -520,6 +528,18 @@ case "${1:-}" in
             say "verified primary recovered"
         fi
         ;;
+    diagnose-rtl)
+        [ "$#" -eq 4 ] && [ "$2" = --confirmed-local-lab ] || die "local diagnostic access required"
+        acquire; read_conf
+        case "$mode" in disabled|observe) ;; *) die "disarm gateway owner first";; esac
+        [ ! -e "$SWITCH_PENDING" ] && [ ! -e "$DATA/gateway-failover/control.pending" ] || die "pending network transition"
+        if [ -f "$JOURNAL" ]; then grep -qx stable:NORMAL "$JOURNAL" || die "gateway journal pending"; fi
+        . "$LIB/managed-profile.sh"
+        gf_managed_profile_matches "$DATA/managed-switch/config" || die "managed switch profile required for diagnostic writer leases"
+        freeze_writers diagnostic
+        # Candidate diagnostics only. Never writes the receipt or policy.
+        timeout -k 2 90 "$LIB/rtl-getter-probe" "$3" "$4"
+        ;;
     diagnostics)
         # Read only; no config creation or secret disclosure.
         bounded_adapter 25 diagnostics ;;
@@ -653,5 +673,5 @@ case "${1:-}" in
         load_state; reconcile
         ;;
     runner-policy) acquire; read_conf; printf '%s %s\n' "$mode" "$interval" ;;
-    *) die "usage: ax53-failover init|status|tick|run|run-auto|prepare-control-linux --confirmed-local-lab|remove-control-linux --confirmed-local-lab|recover-control-linux --confirmed-local-lab|prepare-ecm --confirmed-local-lab|set-lab --confirmed-local-lab|authorize-auto --validated-local-lab|set-auto|set-auto-return 0|1|manual-takeover --confirmed-local-lab|manual-return|set-observe|set-disabled|reconcile-normal|reconcile-fallback|recover-isolated|recover-primary|diagnostics|lock-status|recover-locks --confirmed-quiescent" ;;
+    *) die "usage: ax53-failover init|status|tick|run|run-auto|prepare-control-linux --confirmed-local-lab|remove-control-linux --confirmed-local-lab|recover-control-linux --confirmed-local-lab|prepare-ecm --confirmed-local-lab|set-lab --confirmed-local-lab|authorize-auto --validated-local-lab|set-auto|set-auto-return 0|1|manual-takeover --confirmed-local-lab|manual-return|set-observe|set-disabled|reconcile-normal|reconcile-fallback|recover-isolated|recover-primary|diagnose-rtl --confirmed-local-lab ABI CONTROL_VID|diagnostics|lock-status|recover-locks --confirmed-quiescent" ;;
 esac

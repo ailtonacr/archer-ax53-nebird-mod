@@ -87,7 +87,7 @@ mkdir -p "$R/etc/gateway-failover" "$R/usr/lib/gateway-failover"
 cp "$FILES/etc/gateway-failover/default.conf" "$R/etc/gateway-failover/default.conf"
 cp "$FILES/etc/init.d/gateway-failover" "$R/etc/init.d/gateway-failover"
 cp "$FILES/usr/sbin/ax53-failover" "$R/usr/sbin/ax53-failover"
-for file in board-adapter qualified-platform board-qualification rtl-readback rtl-readback.awk control-profile.sh control-contract.sh health-auth.sh core.sh layout.sh rtl8367s.sh transition.sh vendor-guard.sh platform-l3.sh process-lock.sh managed-profile.sh; do
+for file in board-adapter qualified-platform board-qualification rtl-readback rtl-readback.awk rtl-getter-probe rtl-getter.awk rtl-log-delta.awk control-profile.sh control-contract.sh health-auth.sh core.sh layout.sh rtl8367s.sh transition.sh vendor-guard.sh platform-l3.sh process-lock.sh managed-profile.sh; do
   cp "$FILES/usr/lib/gateway-failover/$file" "$R/usr/lib/gateway-failover/$file"
 done
 python3 "$PROJECT_ROOT/scripts/patch-gateway-vendor-guards.py" "$R"
@@ -96,7 +96,8 @@ cp "$FILES/etc/gateway-failover/platform.conf.example" "$R/etc/gateway-failover/
 chmod 0644 "$R/etc/gateway-failover/platform.conf.example"
 cp "$FILES/etc/gateway-failover/board.conf.example" "$R/etc/gateway-failover/board.conf.example"
 chmod 0644 "$R/etc/gateway-failover/board.conf.example" "$R/usr/lib/gateway-failover/rtl-readback.awk"
-chmod 0755 "$R/usr/lib/gateway-failover/board-qualification" "$R/usr/lib/gateway-failover/rtl-readback"
+chmod 0755 "$R/usr/lib/gateway-failover/board-qualification" "$R/usr/lib/gateway-failover/rtl-readback" "$R/usr/lib/gateway-failover/rtl-getter-probe"
+chmod 0644 "$R/usr/lib/gateway-failover/rtl-getter.awk" "$R/usr/lib/gateway-failover/rtl-log-delta.awk"
 [ ! -e "$R/etc/gateway-failover/board.conf" ] && [ ! -e "$R/etc/gateway-failover/control.key" ] || exit 1
 chmod 0644 "$R/usr/lib/gateway-failover/"*.sh "$R/etc/gateway-failover/default.conf"
 grep -Fxq 'mode=disabled' "$R/etc/gateway-failover/default.conf" || exit 1

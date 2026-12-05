@@ -110,6 +110,13 @@ PORT PVID INGRESS ACCEPT
 TABLE
 check() { awk -v control=99 -v mode="$1" -f "$LIB/rtl-readback.awk" "$2"; }
 check primary "$tmp/primary"
+# Sparse snapshots cannot be used as live complete-table qualification.
+if awk -v require_full=1 -v control=99 -v mode=primary -f "$LIB/rtl-readback.awk" "$tmp/primary"; then exit 1; fi
+awk '/^PORT PVID/{for(i=1;i<=4094;i++)if(i!=2&&i!=99&&i!=4094)print i,0,0}{print}' "$tmp/primary" > "$tmp/full"
+awk -v require_full=1 -v control=99 -v mode=primary -f "$LIB/rtl-readback.awk" "$tmp/full"
+sed 's/^100 0 0$/100 2 0/' "$tmp/full" > "$tmp/full-bad"
+if awk -v require_full=1 -v control=99 -v mode=primary -f "$LIB/rtl-readback.awk" "$tmp/full-bad"; then exit 1; fi
+
 sed -e 's/^2 65566 /2 65564 /' -e 's/^1 2 1 /1 99 1 /' "$tmp/primary" > "$tmp/wan"
 check wan-test "$tmp/wan"
 sed 's/^4094 3 /4094 1 /' "$tmp/wan" > "$tmp/fenced"

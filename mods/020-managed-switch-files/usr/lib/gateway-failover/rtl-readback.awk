@@ -30,6 +30,7 @@ $0=="PORT PVID INGRESS ACCEPT" || $0=="port pvid ingress accept" {if(!vhdr || ph
 }
 END {
     if(!vhdr||!phdr)bad=1
+    if(require_full)for(v=1;v<=4094;v++)if(!seen_vlan[v])bad=1
     for(port in ports)if(!seen_port[port])bad=1
     if(mode=="primary" || mode=="unarmed" || mode=="wan-test" || mode=="wan-test-pvid")want(4094,3,1)
     else if(mode=="fenced" || mode=="wan-fenced" || mode=="lan-fenced")want(4094,1,1)

@@ -1,5 +1,6 @@
 #!/bin/sh
-# Read live proc tables only. Unknown vendor output fails closed.
+# Read live complete tables only; getter diagnostics cannot qualify layout.
+# Stock ABI is unconfirmed. Refuse sparse/partial dumps in runtime.
 set -eu
 LIB="${GF_LIB_ROOT:-/usr/lib/gateway-failover}"
 [ "$#" -eq 2 ] || exit 2
@@ -9,4 +10,4 @@ case "$2" in ''|0*|*[!0-9]*) exit 2;; esac
 vlan=$(cat /proc/driver/rtl8367s/vlan) || exit 1
 port=$(cat /proc/driver/rtl8367s/port) || exit 1
 [ -n "$vlan" ] && [ -n "$port" ] || exit 1
-printf '%s\n%s\n' "$vlan" "$port" | awk -v mode="$1" -v control="$2" -f "$LIB/rtl-readback.awk"
+printf '%s\n%s\n' "$vlan" "$port" | awk -v require_full=1 -v mode="$1" -v control="$2" -f "$LIB/rtl-readback.awk"

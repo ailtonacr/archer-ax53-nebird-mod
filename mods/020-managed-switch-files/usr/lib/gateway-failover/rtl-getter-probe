@@ -1,0 +1,60 @@
+#!/bin/sh
+# Explicit local diagnostic ONLY. No setters, no reset, no register reads,
+# no log clearing. Query syntax is a candidate until confirmed on stock.
+set -eu
+umask 077
+LIB="\${GF_LIB_ROOT:-/usr/lib/gateway-failover}"
+RUN="\${GF_RUN_ROOT:-/var/run}"
+. "$LIB/process-lock.sh"
+[ "$#" -eq 2 ] || exit 2
+abi=$1; control=$2
+case "$control" in ''|0*|*[!0-9]*) exit 2;; esac
+[ "\${#control}" -le 4 ] && [ "$control" -le 4093 ] && [ "$control" -ne 2 ] || exit 2
+case "$abi" in
+    stock-candidate)
+        [ -w /proc/driver/rtl8367s/vlan ] && [ -w /proc/driver/rtl8367s/port ] || exit 1;;
+    extphy-reference)
+        [ -w /proc/driver/extphy/rtl8367s ] || exit 1;;
+    *) exit 2;;
+esac
+gf_lock_owned_by_ancestor "$RUN/ax53-network.lock" || exit 1
+[ -f "$RUN/gateway-failover.arm.pending" ] || exit 1
+command -v dmesg >/dev/null || exit 1
+tmp=$(mktemp -d "$RUN/rtl-getter.XXXXXX") || exit 1
+trap 'rm -f "$tmp/before" "$tmp/after" "$tmp/delta" "$tmp/result"; rmdir "$tmp"' EXIT
+trap 'exit 1' HUP INT TERM PIPE
+query() {
+    local kind="$1" id="$2" node args
+    case "$kind" in
+        vlan) node=vlan; args="get $id";;
+        pvid|ptype) node=port; args="$kind get $id";;
+        isolation) node=port; args="isoget $id";;
+        *) return 2;;
+    esac
+    if [ "$abi" = extphy-reference ]; then
+        case "$kind" in
+            vlan|pvid|ptype) args="$kind get $id";;
+            isolation) args="port isoget $id";;
+        esac
+        node=/proc/driver/extphy/rtl8367s
+    else node="/proc/driver/rtl8367s/$node"; fi
+    dmesg > "$tmp/before" || return 1
+    # Keep only exact allowlisted getter syntax. Kernel may print instead
+    # of returning the result through the proc read operation.
+    printf '%s\n' "$args" > "$node" || return 1
+    dmesg > "$tmp/after" || return 1
+    awk -f "$LIB/rtl-log-delta.awk" "$tmp/before" "$tmp/after" > "$tmp/delta" || return 1
+    awk -v kind="$kind" -v id="$id" -f "$LIB/rtl-getter.awk" "$tmp/delta"
+}
+# No partial output is published as a completed snapshot. The selected
+# getter IDs do not enumerate all VLANs or prove ingress filtering.
+for vid in 2 4094 "$control"; do
+    query vlan "$vid" >> "$tmp/result" || { echo "unverified VLAN getter: $vid" >&2; exit 1; }
+done
+for port in 0 1 2 3 4 16; do
+    for kind in pvid ptype isolation; do
+        query "$kind" "$port" >> "$tmp/result" || { echo "unverified $kind getter: port $port" >&2; exit 1; }
+    done
+done
+printf '%s\n' "abi=$abi" "qualification=INCOMPLETE" "ingress=UNKNOWN" "vlan_inventory=PARTIAL" "correlation=BEST_EFFORT"
+cat "$tmp/result"

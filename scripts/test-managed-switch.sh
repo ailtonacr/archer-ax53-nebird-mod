@@ -73,6 +73,9 @@ done
 [ "$(grep -Fxc '::respawn:/usr/sbin/ax53-failover supervise' "$fake_root/etc/inittab")" -eq 1 ] || fail "init supervisor missing"
 [ -x "$fake_root/usr/lib/gateway-failover/qualified-platform" ] || fail "platform dispatcher missing"
 [ -x "$fake_root/usr/lib/gateway-failover/board-qualification" ] || fail "qualification implementation missing"
+[ -x "$fake_root/usr/lib/gateway-failover/rtl-getter-probe" ] || fail "getter diagnostic missing"
+[ -r "$fake_root/usr/lib/gateway-failover/rtl-getter.awk" ] || fail "getter parser missing"
+[ -r "$fake_root/usr/lib/gateway-failover/rtl-log-delta.awk" ] || fail "log delta parser missing"
 [ ! -e "$fake_root/etc/gateway-failover/control.key" ] || fail "control secret packaged"
 
 grep -Fq 'call("_index")' "$fake_root/usr/lib/lua/luci/controller/admin/managed_switch.lua" || fail "controller route is not stock-dispatch style"
