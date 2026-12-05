@@ -62,16 +62,41 @@ local function parse_status_output(output)
         cpu_lan = 1,
         cpu_wan = 0,
         config = "/tp_data/managed-switch/config",
-        driver_vlan = ""
+        driver_vlan = "",
+        driver_port = "",
+        driver_readback = "unavailable",
+        linux_vlans = {},
+        linux_bridges = {},
+        linux_links = {}
     }
 
-    local raw, in_driver = {}, false
+    local vlan_raw, port_raw, section = {}, {}, "config"
+    local sections = {
+        ["--- rtl8367s/vlan ---"] = "vlan",
+        ["--- rtl8367s/port ---"] = "port",
+        ["--- linux/vlan ---"] = "linux_vlan",
+        ["--- linux/bridge ---"] = "linux_bridge",
+        ["--- linux/link ---"] = "linux_link"
+    }
     for line in tostring(output):gmatch("[^\r\n]+") do
-        if line == "--- rtl8367s/vlan ---" then
-            in_driver = true
-        elseif in_driver then
-            raw[#raw + 1] = line
-        else
+        if sections[line] then
+            section = sections[line]
+        elseif section == "vlan" then
+            vlan_raw[#vlan_raw + 1] = line
+        elseif section == "port" then
+            port_raw[#port_raw + 1] = line
+        elseif section == "linux_vlan" then
+            local iface, vid, parent = line:match("^([%w_.:-]+)|(%d+)|([%w_.:-]+)$")
+            if iface and tonumber(vid)>=1 and tonumber(vid)<=4094 then
+                data.linux_vlans[#data.linux_vlans+1] = {iface=iface,vid=tonumber(vid),parent=parent}
+            end
+        elseif section == "linux_bridge" then
+            local bridge, iface = line:match("^([%w_.:-]+)|([%w_.:-]+)$")
+            if bridge then data.linux_bridges[#data.linux_bridges+1] = {bridge=bridge,iface=iface} end
+        elseif section == "linux_link" then
+            local iface, state = line:match("^([%w_.:-]+)|([%w_]+)$")
+            if iface then data.linux_links[#data.linux_links+1] = {iface=iface,state=state} end
+        elseif section == "config" then
             local key, value = line:match("^([%w_]+)=(.*)$")
             if key and value then
                 if key == "enabled" or key == "wan_vid" or key == "lan_vid"
@@ -85,7 +110,11 @@ local function parse_status_output(output)
             end
         end
     end
-    data.driver_vlan = table.concat(raw, "\n")
+    data.driver_vlan = table.concat(vlan_raw, "\n")
+    data.driver_port = table.concat(port_raw, "\n")
+    if data.driver_vlan:match("%S") or data.driver_port:match("%S") then
+        data.driver_readback = "raw-unverified"
+    end
     return data
 end
 

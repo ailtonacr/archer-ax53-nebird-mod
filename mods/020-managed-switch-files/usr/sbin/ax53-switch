@@ -8,6 +8,9 @@ DEFAULT_CONF="$ETC_ROOT/managed-switch/default.conf"
 STATE_DIR="$TP_DATA_ROOT/managed-switch"
 CONF="${MS_CONF:-$STATE_DIR/config}"
 TEST_LOG="${MS_TEST_LOG:-}"
+PROC_ROOT="${MS_PROC_ROOT:-/proc}"
+SYS_ROOT="${MS_SYS_ROOT:-/sys}"
+
 
 die()
 {
@@ -376,6 +379,37 @@ EOF
     log "saved profile: WAN vlan=$wan_vid, LAN vlan=$lan_vid, trunk=LAN$trunk_port, access=[$access_ports], cpu_lan=$cpu_lan, cpu_wan=$cpu_wan"
 }
 
+# Read-only Linux view; never substitute this for ASIC membership/PVID.
+# Keep output machine-readable, bounded, and independent of driver logs.
+linux_status()
+{
+    local name path vid parent member oper mac
+    echo "--- linux/vlan ---"
+    if [ -r "$PROC_ROOT/net/vlan/config" ]; then
+        awk -F'|' 'NF==3 {
+            for(i=1;i<=3;i++)gsub(/^[ \t]+|[ \t]+$/,"",$i)
+            if($1~/^[a-zA-Z0-9_.:-]+$/&&$2~/^[0-9]+$/&&$2>=1&&$2<=4094&&$3~/^[a-zA-Z0-9_.:-]+$/)
+                print $1 "|" $2 "|" $3
+        }' "$PROC_ROOT/net/vlan/config" | head -n 128
+    fi
+    echo "--- linux/bridge ---"
+    for path in "$SYS_ROOT"/class/net/*/brif; do
+        [ -d "$path" ] || continue
+        name=$(basename "$(dirname "$path")")
+        for member in "$path"/*; do
+            [ -e "$member" ] || continue
+            printf '%s|%s\n' "$name" "$(basename "$member")"
+        done
+    done | head -n 128
+    echo "--- linux/link ---"
+    for path in "$SYS_ROOT"/class/net/*; do
+        [ -d "$path" ] || continue
+        name=$(basename "$path")
+        oper=$(cat "$path/operstate" 2>/dev/null) || oper=unknown
+        case "$oper" in up|down|unknown|dormant|lowerlayerdown|notpresent|testing) ;; *) oper=unknown;; esac
+        printf '%s|%s\n' "$name" "$oper"
+    done | head -n 128
+}
 show_status()
 {
     load_config
@@ -392,10 +426,18 @@ cpu_lan=$cpu_lan
 cpu_wan=$cpu_wan
 EOF
 
-    if [ -z "$TEST_LOG" ] && [ -r "$DRIVER_ROOT/vlan" ]; then
-        echo "--- rtl8367s/vlan ---"
-        cat "$DRIVER_ROOT/vlan" 2>/dev/null || true
+    # Never send arbitrary queries or setters just to render the UI.
+    # Some vendor proc nodes are command-only and return EOF on read.
+    echo "--- rtl8367s/vlan ---"
+    if [ -r "$DRIVER_ROOT/vlan" ]; then
+        head -c 8192 "$DRIVER_ROOT/vlan" 2>/dev/null || true
     fi
+    printf '\n--- rtl8367s/port ---\n'
+    if [ -r "$DRIVER_ROOT/port" ]; then
+        head -c 8192 "$DRIVER_ROOT/port" 2>/dev/null || true
+    fi
+    printf '\n'
+    linux_status
 }
 
 usage()

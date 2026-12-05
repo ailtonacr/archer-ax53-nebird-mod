@@ -40,6 +40,23 @@ if DEVSSH_AUTHORIZED_KEY_FILE="$tmp/invalid.pub" ROOTFS_DIR="$fake_root" bash -e
 DEVSSH_AUTHORIZED_KEY_FILE="$tmp/test-key.pub" ROOTFS_DIR="$fake_root" bash -e mods/011-devssh.sh >/dev/null
 cmp -s "$tmp/test-key.pub" "$fake_root/etc/dropbear/authorized_keys" || fail "wrong operator key packaged"
 grep -Fq 'HOSTKEY_DIR=/tp_data/devssh' "$fake_root/etc/init.d/devssh" || fail "volatile host identity"
+if grep -q 'stat -c' "$fake_root/etc/init.d/devssh"; then fail "stock BusyBox has no stat"; fi
+# Source init functions without calling start/stop. Fixtures model the native
+# ls -nd format and IP output; no Dropbear process or real interface is changed.
+(
+    . "$fake_root/etc/init.d/devssh"
+    uci(){ echo 192.168.0.1; }
+    ip(){ printf '%s\n' '    inet 172.24.0.2/24 scope global br-lan'; }
+    [ "$(get_lan_ip)" = 172.24.0.2 ] || fail "stale UCI address preferred"
+    lan_is_ready 172.24.0.2 || fail "live LAN not recognized"
+    ls(){ echo 'drwx------ 2 0 0 160 Dec 5 01:00 /tp_data/devssh'; }
+    root_mode /tp_data/devssh drwx------ || fail "root directory rejected"
+    ls(){ echo 'drwx------ 2 1000 1000 160 Dec 5 01:00 /tp_data/devssh'; }
+    if root_mode /tp_data/devssh drwx------; then fail "non-root key dir accepted"; fi
+    ls(){ echo '-rw-r--r-- 1 0 0 100 Dec 5 01:00 /tp_data/devssh/key'; }
+    if root_mode /tp_data/devssh/key -rw-------; then fail "world readable private key accepted"; fi
+)
+
 grep -Eq '^[[:space:]]*-s[[:space:]\\]*$' "$fake_root/etc/init.d/devssh" || fail "password login enabled"
 [ ! -e "$fake_root/tp_data/devssh/ecdsa_host_key" ] || fail "private host key packaged"
 ROOTFS_DIR="$fake_root" bash -e mods/020-managed-switch.sh >/dev/null
@@ -133,6 +150,25 @@ ENV="MS_ETC_ROOT=$fake_root/etc MS_TP_DATA_ROOT=$state MS_TEST_LOG=$log"
 
 env $ENV "$CLI" init >/dev/null
 env $ENV "$CLI" check | grep -Fxq OK || fail "config validation failed"
+# Live Linux state is intentionally independent of the saved VLAN profile.
+mkdir -p "$tmp/proc/net/vlan" "$tmp/sys/class/net/br-lan/brif" "$tmp/sys/class/net/eth1.2" "$tmp/sys/class/net/eth1.4094" "$tmp/driver"
+printf '%s\n' 'VLAN Dev name | VLAN ID' 'Name-Type: VLAN_NAME_TYPE_RAW_PLUS_VID_NO_PAD' 'eth1.2 | 2 | eth1' 'eth1.4094 | 4094 | eth1' > "$tmp/proc/net/vlan/config"
+ln -s "$tmp/sys/class/net/eth1.2" "$tmp/sys/class/net/br-lan/brif/eth1.2"
+printf 'up\n' > "$tmp/sys/class/net/eth1.2/operstate"
+printf 'down\n' > "$tmp/sys/class/net/eth1.4094/operstate"
+: > "$tmp/driver/vlan"; : > "$tmp/driver/port"; : > "$log"
+env $ENV MS_PROC_ROOT="$tmp/proc" MS_SYS_ROOT="$tmp/sys" MS_DRIVER_ROOT="$tmp/driver" "$CLI" status > "$tmp/status"
+grep -Fxq 'eth1.2|2|eth1' "$tmp/status" || fail "Linux VLAN missing"
+grep -Fxq 'eth1.4094|4094|eth1' "$tmp/status" || fail "WAN Linux VLAN missing"
+grep -Fxq 'br-lan|eth1.2' "$tmp/status" || fail "bridge membership missing"
+grep -Fxq 'eth1.4094|down' "$tmp/status" || fail "link state missing"
+[ ! -s "$log" ] || fail "status wrote to driver"
+[ ! -s "$tmp/driver/vlan" ] && [ ! -s "$tmp/driver/port" ] || fail "status changed read-only driver fixtures"
+# Test the actual stock Lua controller with mocked transport and output.
+if command -v lua5.1 >/dev/null; then
+    lua5.1 scripts/test-recovery-status.lua "$fake_root/usr/lib/lua/luci/controller/admin/managed_switch.lua" "$tmp/status"
+fi
+
 
 : > "$log"
 env $ENV "$CLI" apply >/dev/null

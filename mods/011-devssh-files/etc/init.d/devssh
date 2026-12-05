@@ -9,24 +9,36 @@ HOSTKEY_DIR=/tp_data/devssh
 HOSTKEY="$HOSTKEY_DIR/ecdsa_host_key"
 PORT=2222
 
+# Use the live bridge address, not a possibly stale UCI value.
 get_lan_ip()
 {
-    local ip
-    ip="$(uci -q get network.lan.ipaddr)"
-    if [ -z "$ip" ]; then
-        ip="$(
-            ifconfig br-lan 2>/dev/null |
-            sed -ne 's/.* addr: *\([0-9.]*\).*/\1/p' |
-            head -n1
-        )"
+    local configured addresses
+    configured="$(uci -q get network.lan.ipaddr 2>/dev/null)" || configured=
+    addresses="$(ip -4 addr show dev br-lan 2>/dev/null | awk '$1=="inet"{split($2,a,"/");print a[1]}')"
+    if [ -z "$addresses" ]; then
+        addresses="$(ifconfig br-lan 2>/dev/null | sed -ne 's/.* addr: *\([0-9.]*\).*/\1/p')"
     fi
-    echo "$ip"
+    printf '%s\n' "$addresses" | awk -v preferred="$configured" '
+        /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ {
+            n=split($0,a,".");valid=(n==4&&a[1]>0&&a[1]!=127&&a[1]<224)
+            for(i=1;i<=4;i++)if(a[i]>255)valid=0
+            if(valid&&!seen[$0]++){count++;only=$0;if($0==preferred)match_ip=$0}
+        }
+        END{if(match_ip!="")print match_ip;else if(count==1)print only;else exit 1}'
 }
 
 lan_is_ready()
 {
-    local ip="$1"
-    ifconfig br-lan 2>/dev/null | sed -ne 's/.* addr: *\([0-9.]*\).*/\1/p' | grep -Fxq "$ip"
+    [ -n "$1" ] && [ "$(get_lan_ip)" = "$1" ]
+}
+
+# Stock BusyBox has ls but not stat. Do not relax root ownership or modes.
+root_mode()
+{
+    local path="$1" mode="$2"
+    ls -nd "$path" 2>/dev/null | awk -v mode="$mode" '
+        NR==1 {ok=($1==mode&&$3=="0")}
+        END{exit !(NR==1&&ok)}'
 }
 
 prepare_hostkey()
@@ -34,7 +46,7 @@ prepare_hostkey()
     umask 077
     [ -d /tp_data ] && [ ! -L /tp_data ] || exit 1
     [ -d "$HOSTKEY_DIR" ] || mkdir -m 0700 "$HOSTKEY_DIR" || exit 1
-    [ ! -L "$HOSTKEY_DIR" ] && [ "$(stat -c '%u:%a' "$HOSTKEY_DIR")" = 0:700 ] || exit 1
+    [ ! -L "$HOSTKEY_DIR" ] && root_mode "$HOSTKEY_DIR" drwx------ || exit 1
     if [ ! -e "$HOSTKEY" ] && [ ! -L "$HOSTKEY" ]; then
         tmp=$(mktemp -d "$HOSTKEY_DIR/.generate.XXXXXX") || exit 1
         trap 'rm -f "$tmp/key"; rmdir "$tmp"' EXIT
@@ -46,7 +58,7 @@ prepare_hostkey()
         sync || exit 1
     fi
     [ -f "$HOSTKEY" ] && [ ! -L "$HOSTKEY" ] && [ -s "$HOSTKEY" ] &&
-        [ "$(stat -c '%u:%a' "$HOSTKEY")" = 0:600 ] &&
+        root_mode "$HOSTKEY" -rw------- &&
         /usr/bin/dropbearkey -y -f "$HOSTKEY" >/dev/null 2>&1
 )
 

@@ -58,7 +58,7 @@ function template() {
 <header><div class="ms-top"><div><h1>Switch / VLAN</h1><div class="ms-muted">Archer AX53 · RTL8367S · Rede</div></div><button class="ms-secondary" data-act="close">Voltar</button></div></header>
 <main>
 <div data-role="toast" class="ms-toast"></div>
-<div class="ms-warn"><strong>Salvar não altera o switch.</strong> O RTL8367S só é reprogramado ao clicar em <strong>Aplicar agora</strong>. No primeiro cutover, mantenha acesso por Wi-Fi ou por uma porta access. Não use o perfil gerenciado simultaneamente com IPTV/VLAN customizado da TP-Link.</div>
+<div class="ms-warn"><strong>Salvar não altera o switch.</strong> <strong>Aplicar agora</strong> reprograma o RTL8367S; o perfil ativo também é reaplicado no boot ou hotplug. No primeiro cutover, mantenha acesso por Wi-Fi ou por uma porta access. Não use o perfil gerenciado simultaneamente com IPTV/VLAN customizado da TP-Link.</div>
 <div class="ms-grid"><section>
 <div class="ms-card"><div style="display:flex;justify-content:space-between;align-items:center;gap:10px"><h2 style="margin:0;font-size:17px">Perfil gerenciado</h2><span data-role="badge" class="ms-badge ms-off">Carregando…</span></div>
 <form data-role="form" style="margin-top:16px"><div class="ms-fields">
@@ -69,8 +69,8 @@ function template() {
 <div class="ms-advanced"><label><input data-f="cpuLan" type="checkbox"> CPU na VLAN LAN <span class="ms-small">(mantém eth1.2 / br-lan / Wi-Fi; exige VLAN LAN 2)</span></label><label><input data-f="cpuWan" type="checkbox"> CPU na VLAN WAN <span class="ms-small">(normalmente desligado; exige VLAN WAN 4094)</span></label></div>
 <div data-role="locked" class="ms-locked">O perfil está ativo. Desabilite/restaure stock antes de editar para evitar divergência entre estado persistente e tabela L2.</div>
 <div class="ms-actions"><button class="ms-primary" type="submit" data-act="save">Salvar configuração</button><button class="ms-warning" type="button" data-act="apply">Aplicar agora</button><button class="ms-danger" type="button" data-act="rollback">Rollback stock</button></div></form></div>
-<div class="ms-card"><h2 style="font-size:17px;margin-top:0">Topologia resultante</h2><table><thead><tr><th>Porta</th><th>Modo</th><th>Untagged/PVID</th><th>Tagged</th></tr></thead><tbody data-role="topology"></tbody></table></div>
-</section><aside><div class="ms-card"><h2 style="font-size:17px;margin-top:0">Estado persistente</h2><div data-role="summary" class="ms-small">Carregando…</div></div><div class="ms-card"><h2 style="font-size:17px;margin-top:0">Tabela VLAN ativa</h2><pre data-role="driver">Carregando…</pre></div></aside></div></main>`;
+<div class="ms-card"><h2 style="font-size:17px;margin-top:0">Topologia prevista pelo perfil</h2><table><thead><tr><th>Porta</th><th>Modo</th><th>Untagged/PVID</th><th>Tagged</th></tr></thead><tbody data-role="topology"></tbody></table></div>
+</section><aside><div class="ms-card"><h2 style="font-size:17px;margin-top:0">Estado persistente</h2><div data-role="summary" class="ms-small">Carregando…</div></div><div class="ms-card"><h2 style="font-size:17px;margin-top:0">Rede observada no Linux</h2><p class="ms-small">VLANs e bridges realmente presentes no kernel. Não comprova a tabela física do RTL8367S.</p><table><thead><tr><th>Interface</th><th>VID</th><th>Parent</th></tr></thead><tbody data-role="linux-vlans"></tbody></table><h3 style="font-size:14px">Bridges</h3><table><thead><tr><th>Bridge</th><th>Membro</th><th>Link</th></tr></thead><tbody data-role="linux-bridges"></tbody></table><h3 style="font-size:14px">Interfaces</h3><table><thead><tr><th>Interface</th><th>Estado</th></tr></thead><tbody data-role="linux-links"></tbody></table><button class="ms-secondary" type="button" data-act="refresh">Atualizar estado</button></div><div class="ms-card"><h2 style="font-size:17px;margin-top:0">Leitura física RTL8367S</h2><p data-role="driver-note" class="ms-small">Carregando…</p><pre data-role="driver">Carregando…</pre></div></aside></div></main>`;
 }
 
 export function openManagedSwitch() {
@@ -120,6 +120,7 @@ export function openManagedSwitch() {
     q('[data-act="save"]').disabled = busy || on || !state || !changed;
     q('[data-act="apply"]').disabled = busy || !state || changed;
     q('[data-act="rollback"]').disabled = busy || !state;
+    q('[data-act="refresh"]').disabled = busy;
     q('[data-role="locked"]').className = "ms-locked" + (on ? " show" : "");
     const badge = q('[data-role="badge"]');
     if (changed && !on) { badge.textContent="Alterações não salvas"; badge.className="ms-badge ms-dirty"; }
@@ -155,7 +156,24 @@ export function openManagedSwitch() {
     draftAccess=new Set(String(d.access_ports||"").split(/\s+/).filter(Boolean)); draftAccess.delete(currentTrunk);
     f.cpuLan.checked=Number(d.cpu_lan)===1; f.cpuWan.checked=Number(d.cpu_wan)===1;
     q('[data-role="summary"]').textContent="Perfil: "+(d.profile||"—")+"\nConfig: "+(d.config||"—")+"\nTrunk: LAN"+d.trunk_port+"\nAccess: "+(d.access_ports||"—")+"\nCPU LAN: "+(Number(d.cpu_lan)===1?"sim":"não")+"\nCPU WAN: "+(Number(d.cpu_wan)===1?"sim":"não");
-    q('[data-role="driver"]').textContent=d.driver_vlan||"Tabela não disponível";
+    const array = value => Array.isArray(value) ? value : [];
+    const links = array(d.linux_links);
+    const states = new Map(links.map(x=>[x.iface,x.state]));
+    function rows(role, values, cols) {
+      const body=q('[data-role="'+role+'"]'); body.textContent="";
+      for (const valuesRow of values) {
+        const tr=document.createElement("tr");
+        for (const value of valuesRow) { const td=document.createElement("td"); td.textContent=String(value??"—"); tr.appendChild(td); }
+        body.appendChild(tr);
+      }
+      if(!values.length){const tr=document.createElement("tr");const td=document.createElement("td");td.colSpan=cols;td.textContent="Sem dados disponíveis";tr.appendChild(td);body.appendChild(tr);}
+    }
+    rows("linux-vlans",array(d.linux_vlans).map(x=>[x.iface,x.vid,x.parent]),3);
+    rows("linux-bridges",array(d.linux_bridges).map(x=>[x.bridge,x.iface,states.get(x.iface)]),3);
+    rows("linux-links",links.map(x=>[x.iface,x.state]),2);
+    const raw=[d.driver_vlan&&"VLAN:\n"+d.driver_vlan,d.driver_port&&"Portas:\n"+d.driver_port].filter(Boolean).join("\n\n");
+    q('[data-role="driver-note"]').textContent=raw?"Saída bruta do driver; formato e completude não homologados.":"O driver não devolveu uma tabela por leitura direta. O perfil acima não é confirmação física.";
+    q('[data-role="driver"]').textContent=raw||"Leitura física indisponível";
     renderPorts();
   }
   async function refresh() {
@@ -172,6 +190,7 @@ export function openManagedSwitch() {
   }
 
   q('[data-act="close"]').onclick=close;
+  q('[data-act="refresh"]').onclick=()=>{if(!busy)refresh()};
   f.trunk.onchange=()=>{const next=f.trunk.value;if(currentTrunk&&currentTrunk!==next)draftAccess.add(currentTrunk);draftAccess.delete(next);currentTrunk=next;renderPorts()};
   [f.wan,f.lan,f.cpuLan,f.cpuWan].forEach(el=>el.oninput=()=>{renderTopology();syncControls()});
   q('[data-role="form"]').onsubmit=e=>{e.preventDefault();if(enabled())return toast("Desabilite/restaure stock antes de editar.",false);const error=validate();if(error)return toast(error,false);action("save",draft(),"Configuração salva; switch físico não foi alterado.")};

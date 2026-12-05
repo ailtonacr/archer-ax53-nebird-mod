@@ -315,3 +315,20 @@ UBIFS tools; export DEVSSH_AUTHORIZED_KEY_FILE as an absolute path to the
 operator's public key, then make firmware BUILD_WORKSPACE_CONFIRMED=1
 STOCK=/absolute/path/to/verified/stock_decrypted.bin. A full build requires
 the stock decryption and toolchain gates in the Homelab recovery runbook.
+
+### Recovery follow-up: stock SSH and live network view
+
+The recovery image's SSH service depended on stat, which is absent from the
+extracted stock BusyBox and its applet links. Replace with ls -nd numeric
+ownership/mode check, and select the observed br-lan address (prefer UCI only
+when present on the bridge). Root public-key-only policy is unchanged. The
+actual live service must still be checked after flashing; port 2222 refused
+connections before this correction.
+
+Switch/VLAN status now shows Linux VLAN devices from /proc/net/vlan/config,
+bridge membership and link state from sysfs. The expected profile is labeled
+as such; raw VLAN/port proc reads remain separate and are never interpreted
+as complete ASIC state. Refresh is read-only and bounded; no getter writes,
+reset, or configuration change is sent by the status path. Empty results are
+explicitly unavailable. Physical RTL8367S readback still requires a trusted
+terminal and ABI validation.
