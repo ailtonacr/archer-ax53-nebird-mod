@@ -19,6 +19,11 @@ package.loaded["luci.sys"] = {
             if cmd:find("'set-disabled'", 1, true) then gateway = gateway:gsub("mode=observe", "mode=disabled") end
             return "\n__AX53_RC:0\n"
         end
+        if cmd:find("/etc/init.d/gateway-failover", 1, true) then
+            if cmd:find("'start'",1,true) then gateway=gateway:gsub("running=no","running=yes") end
+            if cmd:find("'stop'",1,true) then gateway=gateway:gsub("running=yes","running=no") end
+            return "\n__AX53_RC:0\n"
+        end
         if cmd:find("'status'", 1, true) then return result .. "\n__AX53_RC:0\n" end
         return "mock mutation\n__AX53_RC:0\n"
     end,

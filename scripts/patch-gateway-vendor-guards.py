@@ -9,16 +9,18 @@ source = '. /usr/lib/gateway-failover/vendor-guard.sh'
 guard = 'ax53_vendor_allowed || { logger -t ax53-switch "vendor writer blocked by gateway policy"; return 1; }'
 exitguard = 'ax53_vendor_allowed || { lock -u /var/run/switch-set.lock; logger -t ax53-switch "vendor VLAN writer blocked"; exit 1; }'
 
+planned = {}
+
 def patch(path, edits):
     target = root / path
-    text = target.read_text()
+    text = planned.get(target, target.read_text())
     for anchor, replacement in edits:
         if replacement in text:
             continue
         if text.count(anchor) != 1:
             raise SystemExit("vendor guard anchor mismatch: " + path + ": " + repr(anchor))
         text = text.replace(anchor, replacement, 1)
-    target.write_text(text)
+    planned[target] = text
 
 # This hook is called directly by IPTV as well as via hotplug-call.
 # Do not run custom apply from here: it would nest the vendor lock.
@@ -36,3 +38,29 @@ patch("lib/iptv/iptv_core.sh", [
     (name + "()\n{\n", name + "()\n{\n    " + marker + "\n    " + source + "\n    " + guard + "\n")
     for name in ("iptv_start", "iptv_stop", "iptv_restart")
 ])
+
+# Native L3 writers observed in the stock snapshot. Guard the public init
+# entrypoints, plus asynchronous iface callbacks, before they mutate state.
+# This does not claim all binary/in-flight writers are covered. Qualification
+# must independently prove quiescence and exact state before auto can run.
+native_services = {
+    "firewall": ("start", "stop", "restart", "reload"),
+    "nat": ("start", "stop", "restart", "reload"),
+    "network": ("start", "stop", "restart", "reload", "shutdown"),
+    "networkx": ("boot", "start", "stop"),
+    "dnsmasq": ("start", "stop", "restart"),
+    "radvd": ("start", "stop"),
+    "dhcp6s": ("start", "stop"),
+}
+for service, methods in native_services.items():
+    patch("etc/init.d/" + service, [
+        ("\n" + name + "() {\n", "\n" + name + "() {\n    " + marker + "\n    " + source + "\n    " + guard + "\n")
+        for name in methods
+    ])
+iface_guard = 'ax53_vendor_allowed || { logger -t ax53-switch "vendor L3 callback blocked"; exit 1; }'
+for hook in ("20-firewall", "20-nat", "01-ipv6", "03-lanv6"):
+    path = "etc/hotplug.d/iface/" + hook
+    # Anchor at the shebang (unique in these tracked scripts).
+    patch(path, [("#!/bin/sh\n", "#!/bin/sh\n" + marker + "\n" + source + "\n" + iface_guard + "\n")])
+for target, text in planned.items():
+    target.write_text(text)

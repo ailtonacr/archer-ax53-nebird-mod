@@ -87,7 +87,7 @@ mkdir -p "$R/etc/gateway-failover" "$R/usr/lib/gateway-failover"
 cp "$FILES/etc/gateway-failover/default.conf" "$R/etc/gateway-failover/default.conf"
 cp "$FILES/etc/init.d/gateway-failover" "$R/etc/init.d/gateway-failover"
 cp "$FILES/usr/sbin/ax53-failover" "$R/usr/sbin/ax53-failover"
-for file in board-adapter qualified-platform core.sh layout.sh rtl8367s.sh transition.sh vendor-guard.sh platform-l3.sh; do
+for file in board-adapter qualified-platform core.sh layout.sh rtl8367s.sh transition.sh vendor-guard.sh platform-l3.sh process-lock.sh managed-profile.sh; do
   cp "$FILES/usr/lib/gateway-failover/$file" "$R/usr/lib/gateway-failover/$file"
 done
 python3 "$PROJECT_ROOT/scripts/patch-gateway-vendor-guards.py" "$R"
@@ -97,5 +97,6 @@ chmod 0644 "$R/etc/gateway-failover/platform.conf.example"
 [ ! -e "$R/usr/lib/gateway-failover/board-qualification" ] || { echo "Error: unreviewed board qualification in rootfs" >&2; exit 1; }
 chmod 0644 "$R/usr/lib/gateway-failover/"*.sh "$R/etc/gateway-failover/default.conf"
 grep -Fxq 'mode=disabled' "$R/etc/gateway-failover/default.conf" || exit 1
-ln -sfn "../init.d/gateway-failover" "$R/etc/rc.d/S99zgateway-failover"
+ln -sfn "../init.d/gateway-failover" "$R/etc/rc.d/S99gateway-failover"
+ln -sfn "../init.d/gateway-failover" "$R/etc/rc.d/K04gateway-failover"
 echo "### Managed switch installed (disabled by default, stock SPA/API integration) ###"

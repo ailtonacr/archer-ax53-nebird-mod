@@ -15,6 +15,9 @@ SWITCH_PENDING="$DATA/managed-switch/transition.pending"
 CLOCK="${GF_CLOCK_FILE:-/proc/uptime}"
 ADAPTER="$LIB/board-adapter"
 . "$LIB/core.sh"
+. "$LIB/process-lock.sh"
+MAINTENANCE="$RUN/ax53-lock-recovery.lock"
+RUNNER="$RUN/gateway-failover.runner"
 die() { echo "ax53-failover: $*" >&2; exit 1; }
 say() { logger -t ax53-failover "$*" 2>/dev/null || :; echo "$*"; }
 atomic() {
@@ -56,15 +59,14 @@ read_conf() {
     [ "$fail_samples" -ge 2 ] && [ "$recovery_samples" -ge 2 ] || die "insufficient hysteresis"
 }
 acquire() {
-    # Directory lock releases on ordinary exit via this trap; no stale PID
-    # guessing, no parallel transition. The caller must resolve stale lock.
     mkdir -p "$RUN"
-    if ! mkdir "$LOCK" 2>/dev/null; then
-        echo "network controller busy or stale lock" >&2
-        exit 75
-    fi
-    trap 'rmdir "$LOCK" 2>/dev/null || :' EXIT
-    trap 'exit 1' HUP INT TERM
+    gf_lock_acquire "$LOCK" "$MAINTENANCE" || {
+        rc=$?
+        echo "network controller busy or lock recovery required" >&2
+        exit "$rc"
+    }
+    trap 'gf_lock_release "$LOCK" || :' EXIT
+    trap 'exit 1' HUP INT TERM PIPE
 }
 bounded_adapter() {
     limit=$1; shift
@@ -94,7 +96,7 @@ block() {
 }
 load_state() {
     phase=NORMAL count=0 probe=unknown action=none last=0 since=0
-    policy="$mode:$interval:$fail_samples:$recovery_samples"
+    policy="$mode:$interval:$fail_samples:$recovery_samples:$auto_return"
     if [ -f "$STATE" ]; then
         read -r phase count probe action last since previous_policy extra < "$STATE" || die "invalid runtime state"
         [ -z "${extra:-}" ] || die "invalid runtime state fields"
@@ -180,6 +182,7 @@ reconcile() {
 tick() {
     acquire
     read_conf
+    if [ "${1:-}" = observe ] && [ "$mode" != observe ]; then return 0; fi
     if [ "$mode" = disabled ]; then
         # Disabled ticks cannot mutate hardware or discard unresolved evidence.
         if [ ! -f "$JOURNAL" ]; then rm -f "$STATE"; fi
@@ -225,6 +228,21 @@ tick() {
         case "$action" in takeover|return) transition "$action";; esac
     fi
 }
+status_snapshot() {
+    freshness=never
+        if [ "$mode" = disabled ]; then freshness=disabled
+        elif [ "$last" -gt 0 ]; then
+            now=$(monotonic_now)
+            if [ "$now" -ge "$last" ] && [ $((now-last)) -le $((interval*3)) ]; then freshness=recent; else freshness=stale; fi
+        fi
+        printf 'mode=%s\nphase=%s\nconsecutive=%s\nprobe=%s\naction=%s\nlast_sample=%s\nfirst_sample=%s\n' "$mode" "$phase" "$count" "$probe" "$action" "$last" "$since"
+        printf 'freshness=%s\n' "$freshness"
+        running=no
+        if gf_observer_pid "$RUNNER" >/dev/null; then running=yes; fi
+        printf 'running=%s\n' "$running"
+        if adapter_ok; then echo adapter=qualified; else echo adapter=unqualified; fi
+        if [ -f "$JOURNAL" ]; then printf 'journal='; cat "$JOURNAL"; else echo journal=none; fi
+}
 case "${1:-}" in
     init) acquire; read_conf ;;
     set-observe|set-disabled)
@@ -251,25 +269,10 @@ case "${1:-}" in
         ;;
     status)
         acquire; read_conf; load_state
-        freshness=never
-        if [ "$mode" = disabled ]; then freshness=disabled
-        elif [ "$last" -gt 0 ]; then
-            now=$(monotonic_now)
-            if [ "$now" -ge "$last" ] && [ $((now-last)) -le $((interval*3)) ]; then freshness=recent; else freshness=stale; fi
-        fi
-        printf 'mode=%s\nphase=%s\nconsecutive=%s\nprobe=%s\naction=%s\nlast_sample=%s\nfirst_sample=%s\n' "$mode" "$phase" "$count" "$probe" "$action" "$last" "$since"
-        printf 'freshness=%s\n' "$freshness"
-        running=no
-        if [ -r "$RUN/gateway-failover.runner/pid" ]; then
-            pid=$(cat "$RUN/gateway-failover.runner/pid")
-            case "$pid" in ""|*[!0-9]*) ;; *)
-                if [ "$pid" -gt 1 ] && kill -0 "$pid" 2>/dev/null && [ -r "/proc/$pid/cmdline" ] &&
-                    tr '\000' '\n' < "/proc/$pid/cmdline" | grep -Fxq /usr/sbin/ax53-failover; then running=yes; fi;;
-            esac
-        fi
-        printf 'running=%s\n' "$running"
-        if adapter_ok; then echo adapter=qualified; else echo adapter=unqualified; fi
-        if [ -f "$JOURNAL" ]; then printf 'journal='; cat "$JOURNAL"; else echo journal=none; fi ;;
+        snapshot=$(status_snapshot) || die "cannot collect status"
+        gf_lock_release "$LOCK" || die "cannot release network lock"
+        trap - EXIT
+        printf '%s\n' "$snapshot" ;;
     reconcile-normal|reconcile-fallback)
         acquire; read_conf
         [ "$mode" = auto ] || die "reconciliation requires auto policy"
@@ -281,12 +284,72 @@ case "${1:-}" in
         esac
         # Readback-only reconciliation; never replay a half-complete transition.
         bounded_adapter 15 "$verification" || die "physical reconciliation failed"
-        policy="$mode:$interval:$fail_samples:$recovery_samples"
+        policy="$mode:$interval:$fail_samples:$recovery_samples:$auto_return"
         atomic "$JOURNAL" "stable:$phase"
         sync
         reset_samples; save_state
         ;;
+    recover-isolated|recover-primary)
+        acquire; read_conf
+        [ "$mode" = auto ] || die "recovery requires auto policy"
+        [ ! -f "$SWITCH_PENDING" ] || die "managed-switch transition pending"
+        [ -f "$JOURNAL" ] || die "no unresolved gateway transition"
+        case "$(cat "$JOURNAL")" in pending:takeover|pending:return) ;; *) die "journal not pending";; esac
+        adapter_ok || die "unqualified platform"
+        if [ "$1" = recover-isolated ]; then
+            bounded_adapter 90 recover-isolated && bounded_adapter 15 verify-isolated ||
+                die "isolated recovery incomplete; journal retained"
+            say "verified isolated state; journal retained, primary not reconnected"
+        else
+            bounded_adapter 15 verify-isolated || die "recover-isolated required"
+            # Operator explicitly requests return; the adapter must freshly
+            # verify isolated primary readiness before reconnecting.
+            atomic "$JOURNAL" "pending:return"; sync
+            bounded_adapter 90 recover-primary && bounded_adapter 15 verify-return ||
+                die "primary recovery incomplete; journal retained"
+            atomic "$JOURNAL" "stable:NORMAL"; sync
+            policy="$mode:$interval:$fail_samples:$recovery_samples:$auto_return"
+            phase=NORMAL; reset_samples; save_state
+            say "verified primary recovered"
+        fi
+        ;;
+    lock-status)
+        printf 'network=%s\nrunner=%s\nmaintenance=%s\n'             "$(gf_lock_state "$LOCK")" "$(gf_lock_state "$RUNNER")" "$(gf_lock_state "$MAINTENANCE")"
+        ;;
+    recover-locks)
+        [ "$#" -eq 2 ] && [ "$2" = --confirmed-quiescent ] ||
+            die "requires local maintenance and verified absence of all writers/children"
+        mkdir -p "$RUN"
+        # Exclusive recovery guard; all normal acquisitions check it before
+        # and after creating their own lock. Never clear a live/unknown lock.
+        gf_lock_acquire "$MAINTENANCE" "$RUN/ax53-no-nested-recovery" || die "maintenance busy"
+        trap 'gf_lock_release "$MAINTENANCE" || :' EXIT
+        trap 'exit 1' HUP INT TERM PIPE
+        for d in "$LOCK" "$RUNNER"; do
+            case "$(gf_lock_state "$d")" in absent|stale) ;; *) die "live or unverifiable lock: $d";; esac
+        done
+        gf_lock_recover_stale "$LOCK" && gf_lock_recover_stale "$RUNNER" ||
+            die "lock recovery failed"
+        # No durable journal or switch intent is erased.
+        ;;
+    observer-running) gf_observer_pid "$RUNNER" >/dev/null ;;
+    observer-stop)
+        case "$(gf_lock_state "$RUNNER")" in
+            absent) exit 0;;
+            live) ;;
+            *) die "observer identity not verified; inspect locks";;
+        esac
+        pid=$(gf_observer_pid "$RUNNER") || die "observer identity not verified"
+        kill "$pid" || die "observer signal failed"
+        n=0
+        while [ "$(gf_lock_state "$RUNNER")" = live ]; do
+            [ "$n" -lt 15 ] || die "observer did not stop"
+            n=$((n+1)); sleep 1
+        done
+        [ "$(gf_lock_state "$RUNNER")" = absent ] || die "observer lock needs recovery"
+        ;;
     tick) tick ;;
+    tick-observe) tick observe ;;
     manual-return)
         acquire; read_conf
         [ "$mode" = auto ] || die "manual return requires auto mode"
@@ -301,30 +364,28 @@ case "${1:-}" in
         fi
         transition return ;;
     run)
-        # Read policy exclusively under the same lock as writers. The runner
-        # has its own singleton lock; tick owns the network lock separately.
+        # This service is observe-only, even if policy is changed between
+        # reading it and calling tick. Auto requires a separate qualified path.
         mkdir -p "$RUN"
-        runner="$RUN/gateway-failover.runner"
-        mkdir "$runner" 2>/dev/null || die "runner already active or stale"
-        trap 'rm -f "$runner/pid"; rmdir "$runner" 2>/dev/null || :' EXIT
+        gf_lock_acquire "$RUNNER" "$MAINTENANCE" || die "runner active or recovery required"
+        trap 'gf_lock_release "$RUNNER" || :' EXIT
         trap 'exit 0' HUP INT TERM
-        printf '%s\n' "$$" > "$runner/pid"
         while :; do
             if snapshot=$("$0" runner-policy); then
                 set -- $snapshot
-                [ "$1" != disabled ] || exit 0
+                [ "$1" = observe ] || exit 0
                 delay=$2
             else
                 rc=$?
                 [ "$rc" -eq 75 ] || exit "$rc"
                 sleep 2; continue
             fi
-            if "$0" tick; then :; else
+            if "$0" tick-observe; then :; else
                 rc=$?
                 [ "$rc" -eq 75 ] || { say "watchdog stopped (rc=$rc)" >&2; exit "$rc"; }
             fi
             sleep "$delay"
         done ;;
     runner-policy) acquire; read_conf; printf '%s %s\n' "$mode" "$interval" ;;
-    *) die "usage: ax53-failover init|status|tick|run|manual-return|set-observe|set-disabled|reconcile-normal|reconcile-fallback" ;;
+    *) die "usage: ax53-failover init|status|tick|run|manual-return|set-observe|set-disabled|reconcile-normal|reconcile-fallback|recover-isolated|recover-primary|lock-status|recover-locks --confirmed-quiescent" ;;
 esac

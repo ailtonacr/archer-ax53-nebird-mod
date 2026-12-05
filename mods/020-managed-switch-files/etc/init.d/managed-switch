@@ -5,7 +5,8 @@ STOP=5
 
 start()
 {
-    /usr/sbin/ax53-switch apply
+    /usr/sbin/ax53-switch apply || return 1
+    /etc/init.d/gateway-failover start
 }
 
 stop()

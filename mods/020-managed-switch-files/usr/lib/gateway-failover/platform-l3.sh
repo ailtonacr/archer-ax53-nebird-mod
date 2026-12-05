@@ -11,6 +11,74 @@ GF_RULE=10303
 GF_RUN="${GF_RUN_ROOT:-/var/run}/ax53-fallback"
 gf_ip() { ip "$@"; }
 gf_ipt() { iptables "$@"; }
+gf_forwarding_get() { cat /proc/sys/net/ipv4/ip_forward; }
+gf_forwarding_set() {
+    case "$1" in 0|1) ;; *) return 1;; esac
+    printf '%s\n' "$1" > /proc/sys/net/ipv4/ip_forward
+}
+# Read errors must not be interpreted as empty routing state. The known
+# iproute2 missing-table error is the only nonzero response accepted as empty.
+gf_table_read() {
+    local output
+    if output=$(LC_ALL=C gf_ip -4 route show table "$GF_TABLE" 2>&1); then
+        printf '%s\n' "$output"
+    else
+        case "$output" in
+            'Error: ipv4: FIB table does not exist.'|'Error: ipv4: FIB table does not exist.
+Dump terminated') return 0;;
+            *) return 1;;
+        esac
+    fi
+}
+gf_rules_read() { gf_ip -4 rule show; }
+gf_rule_at() {
+    local rules="$1" priority="$2"
+    printf '%s\n' "$rules" | awk -v p="$priority:" '$1==p {print}'
+}
+gf_rule_matches() {
+    local rule="$1" priority="$2" source="$3"
+    printf '%s\n' "$rule" | awk -v p="$priority:" -v src="$source" -v table="$GF_TABLE" '
+        BEGIN {short=src; sub(/\/32$/,"",short)}
+        NF==5 && $1==p && $2=="from" && ($3==src || $3==short) &&
+        $4=="lookup" && $5==table {n++}
+        END {exit !(NR==1 && n==1)}'
+}
+gf_rule_remove() {
+    local priority="$1" source="$2" rules entry
+    rules=$(gf_rules_read) || return 1
+    entry=$(gf_rule_at "$rules" "$priority") || return 1
+    [ -n "$entry" ] || return 0
+    gf_rule_matches "$entry" "$priority" "$source" || return 1
+    gf_ip -4 rule del priority "$priority" from "$source" lookup "$GF_TABLE" || return 1
+    rules=$(gf_rules_read) || return 1
+    [ -z "$(gf_rule_at "$rules" "$priority")" ]
+}
+gf_routing_off() {
+    local table rules
+    table=$(gf_table_read) || return 1
+    rules=$(gf_rules_read) || return 1
+    [ -z "$table" ] && [ -z "$(gf_rule_at "$rules" "$GF_RULE")" ] &&
+        [ -z "$(gf_rule_at "$rules" "$((GF_RULE+1))")" ]
+}
+gf_route_remove() {
+    local dest="$1" output entry
+    shift
+    output=$(gf_table_read) || return 1
+    entry=$(printf '%s\n' "$output" | awk -v d="$dest" '$1==d {print}')
+    [ -n "$entry" ] || return 0
+    # The independent ownership gate must have verified every table entry.
+    # Delete only the precise route we installed, never flush the whole table.
+    [ "$(printf '%s\n' "$entry" | wc -l)" -eq 1 ] || return 1
+    gf_ip -4 route del "$dest" "$@" table "$GF_TABLE" || return 1
+    output=$(gf_table_read) || return 1
+    [ -z "$(printf '%s\n' "$output" | awk -v d="$dest" '$1==d {print}')" ]
+}
+gf_addr_remove() {
+    if gf_has_addr "$1" "$2"; then
+        gf_ip addr del "$2" dev "$1" || return 1
+    fi
+    gf_no_addr "$1" "$2"
+}
 
 # Strict data-only profile; the disjoint fallback pool and WAN address must
 # be reserved in the actual network before qualification.
@@ -21,13 +89,26 @@ gf_l3_load() {
         function oct(s) {return s ~ /^(0|[1-9][0-9]?[0-9]?)$/ && s+0<=255}
         function ipv4(s, a,n,i) { n=split(s,a,"."); if(n!=4)return 0; for(i=1;i<=4;i++)if(!oct(a[i]))return 0; return 1 }
         function host(s,p, a) {split(s,a,"."); return ipv4(s) && index(s,p)==1 && a[4]>0 && a[4]<255}
+        function safe_dns(s,a) {
+            if(!ipv4(s))return 0
+            split(s,a,".")
+            # Reject loopback, unspecified, link-local, multicast/reserved,
+            # the Homelab LAN and CGNAT/NetBird addresses. An upstream modem
+            # resolver is permitted subject to independent path validation.
+            if(a[1]==0 || a[1]==127 || a[1]>=224 ||
+               (a[1]==169 && a[2]==254) ||
+               (a[1]==100 && a[2]>=64 && a[2]<=127) ||
+               (a[1]==172 && a[2]==24 && a[3]==0))return 0
+            return 1
+        }
         /^#/ || /^$/ {next}
         NF!=2 || $1 !~ /^(wan_ip|dhcp_start|dhcp_end|dns1|dns2)$/ || seen[$1]++ {bad=1; next}
         {v[$1]=$2}
         END {
             if(bad || !host(v["wan_ip"],"192.168.0.") || v["wan_ip"]=="192.168.0.1" || v["wan_ip"]=="192.168.0.3" ||
                 !host(v["dhcp_start"],"172.24.0.") || !host(v["dhcp_end"],"172.24.0.") ||
-                !ipv4(v["dns1"]) || !ipv4(v["dns2"]) || v["dns1"]==v["dns2"]) exit 1
+                !safe_dns(v["dns1"]) || !safe_dns(v["dns2"]) || v["dns1"]==v["dns2"] ||
+                v["dns1"]==v["wan_ip"] || v["dns2"]==v["wan_ip"]) exit 1
             split(v["dhcp_start"],a,"."); split(v["dhcp_end"],b,".")
             if(a[4]<3 || a[4]>b[4] || (a[4]<=53 && b[4]>=53) || (a[4]<=200 && b[4]>=200))exit 1
             print v["wan_ip"],v["dhcp_start"],v["dhcp_end"],v["dns1"],v["dns2"]
@@ -47,16 +128,24 @@ gf_no_addr() {
     printf '%s\n' "$output" | awk -v addr="$2" '$1=="inet" && $2==addr {found=1} END{exit found}'
 }
 gf_chain_present() { gf_ipt -t "$1" -S "$2" >/dev/null 2>&1; }
+gf_chain_absent() {
+    local table="$1" chain="$2" listing
+    listing=$(gf_ipt -t "$table" -S) || return 1
+    printf '%s\n' "$listing" | awk -v c="$chain" '
+        $1=="-N" && $2==c {found=1}
+        $1=="-A" {for(i=3;i<NF;i++) if(($i=="-j" || $i=="-g") && $(i+1)==c)found=1}
+        END {exit found}'
+}
 gf_hook_present() { gf_ipt -t "$1" -C "$2" -j "$3" >/dev/null 2>&1; }
 gf_chain_create() {
     # Refuse an unexpected existing chain. Never flush unrelated rules.
-    ! gf_chain_present "$1" "$2" || return 1
+    gf_chain_absent "$1" "$2" || return 1
     gf_ipt -t "$1" -N "$2"
 }
 gf_l3_prepare_firewall() {
     # All mutating work follows fencing and durable intent. Forwarding is
     # still disabled. Chain creation is intentionally not blindly replayable.
-    [ "$(cat /proc/sys/net/ipv4/ip_forward)" = 0 ] || return 1
+    [ "$(gf_forwarding_get)" = 0 ] || return 1
     gf_chain_create filter AX53GF_IN &&
     gf_chain_create filter AX53GF_FWD &&
     gf_chain_create nat AX53GF_NAT &&
@@ -85,26 +174,38 @@ gf_l3_claim() {
 gf_l3_start_routing() {
     # A dedicated table gives forwarded clients and locally sourced DNS a
     # fallback route without replacing the existing management default route.
-    [ -z "$(gf_ip route show table "$GF_TABLE" 2>/dev/null)" ] || return 1
-    ! gf_ip rule show | grep -Eq "^$GF_RULE:" || return 1
+    gf_routing_off || return 1
     gf_ip route add "$GF_NET" dev "$GF_LAN" scope link table "$GF_TABLE" &&
     gf_ip route add 192.168.0.0/24 dev "$GF_WAN" scope link table "$GF_TABLE" &&
     gf_ip route add default via "$GF_UPSTREAM" dev "$GF_WAN" table "$GF_TABLE" &&
     gf_ip rule add priority "$GF_RULE" from "$GF_NET" lookup "$GF_TABLE" &&
     gf_ip rule add priority "$((GF_RULE+1))" from "$GF_WAN_IP/32" lookup "$GF_TABLE" &&
-    printf '1\n' > /proc/sys/net/ipv4/ip_forward
+    gf_forwarding_set 1
 }
-gf_l3_dns_running() {
-    local pid
-    [ -r "$GF_RUN/dnsmasq.pid" ] || return 1
+gf_l3_dns_pid() {
+    local pid recorded identity
+    [ -r "$GF_RUN/dnsmasq.pid" ] && [ -r "$GF_RUN/dnsmasq.identity" ] || return 1
     pid=$(cat "$GF_RUN/dnsmasq.pid") || return 1
-    case "$pid" in ''|*[!0-9]*) return 1;; esac
-    [ "$pid" -gt 1 ] && kill -0 "$pid" 2>/dev/null &&
-        [ -r "/proc/$pid/cmdline" ] &&
-        tr '\000' '\n' < "/proc/$pid/cmdline" | grep -Fxq "$GF_RUN/dnsmasq.conf"
+    recorded=$(cat "$GF_RUN/dnsmasq.identity") || return 1
+    identity=$(gf_identity "$pid") || return 1
+    [ "$identity" = "$recorded" ] || return 1
+    [ -r "/proc/$pid/cmdline" ] &&
+        tr '\000' '\n' < "/proc/$pid/cmdline" | grep -Fxq "$GF_RUN/dnsmasq.conf" || return 1
+    identity=$(gf_identity "$pid") || return 1
+    [ "$identity" = "$recorded" ] || return 1
+    printf '%s\n' "$pid"
+}
+gf_l3_dns_running() { gf_l3_dns_pid >/dev/null; }
+gf_l3_dns_record() {
+    local pid identity
+    pid=$(cat "$GF_RUN/dnsmasq.pid") || return 1
+    identity=$(gf_identity "$pid") || return 1
+    [ -r "/proc/$pid/cmdline" ] &&
+        tr '\000' '\n' < "/proc/$pid/cmdline" | grep -Fxq "$GF_RUN/dnsmasq.conf" || return 1
+    printf '%s\n' "$identity" > "$GF_RUN/dnsmasq.identity"
 }
 gf_l3_start_dns() {
-    [ ! -e "$GF_RUN/dnsmasq.pid" ] || return 1
+    [ ! -e "$GF_RUN/dnsmasq.pid" ] && [ ! -e "$GF_RUN/dnsmasq.identity" ] || return 1
     mkdir -p "$GF_RUN" || return 1
     umask 077
     cat > "$GF_RUN/dnsmasq.conf" <<EOF
@@ -125,64 +226,118 @@ pid-file=$GF_RUN/dnsmasq.pid
 EOF
     /usr/sbin/dnsmasq --test -C "$GF_RUN/dnsmasq.conf" &&
         /usr/sbin/dnsmasq -C "$GF_RUN/dnsmasq.conf" &&
-        gf_l3_dns_running
+        gf_l3_dns_record && gf_l3_dns_running
 }
 gf_l3_stop_dns() {
-    local pid n=0
-    if [ -e "$GF_RUN/dnsmasq.pid" ]; then
-        gf_l3_dns_running || return 1
-        pid=$(cat "$GF_RUN/dnsmasq.pid") || return 1
-        kill "$pid" || return 1
-        while kill -0 "$pid" 2>/dev/null; do
-            [ "$n" -lt 5 ] || return 1
-            n=$((n+1)); sleep 1
-        done
-        rm -f "$GF_RUN/dnsmasq.pid"
+    local pid recorded current n=0
+    if [ -e "$GF_RUN/dnsmasq.pid" ] || [ -e "$GF_RUN/dnsmasq.identity" ]; then
+        # Both files are required if a live process might exist. An interrupted
+        # spawn with no recorded identity needs independent operator inspection.
+        [ -r "$GF_RUN/dnsmasq.identity" ] || return 1
+        recorded=$(cat "$GF_RUN/dnsmasq.identity") || return 1
+        set -- $recorded
+        [ "$#" -eq 2 ] || return 1
+        pid=$1
+        case "$pid" in ''|*[!0-9]*) return 1;; esac
+        [ "$pid" -gt 1 ] || return 1
+        case "$2" in ''|*[!0-9]*) return 1;; esac
+        if [ -d "/proc/$pid" ]; then
+            current=$(gf_identity "$pid") || return 1
+            if [ "$current" = "$recorded" ]; then
+                [ "$(gf_l3_dns_pid)" = "$pid" ] || return 1
+                kill "$pid" || return 1
+                while [ "$(gf_identity "$pid" 2>/dev/null || :)" = "$recorded" ]; do
+                    [ "$n" -lt 5 ] || return 1
+                    n=$((n+1)); sleep 1
+                done
+                # If readback failed while the same process might still live,
+                # retain evidence and require the independent service gate.
+                if [ -d "/proc/$pid" ]; then
+                    current=$(gf_identity "$pid") || return 1
+                    [ "$current" != "$recorded" ] || return 1
+                fi
+            fi
+        fi
+        rm -f "$GF_RUN/dnsmasq.pid" "$GF_RUN/dnsmasq.identity" || return 1
     fi
-    ! gf_l3_dns_running
 }
 gf_l3_stop_routing() {
-    # Disable forwarding first. No stock restoration until all postconditions
-    # have been independently verified.
-    printf '0\n' > /proc/sys/net/ipv4/ip_forward &&
-    gf_ip rule del priority "$GF_RULE" from "$GF_NET" lookup "$GF_TABLE" &&
-    gf_ip rule del priority "$((GF_RULE+1))" from "$GF_WAN_IP/32" lookup "$GF_TABLE" &&
-    gf_ip route flush table "$GF_TABLE"
+    # This is called only after qualified ownership and verified fencing.
+    # Idempotent deletion of exact resources; unrelated rules are untouched.
+    gf_forwarding_set 0 &&
+    gf_rule_remove "$GF_RULE" "$GF_NET" &&
+    gf_rule_remove "$((GF_RULE+1))" "$GF_WAN_IP/32" &&
+    gf_route_remove default via "$GF_UPSTREAM" dev "$GF_WAN" &&
+    gf_route_remove 192.168.0.0/24 dev "$GF_WAN" scope link &&
+    gf_route_remove "$GF_NET" dev "$GF_LAN" scope link &&
+    gf_routing_off
 }
 gf_remove_chain() {
-    local table="$1" parent="$2" chain="$3"
-    gf_hook_present "$table" "$parent" "$chain" &&
-    gf_ipt -t "$table" -D "$parent" -j "$chain" &&
+    local table="$1" parent="$2" chain="$3" listing refs declared
+    listing=$(gf_ipt -t "$table" -S) || return 1
+    # Reject extra jumps/gotos rather than deleting other owners' references.
+    refs=$(printf '%s\n' "$listing" | awk -v c="$chain" '
+        $1=="-A" {for(i=3;i<NF;i++) if(($i=="-j" || $i=="-g") && $(i+1)==c) print}')
+    declared=$(printf '%s\n' "$listing" | awk -v c="$chain" '$1=="-N" && $2==c {print}')
+    if [ -z "$declared" ]; then
+        [ -z "$refs" ] || return 1
+        return 0
+    fi
+    [ "$declared" = "-N $chain" ] || return 1
+    if [ -n "$refs" ]; then
+        [ "$refs" = "-A $parent -j $chain" ] || return 1
+        gf_ipt -t "$table" -D "$parent" -j "$chain" || return 1
+    fi
     gf_ipt -t "$table" -F "$chain" &&
-    gf_ipt -t "$table" -X "$chain"
+    gf_ipt -t "$table" -X "$chain" || return 1
+    listing=$(gf_ipt -t "$table" -S) || return 1
+    ! printf '%s\n' "$listing" | grep -Fxq -- "-N $chain"
 }
 gf_l3_release() {
-    ! gf_l3_dns_running || return 1
-    [ "$(cat /proc/sys/net/ipv4/ip_forward)" = 0 ] || return 1
-    gf_ip addr del "$GF_GW/24" dev "$GF_LAN" &&
-    gf_ip addr del "$GF_WAN_IP/24" dev "$GF_WAN" &&
+    [ ! -e "$GF_RUN/dnsmasq.pid" ] && [ ! -e "$GF_RUN/dnsmasq.identity" ] || return 1
+    [ "$(gf_forwarding_get)" = 0 ] || return 1
+    gf_addr_remove "$GF_LAN" "$GF_GW/24" &&
+    gf_addr_remove "$GF_WAN" "$GF_WAN_IP/24" &&
     gf_remove_chain nat POSTROUTING AX53GF_NAT &&
     gf_remove_chain filter FORWARD AX53GF_FWD &&
     gf_remove_chain filter INPUT AX53GF_IN
 }
+gf_l3_recover() {
+    gf_l3_stop_dns && gf_l3_stop_routing && gf_l3_release && gf_l3_off
+}
+gf_hook_first() {
+    local table="$1" parent="$2" chain="$3" listing first
+    listing=$(gf_ipt -t "$table" -S "$parent") || return 1
+    first=$(printf '%s\n' "$listing" | awk '$1=="-A" {print;exit}')
+    [ "$first" = "-A $parent -j $chain" ]
+}
+gf_routing_verify() {
+    local rules routes
+    rules=$(gf_rules_read) || return 1
+    routes=$(gf_table_read) || return 1
+    gf_rule_matches "$(gf_rule_at "$rules" "$GF_RULE")" "$GF_RULE" "$GF_NET" &&
+    gf_rule_matches "$(gf_rule_at "$rules" "$((GF_RULE+1))")" "$((GF_RULE+1))" "$GF_WAN_IP/32" &&
+    printf '%s\n' "$routes" | grep -Fq "default via $GF_UPSTREAM dev $GF_WAN"
+}
 gf_l3_verify() {
     gf_has_addr "$GF_LAN" "$GF_GW/24" &&
     gf_has_addr "$GF_WAN" "$GF_WAN_IP/24" &&
-    [ "$(cat /proc/sys/net/ipv4/ip_forward)" = 1 ] &&
-    gf_hook_present filter INPUT AX53GF_IN &&
-    gf_hook_present filter FORWARD AX53GF_FWD &&
-    gf_hook_present nat POSTROUTING AX53GF_NAT &&
-    gf_ip route show table "$GF_TABLE" | grep -Fq "default via $GF_UPSTREAM dev $GF_WAN" &&
+    [ "$(gf_forwarding_get)" = 1 ] &&
+    gf_hook_first filter INPUT AX53GF_IN &&
+    gf_hook_first filter FORWARD AX53GF_FWD &&
+    gf_hook_first nat POSTROUTING AX53GF_NAT &&
+    gf_routing_verify &&
     gf_l3_dns_running
 }
 gf_l3_off() {
     gf_no_addr "$GF_LAN" "$GF_GW/24" &&
     gf_no_addr "$GF_WAN" "$GF_WAN_IP/24" &&
-    [ "$(cat /proc/sys/net/ipv4/ip_forward)" = 0 ] &&
-    [ ! -e "$GF_RUN/dnsmasq.pid" ] &&
+    [ "$(gf_forwarding_get)" = 0 ] &&
+    [ ! -e "$GF_RUN/dnsmasq.pid" ] && [ ! -e "$GF_RUN/dnsmasq.identity" ] &&
+    gf_routing_off &&
     gf_ipt -S INPUT >/dev/null && gf_ipt -S FORWARD >/dev/null &&
     gf_ipt -t nat -S POSTROUTING >/dev/null &&
-    ! gf_chain_present filter AX53GF_IN &&
-    ! gf_chain_present filter AX53GF_FWD &&
-    ! gf_chain_present nat AX53GF_NAT
+    gf_chain_absent filter AX53GF_IN &&
+    gf_chain_absent filter AX53GF_FWD &&
+    gf_chain_absent nat AX53GF_NAT
 }

@@ -17,9 +17,13 @@ command -v node >/dev/null 2>&1 || fail "node is required to validate SPA module
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT INT TERM
 fake_root="$tmp/rootfs"
-mkdir -p "$fake_root/etc/rc.d" "$fake_root/etc/dropbear" "$fake_root/www/webpages/js" "$fake_root/etc/init.d" "$fake_root/etc/hotplug.d/switch" "$fake_root/lib/iptv"
+mkdir -p "$fake_root/etc/rc.d" "$fake_root/etc/dropbear" "$fake_root/www/webpages/js" "$fake_root/etc/init.d" "$fake_root/etc/hotplug.d/switch" "$fake_root/etc/hotplug.d/iface" "$fake_root/lib/iptv"
 # Exact stock files are copied as inert fixtures; no vendor code is executed.
-for f in etc/init.d/switch etc/hotplug.d/switch/65-iptv lib/iptv/iptv_core.sh; do
+for f in etc/init.d/switch etc/hotplug.d/switch/65-iptv lib/iptv/iptv_core.sh \
+    etc/init.d/firewall etc/init.d/nat etc/init.d/network etc/init.d/networkx \
+    etc/init.d/dnsmasq etc/init.d/radvd etc/init.d/dhcp6s \
+    etc/hotplug.d/iface/20-firewall etc/hotplug.d/iface/20-nat \
+    etc/hotplug.d/iface/01-ipv6 etc/hotplug.d/iface/03-lanv6; do
     cp "rootfs/$f" "$fake_root/$f"
 done
 
@@ -44,6 +48,12 @@ python3 scripts/patch-gateway-vendor-guards.py "$fake_root"
 grep -Fq AX53_REAPPLY_AFTER_VENDOR_UNLOCK "$fake_root/etc/hotplug.d/switch/65-iptv" || fail "direct vendor reapply missing"
 grep -Fq AX53_GATEWAY_VENDOR_GUARD_V1 "$fake_root/etc/init.d/switch" || fail "stock switch guard missing"
 grep -Fq AX53_GATEWAY_VENDOR_GUARD_V1 "$fake_root/lib/iptv/iptv_core.sh" || fail "IPTV guard missing"
+for f in firewall nat network networkx dnsmasq radvd dhcp6s; do
+    grep -Fq AX53_GATEWAY_VENDOR_GUARD_V1 "$fake_root/etc/init.d/$f" || fail "native service guard missing: $f"
+done
+for f in 20-firewall 20-nat 01-ipv6 03-lanv6; do
+    grep -Fq AX53_GATEWAY_VENDOR_GUARD_V1 "$fake_root/etc/hotplug.d/iface/$f" || fail "native callback guard missing: $f"
+done
 
 [ -x "$fake_root/etc/init.d/devssh" ] || fail "devssh not packaged"
 [ -x "$fake_root/usr/sbin/ax53-switch" ] || fail "ax53-switch not packaged"
@@ -54,7 +64,8 @@ grep -Fq AX53_GATEWAY_VENDOR_GUARD_V1 "$fake_root/lib/iptv/iptv_core.sh" || fail
 [ ! -e "$fake_root/www/webpages/managed-switch.html" ] || fail "legacy standalone page must not be packaged"
 [ -L "$fake_root/etc/rc.d/S55devssh" ] || fail "S55devssh missing"
 [ -L "$fake_root/etc/rc.d/S99managed-switch" ] || fail "S99managed-switch missing"
-[ -L "$fake_root/etc/rc.d/S99zgateway-failover" ] || fail "observer boot link missing"
+[ -L "$fake_root/etc/rc.d/S99gateway-failover" ] || fail "observer boot link missing"
+[ -L "$fake_root/etc/rc.d/K04gateway-failover" ] || fail "observer shutdown link missing"
 [ -x "$fake_root/usr/lib/gateway-failover/qualified-platform" ] || fail "platform dispatcher missing"
 [ ! -e "$fake_root/usr/lib/gateway-failover/board-qualification" ] || fail "unqualified firmware must not ship qualification"
 
@@ -133,7 +144,7 @@ grep -Fxq 'lan_vid=2' "$fake_root/etc/managed-switch/default.conf" || fail "LAN 
 
 state="$tmp/tp_data"; log="$tmp/driver.log"
 CLI="$fake_root/usr/sbin/ax53-switch"
-ENV="MS_ETC_ROOT=$fake_root/etc MS_TP_DATA_ROOT=$state MS_RUN_ROOT=$tmp/run MS_TEST_LOG=$log"
+ENV="MS_ETC_ROOT=$fake_root/etc MS_TP_DATA_ROOT=$state MS_RUN_ROOT=$tmp/run MS_TEST_LOG=$log MS_LOCK_LIB=$fake_root/usr/lib/gateway-failover/process-lock.sh"
 
 env $ENV "$CLI" init >/dev/null
 env $ENV "$CLI" check | grep -Fxq OK || fail "config validation failed"

@@ -199,7 +199,14 @@ local function op_gateway_policy(command)
     local service_action = command == "set-observe" and "start" or "stop"
     local service_rc, service_output = run_cli({service_action}, "/etc/init.d/gateway-failover")
     if service_rc ~= 0 then return error_reply("gateway_service_failed", "policy saved; service action failed: " .. service_output) end
-    return op_gateway_status()
+    local data, err = gateway_status()
+    if not data then return error_reply("gateway_status_failed", err) end
+    local expected_mode = command == "set-observe" and "observe" or "disabled"
+    local expected_running = command == "set-observe" and "yes" or "no"
+    if data.mode ~= expected_mode or data.running ~= expected_running then
+        return error_reply("gateway_service_failed", "policy saved; observer postcondition not verified")
+    end
+    return reply(data)
 end
 
 local function op_status()

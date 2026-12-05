@@ -1,0 +1,101 @@
+# Shared runtime locks. A dead owner does not prove its children or vendor
+# writers are quiescent; never automatically reclaim a network lock.
+gf_proc_start() {
+    local pid="$1" line start
+    case "$pid" in ''|*[!0-9]*) return 1;; esac
+    [ "$pid" -gt 1 ] || return 1
+    [ -r "/proc/$pid/stat" ] || return 1
+    IFS= read -r line 2>/dev/null < "/proc/$pid/stat" || return 1
+    # Strip PID and the parenthesized comm, which can itself contain spaces/).
+    line=${line##*) }
+    start=$(printf '%s\n' "$line" | awk '{print $20}') || return 1
+    case "$start" in ''|*[!0-9]*) return 1;; esac
+    printf '%s\n' "$start"
+}
+gf_identity() {
+    local start
+    start=$(gf_proc_start "$1") || return 1
+    printf '%s %s\n' "$1" "$start"
+}
+gf_lock_state() {
+    local dir="$1" pid start extra current
+    [ -e "$dir" ] || [ -L "$dir" ] || { echo absent; return; }
+    [ -d "$dir" ] && [ ! -L "$dir" ] && [ -f "$dir/owner" ] &&
+        [ ! -L "$dir/owner" ] || { echo unknown; return; }
+    read -r pid start extra < "$dir/owner" || { echo unknown; return; }
+    case "$pid" in ''|*[!0-9]*) echo unknown; return;; esac
+    case "$start" in ''|*[!0-9]*) echo unknown; return;; esac
+    [ -z "$extra" ] && [ "$pid" -gt 1 ] || { echo unknown; return; }
+    if current=$(gf_proc_start "$pid"); then
+        if [ "$current" = "$start" ]; then echo live; else echo stale; fi
+    elif [ ! -d "/proc/$pid" ]; then echo stale
+    else echo unknown
+    fi
+}
+gf_lock_release() {
+    local dir="$1" identity
+    identity=$(gf_identity "$$") || return 1
+    [ "$(cat "$dir/owner" 2>/dev/null)" = "$identity" ] || return 1
+    rm -f "$dir/owner" && rmdir "$dir"
+}
+gf_lock_acquire() {
+    local dir="$1" maintenance="$2" identity
+    [ ! -e "$maintenance" ] || return 75
+    identity=$(gf_identity "$$") || return 1
+    mkdir "$dir" 2>/dev/null || return 75
+    if ! printf '%s\n' "$identity" > "$dir/owner"; then
+        # Unknown lock is deliberately retained; do not delete another owner.
+        return 1
+    fi
+    if [ -e "$maintenance" ]; then
+        gf_lock_release "$dir" || return 1
+        return 75
+    fi
+}
+gf_lock_recover_stale() {
+    local dir="$1"
+    case "$(gf_lock_state "$dir")" in
+        absent) return 0;;
+        stale) rm -f "$dir/owner" && rmdir "$dir";;
+        *) return 1;;
+    esac
+}
+gf_observer_pid() {
+    local dir="$1" pid start extra current
+    [ "$(gf_lock_state "$dir")" = live ] || return 1
+    read -r pid start extra < "$dir/owner" || return 1
+    [ "$(gf_proc_start "$pid")" = "$start" ] || return 1
+    [ -r "/proc/$pid/cmdline" ] || return 1
+    # Both the executable argument and the observe-only runner verb must match.
+    tr '\000' '\n' < "/proc/$pid/cmdline" | grep -Fxq /usr/sbin/ax53-failover || return 1
+    tr '\000' '\n' < "/proc/$pid/cmdline" | grep -Fxq run || return 1
+    [ "$(gf_proc_start "$pid")" = "$start" ] || return 1
+    printf '%s\n' "$pid"
+}
+
+gf_proc_parent() {
+    local pid="$1" line parent
+    case "$pid" in ''|*[!0-9]*) return 1;; esac
+    [ -r "/proc/$pid/stat" ] || return 1
+    IFS= read -r line 2>/dev/null < "/proc/$pid/stat" || return 1
+    line=${line##*) }
+    parent=$(printf '%s\n' "$line" | awk '{print $2}') || return 1
+    case "$parent" in ''|*[!0-9]*) return 1;; esac
+    printf '%s\n' "$parent"
+}
+gf_lock_owned_by_ancestor() {
+    local dir="$1" pid start extra current="$$" depth=0 parent
+    [ "$(gf_lock_state "$dir")" = live ] || return 1
+    read -r pid start extra < "$dir/owner" || return 1
+    while [ "$current" -gt 1 ] && [ "$depth" -lt 32 ]; do
+        if [ "$current" = "$pid" ]; then
+            [ "$(gf_proc_start "$pid")" = "$start" ]
+            return $?
+        fi
+        parent=$(gf_proc_parent "$current") || return 1
+        [ "$parent" -gt 0 ] && [ "$parent" != "$current" ] || return 1
+        current=$parent
+        depth=$((depth+1))
+    done
+    return 1
+}

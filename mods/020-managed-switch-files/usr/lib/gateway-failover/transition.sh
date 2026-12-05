@@ -4,6 +4,7 @@
 gf_takeover() {
     platform primary-layout || return 1
     platform local-services-off || return 1
+    platform snapshot-profile || return 1
     platform fence-primary || return 1
     platform verify-fenced || return 1
     platform enable-local-wan || return 1
@@ -31,4 +32,22 @@ gf_return() {
 }
 gf_verify_return() {
     platform local-services-off && platform primary-layout
+}
+
+# Explicit recovery, not automatic retry. Requires already verified fencing
+# and independent ownership of every candidate resource being removed.
+gf_recover_isolated() {
+    platform verify-fenced || return 1
+    platform recover-l3 || return 1
+    platform recover-local-wan || return 1
+    gf_verify_isolated
+}
+gf_verify_isolated() {
+    platform local-services-off && platform verify-isolated-layout
+}
+gf_recover_primary() {
+    gf_verify_isolated || return 1
+    platform primary-ready-isolated || return 1
+    platform reconnect-primary || return 1
+    gf_verify_return
 }

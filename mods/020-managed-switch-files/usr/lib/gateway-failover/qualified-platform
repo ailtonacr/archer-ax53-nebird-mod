@@ -2,6 +2,7 @@
 # AX53 platform dispatcher. Do not guess the format of the proprietary
 # RTL8367S readback or a production DHCP/health configuration.
 set -eu
+umask 077
 LIB="${GF_LIB_ROOT:-/usr/lib/gateway-failover}"
 DATA="${GF_DATA_ROOT:-/tp_data}/gateway-failover"
 RUN="${GF_RUN_ROOT:-/var/run}"
@@ -9,6 +10,8 @@ DRIVER=/proc/driver/rtl8367s
 . "$LIB/layout.sh"
 . "$LIB/rtl8367s.sh"
 . "$LIB/platform-l3.sh"
+. "$LIB/process-lock.sh"
+. "$LIB/managed-profile.sh"
 
 fail() { echo "AX53 platform: $*" >&2; exit 1; }
 # The production qualification contract is intentionally not satisfied by
@@ -19,6 +22,7 @@ QUAL="$LIB/board-qualification"
 preflight() {
     [ -x "$QUAL" ] || return 1
     "$QUAL" preflight || return 1
+    gf_managed_profile_matches "${GF_DATA_ROOT:-/tp_data}/managed-switch/config" || return 1
     control=$("$QUAL" control-vid) || return 1
     gf_layout primary "$control" >/dev/null || return 1
     [ -w "$DRIVER/vlan" ] && [ -w "$DRIVER/port" ] || return 1
@@ -35,8 +39,46 @@ rtl_write() {
 rtl_verify() {
     "$QUAL" verify-layout "$1" "$2"
 }
+profile_matches() {
+    [ -f "$DATA/transaction.profile" ] &&
+        cmp -s "$DATA/platform.conf" "$DATA/transaction.profile"
+}
+journal_pending() {
+    [ -f "$DATA/journal" ] || return 1
+    case "$(cat "$DATA/journal")" in pending:takeover|pending:return) return 0;; *) return 1;; esac
+}
+record_step() {
+    local step="$1" journal
+    gf_lock_owned_by_ancestor "$RUN/ax53-network.lock" || return 1
+    journal=$(cat "$DATA/journal") || return 1
+    printf '%s %s\n' "$journal" "$step" > "$DATA/transaction.step.tmp.$$" &&
+        mv "$DATA/transaction.step.tmp.$$" "$DATA/transaction.step" && sync
+}
 require_intent() {
-    [ -f "$DATA/journal" ] && grep -qx "pending:$1" "$DATA/journal"
+    [ -f "$DATA/journal" ] && grep -qx "pending:$1" "$DATA/journal" &&
+        profile_matches && "$QUAL" verify-native-services-off || return 1
+    case "$2" in
+        fence-primary) rtl_verify primary "$control" || return 1;;
+        enable-local-wan|reconnect-primary) rtl_verify fenced "$control" || return 1;;
+        *) rtl_verify fallback "$control" || return 1;;
+    esac
+    record_step "$2"
+}
+snapshot_profile() {
+    gf_lock_owned_by_ancestor "$RUN/ax53-network.lock" || return 1
+    grep -qx 'pending:takeover' "$DATA/journal" || return 1
+    rtl_verify primary "$control" && gf_l3_off &&
+        "$QUAL" verify-native-services-off && "$QUAL" verify-l3-off || return 1
+    cp "$DATA/platform.conf" "$DATA/transaction.profile.tmp.$$" &&
+        mv "$DATA/transaction.profile.tmp.$$" "$DATA/transaction.profile" &&
+        sync && profile_matches && record_step snapshot-profile
+}
+require_recovery() {
+    journal_pending && profile_matches &&
+        (rtl_verify fenced "$control" || rtl_verify fallback "$control") &&
+        "$QUAL" verify-native-services-off &&
+        "$QUAL" verify-recovery-ownership "$DATA/transaction.profile" &&
+        record_step "$1"
 }
 case "${1:-}" in
     preflight) preflight || fail "board/readback/control/L3 qualification incomplete"; exit 0;;
@@ -49,25 +91,32 @@ esac
 preflight || fail "unqualified board"
 case "$1" in
     primary-layout) rtl_verify primary "$control";;
+    snapshot-profile) snapshot_profile;;
+    verify-isolated-layout) rtl_verify fenced "$control";;
     verify-fenced)
         rtl_verify fenced "$control" || rtl_verify fallback "$control";;
     local-services-off) gf_l3_off && "$QUAL" verify-native-services-off && "$QUAL" verify-l3-off;;
     probe-primary) "$QUAL" probe-primary;;
     primary-ready-isolated) "$QUAL" verify-primary-ready-isolated;;
     verify-local-gateway)
-        rtl_verify fallback "$control" && gf_l3_verify && "$QUAL" verify-native-services-off && "$QUAL" verify-l3-fallback;;
-    fence-primary) require_intent takeover && rtl_fence "$control";;
-    enable-local-wan) require_intent takeover && rtl_enable_local_wan "$control";;
-    prepare-firewall) require_intent takeover && gf_l3_prepare_firewall;;
-    claim-gateway) require_intent takeover && gf_l3_claim;;
-    start-routing) require_intent takeover && gf_l3_start_routing;;
-    start-dns-dhcp) require_intent takeover && gf_l3_start_dns;;
-    stop-dns-dhcp) require_intent return && gf_l3_stop_dns;;
-    stop-routing) require_intent return && gf_l3_stop_routing;;
-    release-gateway) require_intent return && gf_l3_release;;
-    disable-local-wan) require_intent return && rtl_disable_local_wan "$control";;
+        profile_matches && rtl_verify fallback "$control" && gf_l3_verify && "$QUAL" verify-native-services-off && "$QUAL" verify-l3-fallback;;
+    fence-primary) require_intent takeover "$1" && rtl_fence "$control";;
+    enable-local-wan) require_intent takeover "$1" && rtl_enable_local_wan "$control";;
+    prepare-firewall) require_intent takeover "$1" && gf_l3_prepare_firewall;;
+    claim-gateway) require_intent takeover "$1" && gf_l3_claim;;
+    start-routing) require_intent takeover "$1" && gf_l3_start_routing;;
+    start-dns-dhcp) require_intent takeover "$1" && gf_l3_start_dns;;
+    stop-dns-dhcp) require_intent return "$1" && "$QUAL" verify-recovery-ownership "$DATA/transaction.profile" && gf_l3_stop_dns;;
+    stop-routing) require_intent return "$1" && "$QUAL" verify-recovery-ownership "$DATA/transaction.profile" && gf_l3_stop_routing;;
+    release-gateway) require_intent return "$1" && "$QUAL" verify-recovery-ownership "$DATA/transaction.profile" && gf_l3_release;;
+    disable-local-wan) require_intent return "$1" && "$QUAL" verify-recovery-ownership "$DATA/transaction.profile" && rtl_disable_local_wan "$control";;
+    recover-l3) require_recovery "$1" && gf_l3_recover;;
+    recover-local-wan)
+        require_recovery "$1" && gf_l3_off || exit 1
+        if rtl_verify fenced "$control"; then exit 0; fi
+        rtl_disable_local_wan "$control";;
     reconnect-primary)
-        require_intent return && gf_l3_off &&
+        require_intent return "$1" && gf_l3_off &&
             "$QUAL" verify-native-services-off && "$QUAL" verify-l3-off && rtl_reconnect "$control";;
     *) fail "unknown platform operation";;
 esac

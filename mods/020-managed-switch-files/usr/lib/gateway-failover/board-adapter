@@ -36,5 +36,8 @@ case "${1:-}" in
     verify-takeover) gf_verify_takeover;;
     return) gf_return;;
     verify-return) gf_verify_return;;
+    recover-isolated) gf_recover_isolated;;
+    verify-isolated) gf_verify_isolated;;
+    recover-primary) gf_recover_primary;;
     *) exit 2;;
 esac

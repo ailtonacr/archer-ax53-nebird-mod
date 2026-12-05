@@ -55,6 +55,9 @@ cat > "$GF_LIB_ROOT/board-adapter" <<'EOF'
 #!/bin/sh
 case "$1" in
  preflight|takeover|verify-takeover|return|verify-return) exit 0;;
+ recover-isolated) [ ! -e "$GF_DATA_ROOT/recovery-fail" ] && : > "$GF_DATA_ROOT/isolated";;
+ verify-isolated) [ -f "$GF_DATA_ROOT/isolated" ];;
+ recover-primary) [ -f "$GF_DATA_ROOT/isolated" ] && : > "$GF_DATA_ROOT/recovered-primary";;
  probe-primary) cat "$GF_DATA_ROOT/probe";;
  *) exit 1;;
 esac
@@ -82,20 +85,47 @@ echo healthy > "$GF_DATA_ROOT/probe"
 for n in $(seq 1 25); do tick; done
 sed 's/auto_return=0/auto_return=1/' "$GF_DATA_ROOT/gateway-failover/config" > "$tmp/c"
 mv "$tmp/c" "$GF_DATA_ROOT/gateway-failover/config"
-tick
+for n in $(seq 1 25); do tick; done
 grep -qx 'stable:NORMAL' "$GF_DATA_ROOT/gateway-failover/journal"
 # An old runtime phase must not win over a verified durable journal.
-printf 'FAILOVER 0 unknown none 0 0 auto:5:6:24\n' > "$GF_RUN_ROOT/gateway-failover.state"
+printf 'FAILOVER 0 unknown none 0 0 auto:5:6:24:1\n' > "$GF_RUN_ROOT/gateway-failover.state"
 tick
 grep -q '^NORMAL ' "$GF_RUN_ROOT/gateway-failover.state"
 mkdir "$GF_RUN_ROOT/ax53-network.lock"
 if sh "$CLI" tick; then echo "FAIL concurrent tick" >&2; exit 1; fi
 rmdir "$GF_RUN_ROOT/ax53-network.lock"
+# A dead recorded owner may be recovered only with explicit quiescence.
+mkdir "$GF_RUN_ROOT/ax53-network.lock"
+printf '2147483647 1\n' > "$GF_RUN_ROOT/ax53-network.lock/owner"
+sh "$CLI" lock-status | grep -qx 'network=stale'
+if sh "$CLI" recover-locks; then exit 1; fi
+sh "$CLI" recover-locks --confirmed-quiescent
+[ ! -e "$GF_RUN_ROOT/ax53-network.lock" ]
+# A boot-created observe runner cannot execute a tick under auto policy.
+sh "$CLI" tick-observe
 echo pending:takeover > "$GF_DATA_ROOT/gateway-failover/journal"
 if sh "$CLI" tick; then echo "FAIL pending journal accepted" >&2; exit 1; fi
 grep -q '^ERROR ' "$GF_RUN_ROOT/gateway-failover.state"
+if sh "$CLI" recover-primary; then exit 1; fi
+: > "$GF_DATA_ROOT/recovery-fail"
+if sh "$CLI" recover-isolated; then exit 1; fi
+grep -qx 'pending:takeover' "$GF_DATA_ROOT/gateway-failover/journal"
+rm "$GF_DATA_ROOT/recovery-fail"
+sh "$CLI" recover-isolated
+grep -qx 'pending:takeover' "$GF_DATA_ROOT/gateway-failover/journal"
+[ ! -f "$GF_DATA_ROOT/recovered-primary" ]
+sh "$CLI" recover-primary
+grep -qx 'stable:NORMAL' "$GF_DATA_ROOT/gateway-failover/journal"
+[ -f "$GF_DATA_ROOT/recovered-primary" ]
+# Live owner cannot be cleared even with the explicit maintenance argument.
+. "$LIB/process-lock.sh"
+gf_lock_acquire "$GF_RUN_ROOT/ax53-network.lock" "$GF_RUN_ROOT/ax53-lock-recovery.lock"
+sh -c '. "$1"; gf_lock_owned_by_ancestor "$2"' sh "$LIB/process-lock.sh" "$GF_RUN_ROOT/ax53-network.lock"
+if sh "$CLI" recover-locks --confirmed-quiescent; then exit 1; fi
+gf_lock_release "$GF_RUN_ROOT/ax53-network.lock"
 echo "OK: policy, qualified mock transitions, hysteresis, recovery and fail-closed journal"
 sh "$ROOT/scripts/test-gateway-transition.sh"
+sh "$ROOT/scripts/test-gateway-l3.sh"
 # Source the read-only guard in the fake data root, without touching stock.
 . "$LIB/vendor-guard.sh"
 rm -f "$GF_DATA_ROOT/gateway-failover/journal"

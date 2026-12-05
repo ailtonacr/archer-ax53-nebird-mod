@@ -1,36 +1,19 @@
 #!/bin/sh /etc/rc.common
-# Observer/runner is explicitly started after boot reconciliation is qualified.
+# Observe only. Managed-switch boot starts us after applying L2.
 START=99
 STOP=4
-PID=/var/run/gateway-failover.pid
+CLI=/usr/sbin/ax53-failover
+boot() { return 0; }
 start() {
-    /usr/sbin/ax53-failover init || return 1
-    status=$(/usr/sbin/ax53-failover status) || return 1
-    printf "%s\n" "$status" | grep -qx "mode=observe" || return 0
-    if [ -f "$PID" ]; then
-        pid=$(cat "$PID")
-        case "$pid" in ""|*[!0-9]*) return 1;; esac
-        [ "$pid" -gt 1 ] || return 1
-        if kill -0 "$pid" 2>/dev/null; then
-            [ -r "/proc/$pid/cmdline" ] && tr '\000' '\n' < "/proc/$pid/cmdline" | grep -Fxq /usr/sbin/ax53-failover && return 0
-            return 1
-        fi
-    fi
-    /usr/sbin/ax53-failover run >/dev/null 2>&1 &
-    echo "$!" > "$PID"
-    # The policy can be saved even if the runner fails immediately.
-    sleep 1
-    kill -0 "$(cat "$PID")" 2>/dev/null || return 1
+    "$CLI" init || return 1
+    status=$("$CLI" status) || return 1
+    printf '%s\n' "$status" | grep -qx 'mode=observe' || return 0
+    "$CLI" observer-running && return 0
+    "$CLI" run >/dev/null 2>&1 &
+    n=0
+    while ! "$CLI" observer-running; do
+        [ "$n" -lt 5 ] || return 1
+        n=$((n+1)); sleep 1
+    done
 }
-stop() {
-    if [ -f "$PID" ]; then
-        pid="$(cat "$PID")"
-        case "$pid" in ''|*[!0-9]*) return 1;; esac
-        [ "$pid" -gt 1 ] || return 1
-        # Only stop the exact runner, never an unrelated reused PID.
-        if [ -r "/proc/$pid/cmdline" ] && tr '\000' '\n' < "/proc/$pid/cmdline" | grep -Fxq /usr/sbin/ax53-failover; then
-            kill "$pid" 2>/dev/null || :
-        fi
-        rm -f "$PID"
-    fi
-}
+stop() { "$CLI" observer-stop; }

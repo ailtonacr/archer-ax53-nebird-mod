@@ -13,6 +13,9 @@ RUN_ROOT="${MS_RUN_ROOT:-/var/run}"
 NETWORK_LOCK="$RUN_ROOT/ax53-network.lock"
 PENDING="$STATE_DIR/transition.pending"
 FAILOVER_DIR="$TP_DATA_ROOT/gateway-failover"
+LOCK_LIB=${MS_LOCK_LIB:-/usr/lib/gateway-failover/process-lock.sh}
+. "$LOCK_LIB"
+MAINTENANCE="$RUN_ROOT/ax53-lock-recovery.lock"
 
 die()
 {
@@ -149,6 +152,8 @@ validate_config()
         seen="$seen $p"
     done
 
+    [ -n "$seen" ] || die "access_ports cannot contain only whitespace"
+
     # v1 preserves the stock CPU-facing VLAN interfaces. If the CPU is a
     # member, keep the corresponding stock VID so Linux keeps seeing eth1.2
     # (LAN) and eth1.4094 (WAN) without a second network-stack rewrite.
@@ -247,7 +252,7 @@ apply_profile()
 
     lock /var/run/switch-set.lock || die "cannot acquire switch lock"
     trap 'lock -u /var/run/switch-set.lock >/dev/null 2>&1 || true' EXIT
-    trap 'exit 1' HUP INT TERM
+    trap 'exit 1' HUP INT TERM PIPE
 
     apply_profile_unlocked "$@"
     local rc=$?
@@ -287,7 +292,7 @@ restore_stock()
 
     lock /var/run/switch-set.lock || die "cannot acquire switch lock for fallback restore"
     trap 'lock -u /var/run/switch-set.lock >/dev/null 2>&1 || true' EXIT
-    trap 'exit 1' HUP INT TERM
+    trap 'exit 1' HUP INT TERM PIPE
     fallback_basic_bridge
     local rc=$?
     lock -u /var/run/switch-set.lock >/dev/null 2>&1 || true
@@ -462,9 +467,13 @@ EOF
 acquire_network()
 {
     mkdir -p "$RUN_ROOT" || die "cannot initialize runtime directory"
-    mkdir "$NETWORK_LOCK" 2>/dev/null || { echo "network controller busy or stale lock" >&2; exit 75; }
-    trap 'rmdir "$NETWORK_LOCK" 2>/dev/null || true' EXIT
-    trap 'exit 1' HUP INT TERM
+    gf_lock_acquire "$NETWORK_LOCK" "$MAINTENANCE" || {
+        rc=$?
+        echo "network controller busy or lock recovery required" >&2
+        exit "$rc"
+    }
+    trap 'gf_lock_release "$NETWORK_LOCK" || true' EXIT
+    trap 'exit 1' HUP INT TERM PIPE
 }
 
 guard_failover()
@@ -516,7 +525,12 @@ esac
 case "$cmd" in
     init) load_config; validate_config; log "persistent configuration initialized at $CONF";;
     check) load_config; validate_config; echo OK;;
-    status) show_status;;
+    status)
+        snapshot=$(show_status) || die "cannot collect status"
+        gf_lock_release "$NETWORK_LOCK" || die "cannot release network lock"
+        trap - EXIT
+        printf '%s\n' "$snapshot"
+        ;;
     set)
         [ "$#" -ge 3 ] || { usage; exit 2; }
         key="$2"; shift 2
