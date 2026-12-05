@@ -158,6 +158,30 @@ local function op_status()
     return reply(status)
 end
 
+local function op_physical()
+    local rc, output = run_cli({"physical-status"})
+    if rc ~= 0 then return error_reply("physical_read_failed", output) end
+    local vlans, ports, seenV, seenP = {}, {}, {}, {}
+    for line in output:gmatch("[^\r\n]+") do
+        local v,m,u = line:match("^vlan|(%d+)|(%d+)|(%d+)$")
+        local p,vid,priority,ptype = line:match("^port|(%d+)|(%d+)|(%d+)|(%d+)$")
+        if v then
+            v,m,u=tonumber(v),tonumber(m),tonumber(u)
+            if v<1 or v>4094 or m>4294967295 or u>4294967295 or seenV[v] then return error_reply("invalid_physical_response") end
+            seenV[v]=true
+            vlans[#vlans+1]={vid=v,members=m,untag=u}
+        elseif p then
+            p,vid,priority,ptype=tonumber(p),tonumber(vid),tonumber(priority),tonumber(ptype)
+            if not (p<=4 or p==16) or vid<1 or vid>4094 or priority>7 or ptype>2 or seenP[p] then return error_reply("invalid_physical_response") end
+            seenP[p]=true
+            ports[#ports+1]={port=p,pvid=vid,priority=priority,ptype=ptype}
+        else return error_reply("invalid_physical_response") end
+    end
+    if #vlans<5 or #vlans>7 or #ports~=6 then return error_reply("incomplete_physical_response") end
+    for v=1,5 do if not seenV[v] then return error_reply("incomplete_physical_response") end end
+    return reply({scope="sampled", correlation="best_effort", ingress="unknown", vlans=vlans, ports=ports})
+end
+
 local function op_save(body)
     local wan_vid, err = uint_value(body, "wan_vid", 1, 4094)
     if not wan_vid then return error_reply("bad_request", err) end
@@ -241,6 +265,7 @@ function dispatch(body)
     local operation = request_value(body, "operation") or "status"
     local ok, result = pcall(function()
         if operation == "status" then return op_status()
+        elseif operation == "physical" then return op_physical()
         elseif operation == "save" then return op_save(body)
         elseif operation == "enable" then return op_simple("enable")
         elseif operation == "disable" then return op_simple("disable")

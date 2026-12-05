@@ -204,4 +204,8 @@ if command -v luac >/dev/null 2>&1; then
     luac -p "$fake_root/usr/lib/lua/luci/controller/admin/managed_switch.lua" || fail "LuCI controller syntax invalid"
 fi
 
+[ -x "$fake_root/usr/lib/managed-switch/rtl-readback" ] || fail "physical reader not packaged"
+[ -f "$fake_root/usr/lib/managed-switch/rtl-log.awk" ] || fail "physical parser not packaged"
+sh -n "$fake_root/usr/lib/managed-switch/rtl-readback"
+python3 scripts/test-rtl-live-parser.py
 echo "OK: managed-switch CLI + stock TP-Link SPA/API contract + native route/nav menu model"

@@ -30,6 +30,7 @@ echo "    rootfs: $R"
 [ -f "$SPA_SOURCE" ] || { echo "Error: missing managed-switch SPA module: $SPA_SOURCE" >&2; exit 1; }
 
 mkdir -p \
+  "$R/usr/lib/managed-switch" \
   "$R/etc/managed-switch" \
   "$R/etc/init.d" \
   "$R/etc/hotplug.d/switch" \
@@ -42,6 +43,10 @@ cp "$FILES/etc/managed-switch/default.conf" "$R/etc/managed-switch/default.conf"
 cp "$FILES/etc/init.d/managed-switch" "$R/etc/init.d/managed-switch"
 cp "$FILES/etc/hotplug.d/switch/99-managed-switch" "$R/etc/hotplug.d/switch/99-managed-switch"
 cp "$FILES/usr/sbin/ax53-switch" "$R/usr/sbin/ax53-switch"
+cp "$FILES/usr/lib/managed-switch/rtl-readback" "$R/usr/lib/managed-switch/rtl-readback"
+cp "$FILES/usr/lib/managed-switch/rtl-log.awk" "$R/usr/lib/managed-switch/rtl-log.awk"
+chmod 0755 "$R/usr/lib/managed-switch/rtl-readback"
+chmod 0644 "$R/usr/lib/managed-switch/rtl-log.awk"
 cp "$FILES/usr/lib/lua/luci/controller/admin/managed_switch.lua" "$R/usr/lib/lua/luci/controller/admin/managed_switch.lua"
 
 chmod 0644 "$R/etc/managed-switch/default.conf"

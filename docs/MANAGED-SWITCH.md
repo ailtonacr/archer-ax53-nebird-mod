@@ -332,3 +332,26 @@ as complete ASIC state. Refresh is read-only and bounded; no getter writes,
 reset, or configuration change is sent by the status path. Empty results are
 explicitly unavailable. Physical RTL8367S readback still requires a trusted
 terminal and ABI validation.
+
+### Physical RTL8367S readback (diagnostic, 2026-12-05)
+
+Build 2 running on the real device was accessed via root SSH. The active
+qca-ssdk.ko fingerprint is f7f8c2968a11fdf3ec8e85ea59e8e476315f84a0a0f773541a5a27a5401fb428.
+Direct cat of vlan/port returns EIO. The confirmed getters are 'get VID',
+'pvid get PORT' and 'ptype get PORT' on split nodes, without trailing newline.
+The response is written to dmesg. The new explicit query samples VIDs 1–5
+and configured WAN/LAN plus ports 0–4/16; it never sets VLANs. It acquires
+the native switch lock using flock (mutual exclusion tested with a separate
+temporary lock on the device), compares unchanged log overlap, requires
+exact response shape and repeats the sample. The result is diagnostic only:
+getter output lacks request IDs, ingress filtering and full inventory remain
+unknown, and ancillary VLAN fields are unstable. No automated failover
+authorization or VLAN correction is performed.
+
+Real measurements: VID 2 member 0x1001e untag 0x1c, VID 4094 member 0x3
+untag 0x1. VID 1 has member/untag 0x3001f, including WAN and LAN ports;
+VIDs 3–5 empty. PVID 4094 on WAN, 2 on LAN1–4, 1 on CPU16; frame type
+raw 0 on WAN/LAN and 1 on CPU. Shared VID 1 is an isolation risk, not
+proof of traffic leakage. Do not remove it without a recovery plan.
+The manual individual queries were verified on hardware; integration
+requires the new collector and UI to be validated after installation.
