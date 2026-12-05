@@ -33,7 +33,15 @@ with gzip.GzipFile(sys.argv[1], "wb", mtime=0) as gz:
     gz.write(text.encode())
 PY
 
-ROOTFS_DIR="$fake_root" bash -e mods/011-devssh.sh >/dev/null
+ssh-keygen -q -t ecdsa -b 256 -N '' -f "$tmp/test-key"
+if DEVSSH_AUTHORIZED_KEY_FILE= ROOTFS_DIR="$fake_root" bash -e mods/011-devssh.sh >/dev/null 2>&1; then fail "build accepted missing operator key"; fi
+printf 'not a public key\n' > "$tmp/invalid.pub"
+if DEVSSH_AUTHORIZED_KEY_FILE="$tmp/invalid.pub" ROOTFS_DIR="$fake_root" bash -e mods/011-devssh.sh >/dev/null 2>&1; then fail "build accepted invalid key"; fi
+DEVSSH_AUTHORIZED_KEY_FILE="$tmp/test-key.pub" ROOTFS_DIR="$fake_root" bash -e mods/011-devssh.sh >/dev/null
+cmp -s "$tmp/test-key.pub" "$fake_root/etc/dropbear/authorized_keys" || fail "wrong operator key packaged"
+grep -Fq 'HOSTKEY_DIR=/tp_data/devssh' "$fake_root/etc/init.d/devssh" || fail "volatile host identity"
+grep -Eq '^[[:space:]]*-s[[:space:]\\]*$' "$fake_root/etc/init.d/devssh" || fail "password login enabled"
+[ ! -e "$fake_root/tp_data/devssh/ecdsa_host_key" ] || fail "private host key packaged"
 ROOTFS_DIR="$fake_root" bash -e mods/020-managed-switch.sh >/dev/null
 
 [ -x "$fake_root/etc/init.d/devssh" ] || fail "devssh not packaged"

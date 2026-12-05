@@ -293,3 +293,25 @@ Ainda requer validação na imagem/hardware da revisão atual:
 - apply real do trunk;
 - reboot/hotplug;
 - rollback real.
+
+## Recovery image — 2026-12-05
+
+The recovery branch is pinned to the pre-failover native Switch/VLAN UI baseline
+267735a48573b2d470a9cdc6d16b03cf73ecc53b. No gateway failover, NetBird,
+telnet, new switch driver writes or automatic policy are included. Preserve
+the existing L2 config and verify backups, independent Wi-Fi/access and
+rollback before a future flash. A full firmware roundtrip and hardware
+validation remain mandatory; this branch is not a released binary.
+
+DevSSH is LAN-only :2222, key-only using stock-proven -s/-g flags, with
+persistent on-device host identity /tp_data/devssh. The build requires an
+operator-owned ECDSA P-256 public key (the previously validated key type)
+via DEVSSH_AUTHORIZED_KEY_FILE. The old embedded key is removed; no private
+key or test key is packaged in a real image. First connection requires
+independent verification of the host fingerprint. Never disable host verification.
+
+Use a private disposable checkout and the original compatible vendor
+UBIFS tools; export DEVSSH_AUTHORIZED_KEY_FILE as an absolute path to the
+operator's public key, then make firmware BUILD_WORKSPACE_CONFIRMED=1
+STOCK=/absolute/path/to/verified/stock_decrypted.bin. A full build requires
+the stock decryption and toolchain gates in the Homelab recovery runbook.
