@@ -18,6 +18,8 @@ ADAPTER="$LIB/board-adapter"
 . "$LIB/process-lock.sh"
 MAINTENANCE="$RUN/ax53-lock-recovery.lock"
 RUNNER="$RUN/gateway-failover.runner"
+ARM="$RUN/gateway-failover.arm.pending"
+RECEIPT="$DATA/gateway-failover/commissioned.digest"
 die() { echo "ax53-failover: $*" >&2; exit 1; }
 say() { logger -t ax53-failover "$*" 2>/dev/null || :; echo "$*"; }
 atomic() {
@@ -78,6 +80,40 @@ bounded_adapter() {
 adapter_ok() {
     [ -x "$ADAPTER" ] && bounded_adapter 10 preflight >/dev/null 2>&1
 }
+commission_token() {
+    local token
+    token=$(bounded_adapter 20 commission-token) || return 1
+    case "$token" in ''|*[!0-9a-f]*) return 1;; esac
+    [ "${#token}" -eq 64 ] || return 1
+    printf '%s\n' "$token"
+}
+auto_allowed() {
+    local token
+    [ -r "$RECEIPT" ] || return 1
+    token=$(commission_token) || return 1
+    [ "$(cat "$RECEIPT")" = "$token" ]
+}
+save_policy() {
+    atomic "$CONF" "$(printf 'mode=%s\ninterval=%s\nfail_samples=%s\nrecovery_samples=%s\nauto_return=%s' "$mode" "$interval" "$fail_samples" "$recovery_samples" "$auto_return")"
+    sync
+    rm -f "$STATE"
+}
+freeze_writers() {
+    [ ! -e "$ARM" ] || die "unresolved arming freeze"
+    atomic "$ARM" "$(gf_identity "$$")"
+    trap 'rm -f "$ARM"; gf_lock_release "$LOCK" || :' EXIT
+    trap 'exit 1' HUP INT TERM PIPE
+    n=0
+    until bounded_adapter 15 verify-writers-quiescent >/dev/null 2>&1; do
+        [ "$n" -lt 4 ] || die "vendor writers not quiescent or qualification unavailable"
+        n=$((n+1)); sleep 1
+    done
+}
+verified_normal() {
+    [ ! -f "$SWITCH_PENDING" ] || return 1
+    if [ -f "$JOURNAL" ]; then grep -qx 'stable:NORMAL' "$JOURNAL" || return 1; fi
+    adapter_ok && bounded_adapter 20 verify-return
+}
 monotonic_now() {
     value=$(awk 'NR == 1 && $1 ~ /^[0-9]+([.][0-9]+)?$/ {sub(/[.].*/, "", $1); print $1; exit}' "$CLOCK")
     case "$value" in ''|*[!0-9]*) die "monotonic clock unavailable";; esac
@@ -135,6 +171,7 @@ probe_primary() {
 transition() {
     direction=$1
     [ "$mode" = auto ] || die "transition requires auto mode"
+    auto_allowed || die "board commissioning invalid"
     adapter_ok || die "board adapter not qualified"
     # Durable intent precedes any hardware mutation. Interrupted transitions
     # require explicit reconciliation; boot must never blindly retry.
@@ -167,7 +204,7 @@ reconcile() {
     fi
     if [ "$mode" = auto ]; then
         [ ! -f "$SWITCH_PENDING" ] || block "switch transition pending"
-        adapter_ok || die "auto refused: board adapter not qualified"
+        auto_allowed && adapter_ok || die "auto refused: qualification or commissioning invalid"
         # Verify layout, NOT reachability of the failed gateway. Adapter
         # verification must be defined to succeed for a fenced/down primary.
         bounded_adapter 15 "$verify" || block "physical layout not reconciled"
@@ -182,7 +219,7 @@ reconcile() {
 tick() {
     acquire
     read_conf
-    if [ "${1:-}" = observe ] && [ "$mode" != observe ]; then return 0; fi
+    if [ -n "${1:-}" ] && [ "$mode" != "$1" ]; then return 0; fi
     if [ "$mode" = disabled ]; then
         # Disabled ticks cannot mutate hardware or discard unresolved evidence.
         if [ ! -f "$JOURNAL" ]; then rm -f "$STATE"; fi
@@ -238,16 +275,49 @@ status_snapshot() {
         printf 'mode=%s\nphase=%s\nconsecutive=%s\nprobe=%s\naction=%s\nlast_sample=%s\nfirst_sample=%s\n' "$mode" "$phase" "$count" "$probe" "$action" "$last" "$since"
         printf 'freshness=%s\n' "$freshness"
         running=no
-        if gf_observer_pid "$RUNNER" >/dev/null; then running=yes; fi
-        printf 'running=%s\n' "$running"
+        if gf_observer_pid "$RUNNER" "$mode" >/dev/null; then running=yes; fi
+        printf 'running=%s\nauto_return=%s\n' "$running" "$auto_return"
         if adapter_ok; then echo adapter=qualified; else echo adapter=unqualified; fi
+        if auto_allowed; then echo commissioned=yes; else echo commissioned=no; fi
         if [ -f "$JOURNAL" ]; then printf 'journal='; cat "$JOURNAL"; else echo journal=none; fi
 }
 case "${1:-}" in
     init) acquire; read_conf ;;
+    authorize-auto)
+        [ "$#" -eq 2 ] && [ "$2" = --validated-local-lab ] ||
+            die "requires physical lab qualification, local access and verified rollback"
+        acquire; read_conf
+        [ "$mode" != auto ] || die "disarm before commissioning"
+        verified_normal || die "normal layout not qualified"
+        freeze_writers
+        verified_normal && [ "$(probe_primary)" = healthy ] || die "primary health not qualified"
+        token=$(commission_token) || die "commissioning token unavailable"
+        atomic "$RECEIPT" "$token"; sync
+        say "commissioning receipt recorded; auto remains disabled"
+        ;;
+    set-auto)
+        acquire; read_conf
+        [ "$mode" != auto ] || { auto_allowed && verified_normal; exit $?; }
+        verified_normal && auto_allowed || die "commissioning required"
+        freeze_writers
+        verified_normal && auto_allowed && [ "$(probe_primary)" = healthy ] ||
+            die "primary verification failed"
+        atomic "$JOURNAL" stable:NORMAL; sync
+        mode=auto; save_policy
+        ;;
+    set-auto-return)
+        [ "$#" -eq 2 ] || die "set-auto-return 0|1"
+        case "$2" in 0|1) ;; *) die "invalid auto-return";; esac
+        acquire; read_conf
+        [ "$mode" = auto ] && auto_allowed || die "commissioned auto required"
+        [ ! -f "$JOURNAL" ] || grep -Eq '^stable:(NORMAL|FAILOVER)$' "$JOURNAL" || die "transition pending"
+        auto_return=$2; save_policy
+        ;;
     set-observe|set-disabled)
         acquire; read_conf
-        [ "$mode" != auto ] || die "auto owner requires explicit reconciliation"
+        if [ "$mode" = auto ]; then
+            verified_normal || die "auto owner requires verified normal before disarm"
+        fi
         if [ "$1" = set-observe ]; then
             [ ! -f "$SWITCH_PENDING" ] || die "switch transition pending"
         fi
@@ -277,7 +347,7 @@ case "${1:-}" in
         acquire; read_conf
         [ "$mode" = auto ] || die "reconciliation requires auto policy"
         [ ! -f "$SWITCH_PENDING" ] || die "switch transition pending"
-        adapter_ok || die "unqualified platform"
+        auto_allowed && adapter_ok || die "unqualified platform or invalid commissioning"
         case "$1" in
             reconcile-normal) phase=NORMAL; verification=verify-return;;
             reconcile-fallback) phase=FAILOVER; verification=verify-takeover;;
@@ -295,7 +365,7 @@ case "${1:-}" in
         [ ! -f "$SWITCH_PENDING" ] || die "managed-switch transition pending"
         [ -f "$JOURNAL" ] || die "no unresolved gateway transition"
         case "$(cat "$JOURNAL")" in pending:takeover|pending:return) ;; *) die "journal not pending";; esac
-        adapter_ok || die "unqualified platform"
+        auto_allowed && adapter_ok || die "unqualified platform or invalid commissioning"
         if [ "$1" = recover-isolated ]; then
             bounded_adapter 90 recover-isolated && bounded_adapter 15 verify-isolated ||
                 die "isolated recovery incomplete; journal retained"
@@ -332,7 +402,7 @@ case "${1:-}" in
             die "lock recovery failed"
         # No durable journal or switch intent is erased.
         ;;
-    observer-running) gf_observer_pid "$RUNNER" >/dev/null ;;
+    observer-running) gf_observer_pid "$RUNNER" "${2:-}" >/dev/null ;;
     observer-stop)
         case "$(gf_lock_state "$RUNNER")" in
             absent) exit 0;;
@@ -350,6 +420,7 @@ case "${1:-}" in
         ;;
     tick) tick ;;
     tick-observe) tick observe ;;
+    tick-auto) tick auto ;;
     manual-return)
         acquire; read_conf
         [ "$mode" = auto ] || die "manual return requires auto mode"
@@ -363,9 +434,9 @@ case "${1:-}" in
             die "primary no longer healthy"
         fi
         transition return ;;
-    run)
-        # This service is observe-only, even if policy is changed between
-        # reading it and calling tick. Auto requires a separate qualified path.
+    run|run-auto)
+        wanted=observe; tick_cmd=tick-observe
+        if [ "$1" = run-auto ]; then wanted=auto; tick_cmd=tick-auto; fi
         mkdir -p "$RUN"
         gf_lock_acquire "$RUNNER" "$MAINTENANCE" || die "runner active or recovery required"
         trap 'gf_lock_release "$RUNNER" || :' EXIT
@@ -373,19 +444,24 @@ case "${1:-}" in
         while :; do
             if snapshot=$("$0" runner-policy); then
                 set -- $snapshot
-                [ "$1" = observe ] || exit 0
+                [ "$1" = "$wanted" ] || exit 0
                 delay=$2
             else
                 rc=$?
                 [ "$rc" -eq 75 ] || exit "$rc"
                 sleep 2; continue
             fi
-            if "$0" tick-observe; then :; else
+            if "$0" "$tick_cmd"; then :; else
                 rc=$?
                 [ "$rc" -eq 75 ] || { say "watchdog stopped (rc=$rc)" >&2; exit "$rc"; }
             fi
             sleep "$delay"
         done ;;
+    boot-check)
+        acquire; read_conf
+        [ "$mode" = auto ] && auto_allowed && adapter_ok || die "auto not qualified for boot"
+        load_state; reconcile
+        ;;
     runner-policy) acquire; read_conf; printf '%s %s\n' "$mode" "$interval" ;;
-    *) die "usage: ax53-failover init|status|tick|run|manual-return|set-observe|set-disabled|reconcile-normal|reconcile-fallback|recover-isolated|recover-primary|lock-status|recover-locks --confirmed-quiescent" ;;
+    *) die "usage: ax53-failover init|status|tick|run|run-auto|authorize-auto --validated-local-lab|set-auto|set-auto-return 0|1|manual-return|set-observe|set-disabled|reconcile-normal|reconcile-fallback|recover-isolated|recover-primary|lock-status|recover-locks --confirmed-quiescent" ;;
 esac

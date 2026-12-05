@@ -1,0 +1,6 @@
+# Set only after reserving the private /30 and verifying actual firmware.
+# No production address or VLAN default is allocated.
+control_vid=
+control_ip=
+peer_ip=
+firmware_sha256=

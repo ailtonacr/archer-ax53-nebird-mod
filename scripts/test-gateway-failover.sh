@@ -54,24 +54,32 @@ if sh "$CLI" tick; then echo "FAIL unqualified auto" >&2; exit 1; fi
 cat > "$GF_LIB_ROOT/board-adapter" <<'EOF'
 #!/bin/sh
 case "$1" in
- preflight|takeover|verify-takeover|return|verify-return) exit 0;;
+ preflight|takeover|verify-takeover|return|verify-return|verify-writers-quiescent) exit 0;;
  recover-isolated) [ ! -e "$GF_DATA_ROOT/recovery-fail" ] && : > "$GF_DATA_ROOT/isolated";;
  verify-isolated) [ -f "$GF_DATA_ROOT/isolated" ];;
  recover-primary) [ -f "$GF_DATA_ROOT/isolated" ] && : > "$GF_DATA_ROOT/recovered-primary";;
+ commission-token) printf "%064d\n" 0;;
  probe-primary) cat "$GF_DATA_ROOT/probe";;
  *) exit 1;;
 esac
 EOF
 chmod +x "$GF_LIB_ROOT/board-adapter"
+sed 's/mode=auto/mode=disabled/' "$GF_DATA_ROOT/gateway-failover/config" > "$tmp/c"
+mv "$tmp/c" "$GF_DATA_ROOT/gateway-failover/config"
+echo healthy > "$GF_DATA_ROOT/probe"
+if sh "$CLI" set-auto; then exit 1; fi
+sh "$CLI" authorize-auto --validated-local-lab
+sh "$CLI" set-auto
+sh "$CLI" status | grep -qx 'commissioned=yes'
 echo down > "$GF_DATA_ROOT/probe"
 if sh "$CLI" manual-return; then echo "FAIL premature manual return" >&2; exit 1; fi
 tick
 # Repeated immediate ticks must not advance the hysteresis.
 for n in 1 2 3 4 5 6 7; do sh "$CLI" tick; done
-[ ! -f "$GF_DATA_ROOT/gateway-failover/journal" ]
+grep -qx stable:NORMAL "$GF_DATA_ROOT/gateway-failover/journal"
 grep -q '^SUSPECT 1 ' "$GF_RUN_ROOT/gateway-failover.state"
 for n in 1 2 3 4 5; do tick; done
-[ ! -f "$GF_DATA_ROOT/gateway-failover/journal" ]
+grep -qx stable:NORMAL "$GF_DATA_ROOT/gateway-failover/journal"
 tick
 grep -qx 'stable:FAILOVER' "$GF_DATA_ROOT/gateway-failover/journal"
 echo healthy > "$GF_DATA_ROOT/probe"
@@ -83,8 +91,7 @@ echo down > "$GF_DATA_ROOT/probe"
 for n in 1 2 3 4 5 6 7; do tick; done
 echo healthy > "$GF_DATA_ROOT/probe"
 for n in $(seq 1 25); do tick; done
-sed 's/auto_return=0/auto_return=1/' "$GF_DATA_ROOT/gateway-failover/config" > "$tmp/c"
-mv "$tmp/c" "$GF_DATA_ROOT/gateway-failover/config"
+sh "$CLI" set-auto-return 1
 for n in $(seq 1 25); do tick; done
 grep -qx 'stable:NORMAL' "$GF_DATA_ROOT/gateway-failover/journal"
 # An old runtime phase must not win over a verified durable journal.

@@ -5,6 +5,13 @@ STOP=5
 
 start()
 {
+    # Never reset a commissioned or interrupted gateway layout during boot.
+    status=$(/usr/sbin/ax53-failover status) || return 1
+    mode=$(printf '%s\n' "$status" | sed -n 's/^mode=//p')
+    if [ "$mode" = auto ]; then
+        /etc/init.d/gateway-failover start
+        return $?
+    fi
     /usr/sbin/ax53-switch apply || return 1
     /etc/init.d/gateway-failover start
 }

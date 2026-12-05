@@ -1,8 +1,9 @@
-# Source-only policy. No configuration is executed. Default stock path stays intact.
-# Called from vendor code with the vendor switch-set.lock already held for 65-iptv.
-ax53_vendor_allowed() {
+# Source-only policy and writer leases. A lease records actual process identity.
+# Existing binary writers still need physical qualification; no false exclusivity.
+ax53_vendor_policy_allows() {
     local data="${GF_DATA_ROOT:-/tp_data}/gateway-failover"
-    local mode journal
+    local run="${GF_RUN_ROOT:-/var/run}" mode journal
+    [ ! -e "$run/gateway-failover.arm.pending" ] || return 1
     if [ -f "$data/journal" ]; then
         journal=$(cat "$data/journal") || return 1
         [ "$journal" = stable:NORMAL ] || return 1
@@ -12,4 +13,37 @@ ax53_vendor_allowed() {
         case "$mode" in disabled|observe) ;; *) return 1;; esac
     fi
     return 0
+}
+ax53_vendor_allowed() {
+    local lib="${GF_LIB_ROOT:-/usr/lib/gateway-failover}" run="${GF_RUN_ROOT:-/var/run}"
+    local identity pid start lease
+    ax53_vendor_policy_allows || return 1
+    local managed="${GF_DATA_ROOT:-/tp_data}/managed-switch/config"
+    [ -f "$managed" ] && grep -Eq '^enabled=(1|"1")$' "$managed" || return 0
+    # Unit tests source this file from the repository; installed code uses
+    # the fixed rootfs library. If unavailable, fail rather than mutate.
+    . "$lib/process-lock.sh" || return 1
+    identity=$(gf_identity "$$") || return 1
+    set -- $identity
+    [ "$#" -eq 2 ] || return 1
+    pid=$1; start=$2
+    mkdir -p "$run/gateway-failover.vendor" || return 1
+    lease="$run/gateway-failover.vendor/$pid.$start"
+    # mkdir is atomic, including repeated nested calls in the same process.
+    [ -d "$lease" ] || mkdir "$lease" || return 1
+    # Close the arm race: a writer arriving after the freeze cannot enter.
+    ax53_vendor_policy_allows
+}
+ax53_vendor_quiescent() {
+    local run="${GF_RUN_ROOT:-/var/run}" dir pid start current
+    for dir in "$run/gateway-failover.vendor/"*; do
+        [ -e "$dir" ] || continue
+        [ -d "$dir" ] && [ ! -L "$dir" ] || return 1
+        pid=${dir##*/};start=${pid#*.};pid=${pid%%.*}
+        case "$pid:$start" in *[!0-9:]*|:*|*:) return 1;; esac
+        if current=$(gf_proc_start "$pid"); then
+            [ "$current" != "$start" ] || return 1
+        elif [ -d "/proc/$pid" ]; then return 1
+        fi
+    done
 }

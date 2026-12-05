@@ -1,0 +1,36 @@
+# Data-only board profile. A dedicated /30 must be reserved independently.
+gf_control_load() {
+    local row
+    [ -f "$1" ] || return 1
+    row=$(awk -F= '
+        function ipv4(s,a,n,i) {
+            n=split(s,a,"."); if(n!=4)return 0
+            for(i=1;i<=4;i++)if(a[i]!~/^(0|[1-9][0-9]?[0-9]?)$/ || a[i]+0>255)return 0
+            return 1
+        }
+        function private(s,a) {
+            split(s,a,".")
+            return (a[1]==172 && a[2]>=16 && a[2]<=23) ||
+                (a[1]==192 && a[2]==168 && a[3]!=0 && a[3]!=10)
+        }
+        /^#/ || /^$/ {next}
+        NF!=2 || $1 !~ /^(control_vid|control_ip|peer_ip|firmware_sha256)$/ || seen[$1]++ {bad=1;next}
+        {v[$1]=$2}
+        END {
+            if(bad || v["control_vid"]!~/^[1-9][0-9]?[0-9]?[0-9]?$/ ||
+                v["control_vid"]+0>4093 || v["control_vid"]+0==2 ||
+                !ipv4(v["control_ip"]) || !ipv4(v["peer_ip"]) ||
+                !private(v["control_ip"]) || !private(v["peer_ip"]) ||
+                v["control_ip"]==v["peer_ip"] ||
+                v["firmware_sha256"]!~/^[a-f0-9]+$/ || length(v["firmware_sha256"])!=64)exit 1
+            split(v["control_ip"],a,".");split(v["peer_ip"],b,".")
+            if(a[1]!=b[1] || a[2]!=b[2] || a[3]!=b[3] ||
+                int(a[4]/4)!=int(b[4]/4) || a[4]%4<1 || a[4]%4>2 ||
+                b[4]%4<1 || b[4]%4>2)exit 1
+            print v["control_vid"],v["control_ip"],v["peer_ip"],v["firmware_sha256"]
+        }' "$1") || return 1
+    set -- $row
+    [ "$#" -eq 4 ] || return 1
+    GF_CONTROL_VID=$1 GF_CONTROL_IP=$2 GF_PEER_IP=$3 GF_FIRMWARE_HASH=$4
+    GF_CONTROL_IF="eth1.$GF_CONTROL_VID"
+}

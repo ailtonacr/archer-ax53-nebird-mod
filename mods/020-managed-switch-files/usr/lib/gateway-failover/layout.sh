@@ -13,6 +13,8 @@ gf_layout() {
         fenced)
             # WAN disconnected from CPU and trunk; LAN1 isolated from LAN.
             printf '%s\n' '4094 1 1' '2 65564 28';;
+        wan-test)
+            printf '%s\n' '4094 3 1' '2 65564 28';;
         fallback)
             # WAN joins CPU; LAN1 remains excluded from both production VLANs.
             printf '%s\n' '4094 65537 1' '2 65564 28';;

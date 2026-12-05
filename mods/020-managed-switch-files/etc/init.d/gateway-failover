@@ -1,17 +1,25 @@
 #!/bin/sh /etc/rc.common
-# Observe only. Managed-switch boot starts us after applying L2.
 START=99
 STOP=4
 CLI=/usr/sbin/ax53-failover
+# The managed-switch boot hook calls start after selecting the correct path.
 boot() { return 0; }
 start() {
     "$CLI" init || return 1
     status=$("$CLI" status) || return 1
-    printf '%s\n' "$status" | grep -qx 'mode=observe' || return 0
-    "$CLI" observer-running && return 0
-    "$CLI" run >/dev/null 2>&1 &
+    mode=$(printf '%s\n' "$status" | sed -n 's/^mode=//p')
+    case "$mode" in
+        observe) verb=run;;
+        auto) "$CLI" boot-check || return 1; verb=run-auto;;
+        disabled) return 0;;
+        *) return 1;;
+    esac
+    "$CLI" observer-running "$mode" && return 0
+    # Do not start a second runner. Stop the previous policy first.
+    "$CLI" observer-stop || return 1
+    "$CLI" "$verb" >/dev/null 2>&1 &
     n=0
-    while ! "$CLI" observer-running; do
+    while ! "$CLI" observer-running "$mode"; do
         [ "$n" -lt 5 ] || return 1
         n=$((n+1)); sleep 1
     done

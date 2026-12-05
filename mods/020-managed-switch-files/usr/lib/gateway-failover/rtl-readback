@@ -1,0 +1,12 @@
+#!/bin/sh
+# Read live proc tables only. Unknown vendor output fails closed.
+set -eu
+LIB="${GF_LIB_ROOT:-/usr/lib/gateway-failover}"
+[ "$#" -eq 2 ] || exit 2
+case "$1" in primary|unarmed|fenced|fallback|wan-test) ;; *) exit 2;; esac
+case "$2" in ''|0*|*[!0-9]*) exit 2;; esac
+[ "$2" -le 4093 ] && [ "$2" -ne 2 ] || exit 2
+vlan=$(cat /proc/driver/rtl8367s/vlan) || exit 1
+port=$(cat /proc/driver/rtl8367s/port) || exit 1
+[ -n "$vlan" ] && [ -n "$port" ] || exit 1
+printf '%s\n%s\n' "$vlan" "$port" | awk -v mode="$1" -v control="$2" -f "$LIB/rtl-readback.awk"

@@ -7,7 +7,7 @@ local status = table.concat({
     "mock table", "",
 }, "\n")
 local calls, form, result, fail = {}, {}, status, false
-local gateway = "mode=disabled\nphase=NORMAL\nadapter=unqualified\nconsecutive=0\nprobe=unknown\naction=none\nlast_sample=0\nfirst_sample=0\nfreshness=disabled\njournal=none\nrunning=no\n"
+local gateway = "mode=disabled\nphase=NORMAL\nadapter=unqualified\nconsecutive=0\nprobe=unknown\naction=none\nlast_sample=0\nfirst_sample=0\nfreshness=disabled\njournal=none\nrunning=no\ncommissioned=no\nauto_return=0\n"
 package.loaded["luci.http"] = { formvalue = function(k) return form[k] end }
 package.loaded["luci.sys"] = {
     exec = function(cmd)
@@ -16,7 +16,14 @@ package.loaded["luci.sys"] = {
         if cmd:find("/usr/sbin/ax53-failover", 1, true) then
             if cmd:find("'status'", 1, true) then return gateway .. "\n__AX53_RC:0\n" end
             if cmd:find("'set-observe'", 1, true) then gateway = gateway:gsub("mode=disabled", "mode=observe") end
-            if cmd:find("'set-disabled'", 1, true) then gateway = gateway:gsub("mode=observe", "mode=disabled") end
+            if cmd:find("'set-disabled'", 1, true) then gateway = gateway:gsub("mode=observe", "mode=disabled"):gsub("mode=auto", "mode=disabled") end
+            if cmd:find("'set-auto'",1,true) then
+                if gateway:find("commissioned=no",1,true) then return "not commissioned\n__AX53_RC:1\n" end
+                gateway=gateway:gsub("mode=disabled","mode=auto")
+            end
+            if cmd:find("'set-auto-return'",1,true) then
+                gateway=gateway:gsub("auto_return=[01]",cmd:find("'1'",1,true) and "auto_return=1" or "auto_return=0")
+            end
             return "\n__AX53_RC:0\n"
         end
         if cmd:find("/etc/init.d/gateway-failover", 1, true) then
@@ -59,7 +66,10 @@ assert(invoke({operation="gateway_status"}).data.mode == "disabled")
 assert(invoke({operation="gateway_observe"}).data.mode == "observe")
 assert(#calls == 3 and calls[2]:find("/etc/init.d/gateway-failover",1,true) and calls[2]:find("'start'",1,true))
 assert(invoke({operation="gateway_disabled"}).data.mode == "disabled")
-reject({operation="gateway_auto"})
+assert(not invoke({operation="gateway_auto"}).success)
+gateway=gateway:gsub("commissioned=no","commissioned=yes"):gsub("adapter=unqualified","adapter=qualified")
+assert(invoke({operation="gateway_auto"}).data.mode=="auto")
+assert(invoke({operation="gateway_disabled"}).data.mode=="disabled")
 fail = true
 assert(not invoke({operation="apply"}).success, "CLI failure became success")
 print("OK: Lua 5.1 controller input, status and transaction contracts")

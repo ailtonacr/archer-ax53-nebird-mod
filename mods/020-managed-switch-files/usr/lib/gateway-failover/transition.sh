@@ -27,8 +27,7 @@ gf_return() {
     platform disable-local-wan || return 1
     platform local-services-off || return 1
     platform verify-fenced || return 1
-    platform reconnect-primary || return 1
-    gf_verify_return
+    gf_finish_return
 }
 gf_verify_return() {
     platform local-services-off && platform primary-layout
@@ -37,6 +36,7 @@ gf_verify_return() {
 # Explicit recovery, not automatic retry. Requires already verified fencing
 # and independent ownership of every candidate resource being removed.
 gf_recover_isolated() {
+    platform close-wan-test-if-open || return 1
     platform verify-fenced || return 1
     platform recover-l3 || return 1
     platform recover-local-wan || return 1
@@ -48,6 +48,16 @@ gf_verify_isolated() {
 gf_recover_primary() {
     gf_verify_isolated || return 1
     platform primary-ready-isolated || return 1
+    gf_finish_return
+}
+
+# WAN trial cannot expose the production LAN until health is verified.
+gf_finish_return() {
+    platform open-primary-wan-test || return 1
+    if ! platform verify-primary-wan; then
+        platform close-primary-wan-test || return 1
+        return 1
+    fi
     platform reconnect-primary || return 1
     gf_verify_return
 }

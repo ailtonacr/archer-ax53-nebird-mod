@@ -67,7 +67,8 @@ done
 [ -L "$fake_root/etc/rc.d/S99gateway-failover" ] || fail "observer boot link missing"
 [ -L "$fake_root/etc/rc.d/K04gateway-failover" ] || fail "observer shutdown link missing"
 [ -x "$fake_root/usr/lib/gateway-failover/qualified-platform" ] || fail "platform dispatcher missing"
-[ ! -e "$fake_root/usr/lib/gateway-failover/board-qualification" ] || fail "unqualified firmware must not ship qualification"
+[ -x "$fake_root/usr/lib/gateway-failover/board-qualification" ] || fail "qualification implementation missing"
+[ ! -e "$fake_root/etc/gateway-failover/control.key" ] || fail "control secret packaged"
 
 grep -Fq 'call("_index")' "$fake_root/usr/lib/lua/luci/controller/admin/managed_switch.lua" || fail "controller route is not stock-dispatch style"
 grep -Fq 'controller._index(dispatch)' "$fake_root/usr/lib/lua/luci/controller/admin/managed_switch.lua" || fail "TP-Link stock controller transport missing"

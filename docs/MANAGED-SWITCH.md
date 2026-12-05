@@ -305,3 +305,8 @@ Fonte: implementação `15a1e1d362d84e4de323e0b5e6223d368fc86b2e`. O perfil L2, 
 
 ## Correções de integração — 2026-12-05
 O lock compartilhado agora identifica PID e início do processo; status coleta o snapshot e libera o lock antes de emitir a resposta, inclusive quando o cliente fecha stdout cedo. A recuperação de locks órfãos é explícita e não apaga journal. O observador foi separado de qualquer caminho automático; o boot segue aplicação do perfil L2 e os links S99/K04 correspondem ao rc.common. Guardas do rootfs extraído foram estendidos aos serviços L3/IPv6 conhecidos; não garantem exclusividade física. Perfil de failover aceita somente topologia LAN1/VLAN2/4094 definida, enquanto o switch gerenciado genérico continua configurável. Recuperação de gateway tem estágios isolado/primário e só é autorizada após qualificação independente; rollback stock permanece L2. Ver [GATEWAY-FAILOVER.md](GATEWAY-FAILOVER.md). Testes shell/mocks passaram; a suíte completa depende de Lua 5.1 e hardware. Sem build ou flash.
+
+
+### Gateway failover candidate — 2026-12-05
+
+Auto controls, policy-pinned runner, authenticated OpenWrt control peer, commissioning receipt and WAN-only return trial are implemented. Factory mode stays disabled. See [qualification and recovery](GATEWAY-FAILOVER.md); actual RTL8367S readback, reserved control network, vendor ownership, cold-boot safety and hardware lab validation are required. The synthetic parser fixtures are not production evidence.

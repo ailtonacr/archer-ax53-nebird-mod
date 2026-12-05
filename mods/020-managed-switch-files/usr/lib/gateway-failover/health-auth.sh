@@ -1,0 +1,67 @@
+# HMAC-SHA256 over a fixed 32-byte random key, using standard hash applets.
+# Do not log key material or pass it as process arguments.
+gf_hex_valid() {
+    [ "${#1}" -eq "$2" ] || return 1
+    case "$1" in *[!0-9a-f]*|'') return 1;; esac
+}
+gf_health_key_ok() {
+    local key
+    [ -f "$1" ] && [ ! -L "$1" ] || return 1
+    [ "$(stat -c %a "$1")" = 600 ] || return 1
+    key=$(cat "$1") || return 1
+    gf_hex_valid "$key" 64 || return 1
+    [ "$(awk 'END {print NR}' "$1")" = 1 ]
+}
+gf_hex_bytes() {
+    LC_ALL=C awk 'function nib(c){return index("0123456789abcdef",c)-1}
+        {for(i=1;i<=length($0);i+=2)printf "%c",16*nib(substr($0,i,1))+nib(substr($0,i+1,1))}'
+}
+gf_hmac_pad() {
+    LC_ALL=C awk -v pad="$1" '
+        function nib(c){return index("0123456789abcdef",c)-1}
+        function bxor(a,b,r,m){r=0;m=1;while(a||b){if(a%2!=b%2)r+=m;a=int(a/2);b=int(b/2);m*=2};return r}
+        {for(i=1;i<=64;i++){v=0;if(i<=32)v=16*nib(substr($0,i*2-1,1))+nib(substr($0,i*2,1));printf "%c",bxor(v,pad)}}' "$2"
+}
+gf_hmac() {
+    local inner outer
+    gf_health_key_ok "$1" || return 1
+    inner=$({ gf_hmac_pad 54 "$1" && printf '%s' "$2"; } | sha256sum) || return 1
+    inner=${inner%% *}; gf_hex_valid "$inner" 64 || return 1
+    outer=$({ gf_hmac_pad 92 "$1" && printf '%s\n' "$inner" | gf_hex_bytes; } | sha256sum) || return 1
+    outer=${outer%% *}; gf_hex_valid "$outer" 64 || return 1
+    printf '%s\n' "$outer"
+}
+gf_health_nonce() {
+    local nonce
+    nonce=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n') || return 1
+    gf_hex_valid "$nonce" 32 || return 1
+    printf '%s\n' "$nonce"
+}
+gf_health_reply() {
+    local line="$1" nonce="$2" key="$3" expected
+    set -f
+    set -- $line
+    [ "$#" -eq 4 ] && [ "$1" = GF1 ] && [ "$2" = "$nonce" ] || return 1
+    case "$3" in ready|healthy|upstream-down|not-ready) ;; *) return 1;; esac
+    gf_hex_valid "$4" 64 || return 1
+    expected=$(gf_hmac "$key" "GF1 response $2 $3") || return 1
+    [ "$4" = "$expected" ] || return 1
+    printf '%s\n' "$3"
+}
+gf_health_fetch() {
+    local nonce mac body
+    nonce=$(gf_health_nonce) || return 1
+    mac=$(gf_hmac "$1" "GF1 request $nonce") || return 1
+    body=$(timeout -k 1 7 wget -q -O - -T 6 "http://$2:18765/cgi-bin/health?nonce=$nonce&mac=$mac") || return 1
+    [ "${#body}" -le 160 ] || return 1
+    gf_health_reply "$body" "$nonce" "$1"
+}
+
+gf_hmac_selftest() (
+    umask 077
+    file=$(mktemp) || exit 1
+    trap 'rm -f "$file"' EXIT
+    trap 'exit 1' HUP INT TERM
+    printf '%s\n' '000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f' > "$file"
+    [ "$(gf_hmac "$file" 'GF1 selftest')" = 'a14355ea35517f700449d671620036445c207ef92e83a7ab9514f388287b935c' ]
+)

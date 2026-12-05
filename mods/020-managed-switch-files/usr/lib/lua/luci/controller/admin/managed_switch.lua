@@ -152,7 +152,7 @@ local function gateway_status()
     if rc ~= 0 then return nil, "gateway status unavailable" end
     local data, allowed = {}, {
         mode=true, phase=true, consecutive=true, probe=true, action=true,
-        last_sample=true, first_sample=true, adapter=true, journal=true, freshness=true, running=true,
+        last_sample=true, first_sample=true, adapter=true, journal=true, freshness=true, running=true, commissioned=true, auto_return=true,
     }
     for line in output:gmatch("[^\r\n]+") do
         local key, value = line:match("^([%w_]+)=(.*)$")
@@ -174,7 +174,9 @@ local function gateway_status()
     local journals = {none=true, ["stable:NORMAL"]=true, ["stable:FAILOVER"]=true,
         ["pending:takeover"]=true, ["pending:return"]=true}
     if not freshness[data.freshness] or not probes[data.probe] or not actions[data.action]
-        or not journals[data.journal] or (data.running ~= "yes" and data.running ~= "no") then
+        or not journals[data.journal] or (data.running ~= "yes" and data.running ~= "no")
+        or (data.commissioned ~= "yes" and data.commissioned ~= "no")
+        or (data.auto_return ~= "0" and data.auto_return ~= "1") then
         return nil, "invalid gateway status fields" end
     for _, key in ipairs({"consecutive", "first_sample", "last_sample"}) do
         local value = data[key]
@@ -196,17 +198,23 @@ local function op_gateway_policy(command)
     if rc ~= 0 then return error_reply("gateway_policy_failed", output) end
     -- Policy is already committed; do not claim the runner started if the
     -- vendor init call fails. The operator can retry/disable explicitly.
-    local service_action = command == "set-observe" and "start" or "stop"
+    local service_action = command == "set-disabled" and "stop" or "start"
     local service_rc, service_output = run_cli({service_action}, "/etc/init.d/gateway-failover")
     if service_rc ~= 0 then return error_reply("gateway_service_failed", "policy saved; service action failed: " .. service_output) end
     local data, err = gateway_status()
     if not data then return error_reply("gateway_status_failed", err) end
-    local expected_mode = command == "set-observe" and "observe" or "disabled"
-    local expected_running = command == "set-observe" and "yes" or "no"
+    local expected_mode = command == "set-auto" and "auto" or (command == "set-observe" and "observe" or "disabled")
+    local expected_running = command == "set-disabled" and "no" or "yes"
     if data.mode ~= expected_mode or data.running ~= expected_running then
         return error_reply("gateway_service_failed", "policy saved; observer postcondition not verified")
     end
     return reply(data)
+end
+
+local function op_gateway_auto_return(value)
+    local rc, output = run_cli({"set-auto-return", value}, FAILOVER_CLI)
+    if rc ~= 0 then return error_reply("gateway_policy_failed", output) end
+    return op_gateway_status()
 end
 
 local function op_status()
@@ -275,6 +283,13 @@ function dispatch(body)
         local operation = request_value(body, "operation") or "status"
         if operation == "status" then return op_status()
         elseif operation == "gateway_status" then return op_gateway_status()
+        elseif operation == "gateway_auto" then return op_gateway_policy("set-auto")
+        elseif operation == "gateway_auto_return_on" then return op_gateway_auto_return("1")
+        elseif operation == "gateway_auto_return_off" then return op_gateway_auto_return("0")
+        elseif operation == "gateway_manual_return" then
+            local rc, output = run_cli({"manual-return"}, FAILOVER_CLI)
+            if rc ~= 0 then return error_reply("gateway_return_failed", output) end
+            return op_gateway_status()
         elseif operation == "gateway_observe" then return op_gateway_policy("set-observe")
         elseif operation == "gateway_disabled" then return op_gateway_policy("set-disabled")
         elseif operation == "save" then return op_save(body)

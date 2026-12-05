@@ -37,6 +37,8 @@ release-gateway
 disable-local-wan
 local-services-off
 verify-fenced
+open-primary-wan-test
+verify-primary-wan
 reconnect-primary
 local-services-off
 primary-layout'
@@ -51,11 +53,14 @@ for direction in takeover return; do
         FAIL_STEP=$step
         if "gf_$direction"; then echo "unexpected success: $step" >&2; exit 1; fi
         expected_prefix=$(printf '%s\n' "$expected" | awk -v step="$step" '{print} $0 == step {exit}')
+        if [ "$step" = verify-primary-wan ]; then expected_prefix="$expected_prefix
+close-primary-wan-test"; fi
         expect "$expected_prefix"
     done
 done
 unset FAIL_STEP
-recovery='verify-fenced
+recovery='close-wan-test-if-open
+verify-fenced
 recover-l3
 recover-local-wan
 local-services-off
@@ -64,6 +69,8 @@ verify-isolated-layout'
 primary_recovery='local-services-off
 verify-isolated-layout
 primary-ready-isolated
+open-primary-wan-test
+verify-primary-wan
 reconnect-primary
 local-services-off
 primary-layout'
@@ -73,7 +80,10 @@ for direction in recover_isolated recover_primary; do
     for step in $expected; do
         : > "$tmp/log"; FAIL_STEP=$step
         if "gf_$direction"; then exit 1; fi
-        expect "$(printf '%s\n' "$expected" | awk -v step="$step" '{print} $0 == step {exit}')"
+        expected_prefix=$(printf '%s\n' "$expected" | awk -v step="$step" '{print} $0 == step {exit}')
+        if [ "$step" = verify-primary-wan ]; then expected_prefix="$expected_prefix
+close-primary-wan-test"; fi
+        expect "$expected_prefix"
     done
 done
 unset FAIL_STEP
@@ -106,11 +116,18 @@ expect 'verify fallback 99
 vlan set 4094 1 1
 verify fenced 99'
 : > "$tmp/log"; rtl_reconnect 99
-expect 'verify fenced 99
+expect 'verify wan-test 99
 port pvid set 1 2 0
 vlan set 2 65566 28
-vlan set 4094 3 1
 verify primary 99'
+: > "$tmp/log"; rtl_open_wan_test 99
+expect 'verify fenced 99
+vlan set 4094 3 1
+verify wan-test 99'
+: > "$tmp/log"; rtl_close_wan_test 99
+expect 'verify wan-test 99
+vlan set 4094 1 1
+verify fenced 99'
 : > "$tmp/log"; if rtl_fence 2; then exit 1; fi
 [ ! -s "$tmp/log" ]
 # Data-only L3 profile validation, using documentation-only test addresses.

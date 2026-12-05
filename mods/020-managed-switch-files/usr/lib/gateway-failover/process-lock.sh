@@ -61,14 +61,21 @@ gf_lock_recover_stale() {
     esac
 }
 gf_observer_pid() {
-    local dir="$1" pid start extra current
+    local dir="$1" pid start extra current verb
     [ "$(gf_lock_state "$dir")" = live ] || return 1
     read -r pid start extra < "$dir/owner" || return 1
     [ "$(gf_proc_start "$pid")" = "$start" ] || return 1
     [ -r "/proc/$pid/cmdline" ] || return 1
     # Both the executable argument and the observe-only runner verb must match.
     tr '\000' '\n' < "/proc/$pid/cmdline" | grep -Fxq /usr/sbin/ax53-failover || return 1
-    tr '\000' '\n' < "/proc/$pid/cmdline" | grep -Fxq run || return 1
+    case "${2:-}" in
+        observe) verb=run;;
+        auto) verb=run-auto;;
+        disabled) return 1;;
+        "") verb='run|run-auto';;
+        *) return 1;;
+    esac
+    tr '\000' '\n' < "/proc/$pid/cmdline" | grep -Eq "^($verb)$" || return 1
     [ "$(gf_proc_start "$pid")" = "$start" ] || return 1
     printf '%s\n' "$pid"
 }

@@ -1,0 +1,4 @@
+# Compatible with vendored ubi_reader 0.8.14 (Python >= 3.10).
+lzallright>=0.2.1,<0.3
+cryptography>=44.0.2,<49.0.0
+zstandard>=0.25.0,<0.26
