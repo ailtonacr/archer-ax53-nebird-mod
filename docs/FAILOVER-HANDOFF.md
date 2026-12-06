@@ -7,7 +7,7 @@ Atualizado: 2026-12-06. Este documento é o ponto de entrada da retomada; o trac
 - Repositório: ailtonacr/archer-ax53-nebird-mod.
 - Branch: feat/managed-switch-router-on-a-stick.
 - Diretório Ubuntu: ~/projects/router_turbo/archer-ax53-nebird-mod.
-- Implementação: `f5acf2b2fa2ff638c5b9e337baf0e6f69956f92b`; HEAD documental: `0ef0b022112cd412301230b25633fc7cb42515c2`. Ambos enviados ao origin. A12/A24 têm código/testes direcionados; A14 continua bloqueado sem artefato ARM autorizado.
+- Implementação: `d1b231b`, `dc94f44`, `157a02e`, `dcfbd16`, `75bd880`, `07339c7` (auditoria integral das quatro frentes concluída em 2026-12-06; zero pendências de software resolvíveis). A14 continua bloqueado externamente sem artefato ARM autorizado.
 - Conferir branch, HEAD, status, upstream e alterações existentes; não descartar trabalho de terceiros.
 - Ler AGENTS.md, CHECKLIST.md, docs/GATEWAY-FAILOVER.md, docs/MANAGED-SWITCH.md e o checkpoint canônico no Obsidian: Infraestrutura/Homelab/Redes/01-visao-geral.md → Checkpoint consolidado de retomada — 2026-12-06. Consultar também Redes/02-topologia.md, Redes/03-inventario.md, Redes/validacoes.md e Runbooks/recuperacao.md.
 - Não atualizar Notion. Não gravar segredos. Continuidade documental exclusivamente no Obsidian, além dos artefatos de engenharia do Git.
@@ -28,7 +28,9 @@ Objetivo: contingência L3 no AX53 quando o gateway principal falhar, retorno se
 - `rtl-ownership` implementado para admissão operacional live; guards cobrem os escritores shell source-known, mas ainda não provam binários proprietários/bypass root. Reset fallback explícito agora exige full audit, journal e sequência de fencing antes de L3.
 - Novo backend `rtl-ownership` para aquisição operacional, guards adicionais em utilitários stock e fluxo explícito de fallback após reset do ASIC; implementação não equivale à prova física dos writers/recovery.
 - Receitas, empacotamento, validação de artefato e contrato de timeout; o binário ARM qualificado ainda não existe.
-- make test integral passou no commit d41108d, inclusive integração VID1 com backend sintético. Evidência: ~/projects/router_turbo/ax53-vid1-platform-full.oXsTND/test.log e exit-code=0. O teste direto no proxy falhou por /tmp noexec; o ambiente offline previsto passou.
+- `make test` consolidado sobre `git archive HEAD` na toolchain Docker offline (`ax53-recovery-toolchain:562548a`, `--network=none`) passou integralmente (RC0): `~/projects/router_turbo/ax53-final-sw-validation.l3Q6IV/test.log` e `exit-code=0`.
+- Correções finais desta rodada (`dc94f44`, `157a02e`, `dcfbd16`, `75bd880`, `07339c7`): varredura de temporários órfãos do journal em `transaction-profile.sh`, `gf_lock_state` em subshell com `set +f` para `ax53-switch`, cleanup de lease recém-criado em `vendor-guard.sh`, validações `! -L`/limpeza de `$tmp` em `ax53-switch`, limite `<=4` dígitos em `managed-switch/rtl-readback`, ramo `restore-fallback)` movido para `vid1_maintenance_gate` e checks de freeze/monitor em `control_maintenance_gate` (`board-qualification`), `gf_hex_eq` em tempo constante no cliente/handler GF2, espera por remoção de `monitor-active` em `init.d/gateway-failover stop`, recuperação de UI em `ManagedSwitchPage-AX.js` (`observe-off` e `gatewayPolicy` `catch`), cobertura adicional de lint/testes no `Makefile` e `bash` em `test-rtl-ownership.sh`.
+- Nota operacional: `set-disabled` e `set-observe` são intencionalmente recusados enquanto o gateway estiver em `FALLBACK` (`verified_normal` e journal `stable:NORMAL`/ausente exigidos); executar `manual-return` (ou `recover-isolated`/`recover-primary`) antes de desarmar para não deixar recursos L3 órfãos.
 
 ## 4. Backlog de implementação — prioridades e aceite
 
