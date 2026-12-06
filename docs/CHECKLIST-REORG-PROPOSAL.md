@@ -1,0 +1,46 @@
+# Proposta exata de reorganização do CHECKLIST — Eliminação da dependência circular
+
+Atualizado: 2026-12-06. **Estado: PROPOSTA AGUARDANDO APROVAÇÃO DO OPERADOR (não aplicada em [CHECKLIST.md](../CHECKLIST.md)).**
+
+## 1. Problema objetivo
+
+O gate executável [check-build-gate.py](../scripts/check-build-gate.py) proíbe gerar o firmware (`C01`) enquanto qualquer item das seções **A** ou **B** estiver em `Pendente` ou `Parcial`. Porém, nove itens da seção **A** (`A16`, `A19`–`A26`) atualmente incluem em seus critérios de aceite verificações que só podem rodar na imagem compilada e instalada no AX53 (ou no cold boot/service integration dela). Isso impede `C01` mesmo após todas as implementações e testes pré-build terem passado.
+
+## 2. Separação proposta (sem eliminar nenhum critério de segurança)
+
+- **A / B (pré-build):** implementação integral, integração offline, staging, commission digest, testes offline (`make test` RC0), dependência externa ARM (`A14`/`A28`), confirmação dos parâmetros (`A18`), e validações pré-build que não exigem firmware instalado (`B03`, `B04`, `A07`, `A10`–`A13`, `A15`, `A17`).
+- **C (build):** compilação reproduzível única (`C01`) e reextração/verificação independente (`C02`).
+- **D (homologação da imagem instalada):** todas as validações físicas *on-target* transferidas de **A**, mantendo produção bloqueada até `D07`.
+
+### Mapeamento exato das transferências A → D
+
+| Item A | O que permanece em A (pré-build — já comprovado) | Critério *on-target* transferido para D |
+| --- | --- | --- |
+| `A16` | Lifecycle `eth1.99`/firewall/tabela 204/guards/boot cleanup implementados, captura `/proc/net/vlan/config` + `ip rule` + tabelas 203/204 livres no Build 2 e `make test` RC0. | **`D02`**: instalação/remoção real de `eth1.99`, FIB real e isolamento do canal de controle na imagem instalada. |
+| `A19` | Máquina de estados, máscaras, probes, compensações e 164 injeções por posição em `make test` RC0. | **`D03` / `D04`**: fencing real, exclusividade de gateway/ARP/IPv6 e compensação de falha de WAN trial na imagem instalada. |
+| `A20` | L3/DHCP/DNS/NAT parametrizáveis, validação anti-sobreposição e suite offline RC0. | **`D03` / `D04`**: entrega real de DHCP/NAT/DNS em contingência e remoção limpa no failback. |
+| `A21` | Opção `software-only`, guards em `boot`/`qca-nss-ecm`/`shortcut-fe`/`S90nf-shortcut`/`lib/wifi/*`, detecção de `nf_sc`, staging e commission digest (`make test` RC0). | **`D05`**: cold boot real com `software-only` sem ECM/SFE/`nf_sc`/MSCS, tráfego e retorno ao boot stock. |
+| `A22` | Política pura, histerese, polling, commission digest V5 e 26 casos de ambiguidade em `make test` RC0. | **`D06`**: deadlines reais ARM, watchdog supervisionado, histerese e ciclo automático com peer real. |
+| `A23` | Journal estrito, selo SHA256, staging atômico, sweep de órfãos e recuperação de locks testados em `make test` RC0. | **`D05`**: recuperação física real de journal/locks após interrupção/queda de energia na imagem instalada. |
+| `A24` | `restore-fallback-boot`, auditoria full, retenção de intent VID1, re-fencing antes de L3 e testes ordenados em `make test` RC0. | **`D05`**: cold boot real, perda de energia e `restore-fallback-boot --confirmed-local-lab` pós-reset em bancada. |
+| `A25` | `wan-led-bridge.sh`, `led-shim/ledcli`, TTL 15s, fallback probe e testes de política/cache/timeout em `make test` RC0. | **`D06`**: LED físico verde/laranja/delegação stock e cadência real sob `switch_led`. |
+| `A26` | SPA/Lua/CAS, recuperação de UI em erro, `init.d` wait-on-stop e testes Lua 5.1/JS em `make test` RC0. | **`D01`**: integração real da UI com `uhttpd`/CSRF stock e operações concorrentes pós-flash. |
+
+## 3. Impacto objetivo no gate de build (após aprovação do operador)
+
+Aplicando esta separação:
+1. Os **9 itens** `A16`, `A19`, `A20`, `A21`, `A22`, `A23`, `A24`, `A25`, `A26` passam legitimamente para **`Concluído`** na tabela A (com suas validações *on-target* preservadas integralmente em `D01`–`D06`).
+2. Os gates pré-build abertos caem de **25 para 16**:
+   - **Dependência externa:** `A14` (`timeout` ARMv7), `A28` (recibo ARM nos inputs).
+   - **Confirmação do operador:** `A18` (exclusão `.250`, ausência de estáticos `.60–.89`, WAN primária e DNS).
+   - **Execução ARM / peer / bancada pré-build:** `B03` (conexão física da estação de recovery em LAN2–4), `B04`, `A07`, `A10`, `A11`, `A12`, `A13`, `A15`, `A17`.
+   - **Fechamento:** `B01`, `B02`, `B05`, `B06`.
+
+## 4. Texto exato proposto para os itens D01–D06 ao aprovar
+
+- **D01**: incluir `validação real da UI/SPA/Lua/CSRF no uhttpd stock e concorrência na UI (transferido de A26)`.
+- **D02**: incluir `lifecycle real de eth1.99, FIB de controle e validação física de isolamento VLAN1/setters (transferido de A16)`.
+- **D03**: incluir `fencing real contra split-brain, exclusividade DHCP/gateway e NAT/DNS/ARP/IPv6 em contingência (transferido de A19/A20)`.
+- **D04**: incluir `retirada limpa de L3/DHCP e compensação real de falha no WAN trial (transferido de A19/A20)`.
+- **D05**: incluir `cold boot real com offload software-only sem ECM/SFE/nf_sc/MSCS e retorno stock (A21), recuperação física de journal/locks (A23) e cold boot pós-reset ASIC via restore-fallback-boot (A24)`.
+- **D06**: incluir `deadlines reais ARM do watchdog com peer físico (A22) e LED físico verde/laranja/stock sob switch_led e led-shim (A25)`.

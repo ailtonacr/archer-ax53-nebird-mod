@@ -118,10 +118,13 @@ firmware_sha256=<SHA256_SOFT_VERSION_DA_IMAGEM_C01>
 ```
 
 ### Lista única de confirmações do operador para fechar `A18`
+(Nota: `VID 99` + `192.168.250.0/30` já aprovados pelo operador; artefatos prontos em `~/projects/router_turbo/ax53-vlan99-staging-kit/`.)
 1. Confirmar no modem/roteador upstream (`192.168.0.1`) que `192.168.0.250` está fora do pool DHCP do modem e sem reserva estática conflitante.
-2. Confirmar que nenhum dispositivo da LAN `172.24.0.0/24` usa IP fixo dentro de `172.24.0.60–172.24.0.89`.
-3. Confirmar o uso de `VID 99` e da sub-rede `192.168.250.0/30` (`.1` AX53 / `.2` OpenWrt) para o canal de controle, sem colisão no Proxmox ou no OpenWrt.
-4. Confirmar os DNS de contingência (`1.1.1.1` / `8.8.8.8`) e se há necessidade de `legacy_dns_alias` diferente de `none`.
+2. Confirmar que nenhum dispositivo da LAN `172.24.0.0/24` usa IP fixo dentro de `172.24.0.60–172.24.0.89`, e qual a WAN primária vigente no OpenWrt (`.3` ou `.21`).
+3. Confirmar os DNS de contingência (`1.1.1.1` / `8.8.8.8`, ciente da perda temporária de filtragem local do Technitium durante failover) e se há necessidade de `legacy_dns_alias` diferente de `none`.
+4. Confirmar no Proxmox/OpenWrt (sem alterar rede ativa) ausência de colisão com `VID 99` e `192.168.250.0/30` antes da implantação.
+
+(Proposta exata de reorganização dos gates A → D para aprovação: [CHECKLIST-REORG-PROPOSAL.md](CHECKLIST-REORG-PROPOSAL.md).)
 
 ---
 
@@ -131,10 +134,12 @@ firmware_sha256=<SHA256_SOFT_VERSION_DA_IMAGEM_C01>
 - **Equipamento:** notebook/estação física **independente do Proxmox** (não usar VM100).
 - **Cabo e porta:** cabo Ethernet direto da estação para **LAN2, LAN3 ou LAN4** do AX53 (nunca usar LAN1/trunk nesta etapa).
 - **IP da estação:** estático `172.24.0.10/24` (fora do DHCP `.100–.249` e do pool `.60–.89`), sem gateway necessário para acesso local, ou `192.168.0.10/24` se estiver no recovery stock `192.168.0.1`.
-- **Artefatos necessários na estação:**
+- **Artefatos prontos na estação (`~/projects/router_turbo/ax53-recovery-kit/`):**
   - `stock.bin` (`e9542256dc9483fa0cb10c46bc314b8a90225b69ff0c9ba7039e135961eb320a`)
-  - Imagem atual funcional Build 2 (backup/cópia local preservada)
-  - Chave SSH do operador correspondente a `recovery-inputs/ax53_recovery.pub` (`ddbf456f...`)
+  - `ax53_recovery.pub` (`ddbf456f710a755ad6f6a52d462557c424b94a8035a9773bd93cb9c8925c2931`)
+  - `ax53-build2-config-backup.tar.gz` (`74262387e573d2fb9c9ca5850d4f4079d087e55e0c67a8b4a5abe33cfe91ecb7`, `/etc/config` + `/tp_data/managed-switch` + `soft-version`)
+  - `RECOVERY-README.txt` + `SHA256SUMS` verificados
+  - Copiar do arquivo pessoal do operador o `.bin` do Build 2 em produção para a estação externa (não está neste host).
 - **Procedimento:**
   1. Confirmar `ping 172.24.0.2` e acesso `ssh -p 2222 root@172.24.0.2` diretamente da estação externa (desligando ou desconectando o link do Proxmox para provar independência).
   2. Salvar backup somente leitura das configurações atuais (`/etc/config/*`, `/tp_data/*`) na estação externa. **Não alterar MTD, NAND, UBI ou MIBIB.**
