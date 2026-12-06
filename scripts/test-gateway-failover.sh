@@ -68,7 +68,7 @@ if sh "$CLI" tick; then echo "FAIL unqualified auto" >&2; exit 1; fi
 cat > "$GF_LIB_ROOT/board-adapter" <<'EOF'
 #!/bin/sh
 case "$1" in
- preflight|takeover|verify-takeover|verify-return|verify-writers-quiescent|prepare-ecm|prepare-control-linux|remove-control-linux|recover-control-linux) exit 0;;
+ preflight|takeover|verify-takeover|verify-return|verify-writers-quiescent|prepare-ecm|verify-offload-off|prepare-control-linux|remove-control-linux|recover-control-linux) exit 0;;
  return) [ ! -f "$GF_DATA_ROOT/compensated-return" ] || exit 42; exit 0;;
  recover-isolated) [ ! -e "$GF_DATA_ROOT/recovery-fail" ] && : > "$GF_DATA_ROOT/isolated";;
  verify-isolated) [ -f "$GF_DATA_ROOT/isolated" ];;
@@ -212,3 +212,20 @@ if ax53_vendor_allowed; then echo "vendor writer allowed with pending journal" >
 printf 'stable:NORMAL\n' > "$GF_DATA_ROOT/gateway-failover/journal"
 printf 'mode=auto\n' > "$GF_DATA_ROOT/gateway-failover/config"
 if ax53_vendor_allowed; then echo "vendor writer allowed in auto" >&2; exit 1; fi
+
+# WAN trial polling uses simulated samples, not hardware or real sleeps.
+(
+    . "$LIB/core.sh"
+    attempts=0; expected=3
+    sleep() { [ "$1" = 2 ]; }
+    fo_wan_trial_sample() { attempts=$((attempts+1)); [ "$attempts" -eq "$expected" ]; }
+    fo_wait_wan_trial
+    [ "$attempts" -eq 3 ]
+    attempts=0; expected=9
+    if fo_wait_wan_trial; then exit 1; fi
+    [ "$attempts" -eq 5 ]
+    attempts=0
+    fo_wan_trial_sample() { attempts=$((attempts+1)); return 2; }
+    if fo_wait_wan_trial; then exit 1; fi
+    [ "$attempts" -eq 1 ]
+)

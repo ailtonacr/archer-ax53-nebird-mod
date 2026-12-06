@@ -58,12 +58,22 @@ prepare_ecm() {
     firmware_matches && gf_managed_profile_matches "$DATA/../managed-switch/config" &&
         { layout_matches primary || layout_matches unarmed; } &&
         gf_l3_off && ax53_vendor_quiescent || return 1
-    # Stop only the observed stock ECM service, not NSS datapath or Wi-Fi
-    # modules. Its own stop invalidates accelerated connections. If other
-    # offload remains, or stock stop fails, qualification stays blocked.
+    # Stop stock connection managers in dependency order. Do not force
+    # unload datapath/Wi-Fi/NSS or unknown modules. This is disarmed lab
+    # maintenance; a later freeze rechecks the live module set.
     offload_off && return 0
-    [ -d /sys/module/ecm ] && [ -x /etc/init.d/qca-nss-ecm ] || return 1
-    /etc/init.d/qca-nss-ecm stop || return 1
+    if [ -d /sys/module/shortcut_fe_cm ] || [ -d /sys/module/fast_classifier ]; then
+        [ -x /etc/init.d/shortcut-fe ] || return 1
+        /etc/init.d/shortcut-fe stop || return 1
+        [ ! -d /sys/module/shortcut_fe_cm ] && [ ! -d /sys/module/fast_classifier ] || return 1
+    fi
+    if [ -d /sys/module/ecm ] || [ -d /sys/module/ecm_ovs ]; then
+        [ -d /sys/module/ecm ] && [ -x /etc/init.d/qca-nss-ecm ] || return 1
+        /etc/init.d/qca-nss-ecm stop || return 1
+        [ ! -d /sys/module/ecm ] && [ ! -d /sys/module/ecm_ovs ] || return 1
+    fi
+    # Stock stop scripts leave SFE datapath modules loaded. Report that
+    # honestly; removing them needs a separately qualified maintenance plan.
     offload_off
 }
 native_off() {
@@ -261,6 +271,7 @@ case "${1:-}" in
     preflight) [ ! -e "$DATA/control.pending" ] && preflight;;
     control-plan) gf_control_manifest;;
     prepare-ecm) prepare_ecm;;
+    verify-offload-off) offload_off && ax53_vendor_quiescent;;
     prepare-control-linux) prepare_control_linux;;
     remove-control-linux) remove_control_linux;;
     recover-control-linux) recover_control_linux;;
@@ -300,7 +311,18 @@ case "${1:-}" in
         { layout_matches fallback || layout_matches fenced; } || exit 1
         result=$(health) || exit 1
         case "$result" in ready|healthy|upstream-down) exit 0;; *) exit 1;; esac;;
-    verify-primary-wan) [ "$(health)" = healthy ];;
+    verify-primary-wan)
+        fo_wan_trial_sample() {
+            local reply
+            layout_matches wan-test && gf_l3_off && native_off || return 2
+            reply=$(health) || return 2
+            layout_matches wan-test && control_matches || return 2
+            case "$reply" in healthy) return 0;; ready|upstream-down) return 1;; *) return 2;; esac
+        }
+        fo_wait_wan_trial;;
+    verify-primary-wan-final)
+        layout_matches wan-test && gf_l3_off && native_off &&
+            [ "$(health)" = healthy ] && layout_matches wan-test && control_matches;;
     verify-primary-forwarding) layout_matches primary && primary_forwarding;;
     verify-writers-quiescent) ax53_vendor_quiescent;;
     commission-token)

@@ -105,7 +105,7 @@ require_recovery() {
 }
 case "${1:-}" in
     control-plan) "$QUAL" control-plan; exit $?;;
-    prepare-ecm) "$QUAL" prepare-ecm; exit $?;;
+    prepare-ecm|verify-offload-off) "$QUAL" "$1"; exit $?;;
     prepare-control-linux|remove-control-linux|recover-control-linux|verify-writers-quiescent) "$QUAL" "$1"; exit $?;;
     preflight) preflight || fail "board/readback/control/L3 qualification incomplete"; exit 0;;
     diagnostics)
@@ -185,6 +185,6 @@ case "$1" in
     reconnect-primary)
         require_intent return "$1" && gf_l3_off &&
             "$QUAL" verify-native-services-off && "$QUAL" verify-l3-off &&
-            gf_probe_verify && "$QUAL" verify-primary-wan && rtl_reconnect "$control";;
+            gf_probe_verify && "$QUAL" verify-primary-wan-final && rtl_reconnect "$control";;
     *) fail "unknown platform operation";;
 esac

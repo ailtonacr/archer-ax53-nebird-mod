@@ -404,8 +404,10 @@ case "${1:-}" in
         gf_journal_normal_or_absent "$JOURNAL" || die "gateway transition pending or invalid"
         # Invalidate receipts before the native service may change state.
         rm -f "$LAB_RECEIPT" "$RECEIPT"; sync
-        bounded_adapter 45 prepare-ecm || die "native ECM stop unverified; inspect diagnostics"
-        say "ECM quiescence verified at this instant; revalidate before lab"
+        bounded_adapter 45 prepare-ecm || die "native offload stop incomplete; inspect diagnostics (no forced unload)"
+        freeze_writers diagnostic
+        bounded_adapter 15 verify-offload-off || die "offload restarted or remains unverified"
+        say "native offload quiescence verified under freeze; revalidate before lab"
         ;;
     set-lab)
         [ "$#" -eq 2 ] && [ "$2" = --confirmed-local-lab ] || die "local lab access required"

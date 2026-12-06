@@ -39,3 +39,19 @@ fo_signed_probe() {
         *) echo unknown;;
     esac
 }
+
+# Bounded WAN trial polling. Each attempt MUST independently verify the
+# fenced layout and control path. The adapter's outer timeout remains final.
+# No retry on unknown/authentication/layout failure (rc != 1).
+fo_wait_wan_trial() {
+    local attempt=1 rc
+    while [ "$attempt" -le 5 ]; do
+        rc=0
+        fo_wan_trial_sample || rc=$?
+        case "$rc" in 0) return 0;; 1) ;; *) return 1;; esac
+        [ "$attempt" -lt 5 ] || return 1
+        sleep 2 || return 1
+        attempt=$((attempt+1))
+    done
+    return 1
+}
