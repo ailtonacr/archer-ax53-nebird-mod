@@ -9,6 +9,23 @@ function number(s, i,c,n) {
     if(s~/^(0|[1-9][0-9]*)$/ && length(s)<=10 && s+0<=4294967295)return s+0
     return -1
 }
+# mbr/untag are always hexadecimal masks. The real AX53 stock printk uses
+# bare hex (%x); the extphysw reference source prints 0x-prefixed hex. A
+# bare value must never be reinterpreted as decimal (e.g. 10 means 0x10).
+function hexnum(s, i,c,n) {
+    if(s~/^0x[0-9a-fA-F]+$/)s=substr(s,3)
+    else if(s!~/^[0-9a-fA-F]+$/)return -1
+    if(length(s)>8)return -1
+    n=0
+    for(i=1;i<=length(s);i++){c=index("0123456789abcdef",tolower(substr(s,i,1)))-1;if(c<0)return -1;n=16*n+c}
+    return n
+}
+function hexfield(s,key, v) {
+    if(index(s,key "=")!=1){bad=1;return -1}
+    v=hexnum(substr(s,length(key)+2))
+    if(v<0)bad=1
+    return v
+}
 function field(s,key, v) {
     if(index(s,key "=")!=1){bad=1;return -1}
     v=number(substr(s,length(key)+2))
@@ -31,9 +48,13 @@ BEGIN{
     sub(/^\[[[:space:]]*[0-9]+\.[0-9]+\][[:space:]]*/,"")
     if(kind=="vlan"){
         if(NF!=1 || NR>8){bad=1;next}
-        if(NR<=2 && $0!~/^[a-z]+=0x[0-9a-fA-F]+$/)bad=1
-        if(NR>2 && $0!~/^[a-z_]+=[0-9]+$/)bad=1
-        value[NR]=field($1,keys[NR])
+        if(NR<=2){
+            if($0!~/^[a-z]+=(0x)?[0-9a-fA-F]+$/)bad=1
+            value[NR]=hexfield($1,keys[NR])
+        }else{
+            if($0!~/^[a-z_]+=[0-9]+$/)bad=1
+            value[NR]=field($1,keys[NR])
+        }
     }else if(kind=="pvid"){
         if(NR!=1 || NF!=2 || $1!~/^pvid=[0-9]+$/ || $2!~/^priority=[0-9]+$/)bad=1
         pvid=field($1,"pvid");prio=field($2,"priority")

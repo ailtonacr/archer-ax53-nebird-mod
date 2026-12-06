@@ -17,6 +17,21 @@ cat > "$tmp/vlan" <<'DATA'
 [  123.123463] vbpri=0
 DATA
 [ "$(parse vlan 2 < "$tmp/vlan")" = 'vlan 2 member=65566 untag=28' ]
+# Real Build 2 stock printk uses bare %x for the two masks.
+cat > "$tmp/vlan-stock" <<'DATA'
+[ 2925.950490] mbr=1001e
+[ 2925.950512] untag=1c
+[ 2925.951765] fid_msti=0
+[ 2925.954366] envlanpol=47776
+[ 2925.956216] ivl_en=1
+[ 2925.958860] meteridx=36674
+[ 2925.961315] vbpen=47856
+[ 2925.963823] vbpri=36674
+DATA
+[ "$(parse vlan 2 < "$tmp/vlan-stock")" = 'vlan 2 member=65566 untag=28' ]
+# A bare mask is hexadecimal, never decimal: 10 means 0x10.
+{ printf '%s\n' 'mbr=10' 'untag=0'; sed -n '3,8p' "$tmp/vlan-stock"; } > "$tmp/vlan-hex"
+[ "$(parse vlan 1 < "$tmp/vlan-hex")" = 'vlan 1 member=16 untag=0' ]
 [ "$(printf '%s\n' 'pvid=2 priority=0' | parse pvid 1)" = 'pvid 1 vid=2 priority=0' ]
 [ "$(printf '%s\n' 'type=1' | parse ptype 16)" = 'ptype 16 raw=1' ]
 [ "$(printf '%s\n' 'portid:1, port_mask:0x10002' | parse isolation 1)" = 'isolation 1 mask=65538' ]
