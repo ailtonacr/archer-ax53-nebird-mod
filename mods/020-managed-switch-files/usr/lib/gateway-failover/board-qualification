@@ -12,8 +12,10 @@ DATA="${GF_DATA_ROOT:-/tp_data}/gateway-failover"
 . "$LIB/platform-l3.sh"
 . "$LIB/primary-probe.sh"
 . "$LIB/process-lock.sh"
+. "$LIB/transaction-profile.sh"
 . "$LIB/managed-profile.sh"
 . "$LIB/vendor-guard.sh"
+. "$LIB/offload-policy.sh"
 KEY="$DATA/control.key"
 fail() { echo "board qualification: $*" >&2; exit 1; }
 gf_control_load "$DATA/board.conf" || fail "missing/invalid board.conf"
@@ -50,7 +52,7 @@ offload_off() {
     done
 }
 prepare_ecm() {
-    local run="${GF_RUN_ROOT:-/var/run}" mode
+    local run="${GF_RUN_ROOT:-/var/run}" mode plan remaining
     gf_lock_owned_by_ancestor "$run/ax53-network.lock" || return 1
     mode=$(sed -n 's/^mode=//p' "$DATA/config") || return 1
     case "$mode" in disabled|observe) ;; *) return 1;; esac
@@ -62,13 +64,22 @@ prepare_ecm() {
     # unload datapath/Wi-Fi/NSS or unknown modules. This is disarmed lab
     # maintenance; a later freeze rechecks the live module set.
     offload_off && return 0
-    if [ -d /sys/module/shortcut_fe_cm ] || [ -d /sys/module/fast_classifier ]; then
-        [ -x /etc/init.d/shortcut-fe ] || return 1
+    # The known stock stop scripts cannot remove residual datapaths or
+    # arbitrary holders. Refuse an incomplete plan BEFORE the first stop.
+    plan=$(gf_offload_stop_plan /proc/modules /sys/module) || return 1
+    [ -n "$plan" ] || return 1
+    if printf '%s\n' "$plan" | grep -Fxq stop-shortcut-fe; then
+        remaining=$(gf_offload_stop_plan /proc/modules /sys/module) || return 1
+        [ "$remaining" = "$plan" ] && [ -x /etc/init.d/shortcut-fe ] || return 1
         /etc/init.d/shortcut-fe stop || return 1
         [ ! -d /sys/module/shortcut_fe_cm ] && [ ! -d /sys/module/fast_classifier ] || return 1
+        remaining=$(gf_offload_stop_plan /proc/modules /sys/module) || return 1
+        [ "$remaining" = "$(printf '%s\n' "$plan" | sed '/^stop-shortcut-fe$/d')" ] || return 1
     fi
-    if [ -d /sys/module/ecm ] || [ -d /sys/module/ecm_ovs ]; then
-        [ -d /sys/module/ecm ] && [ -x /etc/init.d/qca-nss-ecm ] || return 1
+    if printf '%s\n' "$plan" | grep -Fxq stop-qca-nss-ecm; then
+        remaining=$(gf_offload_stop_plan /proc/modules /sys/module) || return 1
+        [ "$remaining" = stop-qca-nss-ecm ] &&
+            [ -d /sys/module/ecm ] && [ -x /etc/init.d/qca-nss-ecm ] || return 1
         /etc/init.d/qca-nss-ecm stop || return 1
         [ ! -d /sys/module/ecm ] && [ ! -d /sys/module/ecm_ovs ] || return 1
     fi
@@ -214,9 +225,7 @@ control_boot_layout() {
             # Exact takeover profile + new kernel boot + known physical
             # fencing are mandatory. Never restore through a stock reset.
             gf_boot_id_changed "$DATA/transaction.boot" &&
-                cmp -s "$DATA/platform.conf" "$DATA/transaction.profile" &&
-                cmp -s "$DATA/board.conf" "$DATA/transaction.board" &&
-                cmp -s "$DATA/../managed-switch/config" "$DATA/transaction.managed" &&
+                gf_transaction_matches "$DATA" &&
                 layout_matches fallback && echo fallback;;
         *) return 1;;
     esac
@@ -355,7 +364,8 @@ case "${1:-}" in
     verify-l3-off) native_off && gf_l3_off;;
     verify-l3-fallback) native_off && owned_rules && gf_probe_available && gf_l3_verify;;
     verify-recovery-ownership)
-        [ "$#" -eq 2 ] && cmp -s "$2" "$DATA/platform.conf" && native_off && owned_rules && gf_probe_partial_owned;;
+        [ "$#" -eq 2 ] && [ "$2" = "$DATA/transaction.profile" ] &&
+            gf_transaction_matches "$DATA" && native_off && owned_rules && gf_probe_partial_owned;;
     probe-primary)
         if layout_matches primary; then layout=primary
         elif layout_matches fallback; then layout=fallback

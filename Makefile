@@ -41,8 +41,10 @@ test-firmware:
 	sh scripts/test-gateway-failover.sh
 	sh scripts/test-gateway-transition.sh
 	sh scripts/test-gateway-boot-identity.sh
+	bash scripts/test-transaction-profile.sh
 	sh scripts/test-gateway-journal.sh
 	sh scripts/test-vendor-guard.sh
+	sh scripts/test-offload-policy.sh
 	for f in mods/020-managed-switch-files/usr/lib/gateway-failover/board-qualification mods/020-managed-switch-files/usr/lib/gateway-failover/rtl-readback mods/020-managed-switch-files/usr/lib/gateway-failover/rtl-getter-probe openwrt/gateway-failover/* scripts/test-gateway-control.sh; do sh -n "$$f" || exit 1; done
 	bash scripts/test-gateway-control.sh
 	bash scripts/test-gateway-health-cgi.sh
@@ -55,6 +57,7 @@ test-firmware:
 	$(PYTHON) scripts/test-rtl-vlan-inventory.py
 	$(PYTHON) scripts/test-rtl-port-map.py
 	$(PYTHON) scripts/test-rtl-vlan-batch.py
+	$(PYTHON) scripts/test-rtl-snapshot.py
 	$(PYTHON) scripts/test-build-gate.py
 	$(PYTHON) scripts/test-build-input-manifest.py
 	$(PYTHON) scripts/test-build-context.py

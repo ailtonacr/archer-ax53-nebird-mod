@@ -15,6 +15,7 @@ DRIVER=/proc/driver/rtl8367s
 . "$LIB/control-profile.sh"
 . "$LIB/control-contract.sh"
 . "$LIB/process-lock.sh"
+. "$LIB/transaction-profile.sh"
 . "$LIB/managed-profile.sh"
 
 fail() { echo "AX53 platform: $*" >&2; exit 1; }
@@ -53,22 +54,13 @@ rtl_write() (
 rtl_verify() {
     "$QUAL" verify-layout "$1" "$2"
 }
-profile_matches() {
-    [ -f "$DATA/transaction.profile" ] &&
-        cmp -s "$DATA/platform.conf" "$DATA/transaction.profile" &&
-        cmp -s "$DATA/board.conf" "$DATA/transaction.board" &&
-        cmp -s "$DATA/../managed-switch/config" "$DATA/transaction.managed"
-}
+profile_matches() { gf_transaction_matches "$DATA"; }
 journal_pending() {
     gf_journal_pending "$DATA/journal"
 }
 record_step() {
-    local step="$1" journal
-    gf_lock_owned_by_ancestor "$RUN/ax53-network.lock" || return 1
-    journal=$(gf_journal_read "$DATA/journal") || return 1
-    case "$journal" in pending:takeover|pending:return) ;; *) return 1;; esac
-    printf '%s %s\n' "$journal" "$step" > "$DATA/transaction.step.tmp.$$" &&
-        mv "$DATA/transaction.step.tmp.$$" "$DATA/transaction.step" && sync
+    gf_lock_owned_by_ancestor "$RUN/ax53-network.lock" &&
+        gf_transaction_step_record "$DATA" "$1"
 }
 require_intent() {
     gf_journal_is "$DATA/journal" "pending:$1" &&
@@ -87,14 +79,7 @@ snapshot_profile() {
     rules=$(gf_rules_read) && gf_policy_precedence "$rules" || return 1
     rtl_verify primary "$control" && gf_l3_off && gf_probe_verify &&
         "$QUAL" verify-native-services-off && "$QUAL" verify-l3-off || return 1
-    # All three inputs must match the exact pre-takeover configuration.
-    cp "$DATA/platform.conf" "$DATA/transaction.profile.tmp.$$" &&
-        cp "$DATA/board.conf" "$DATA/transaction.board.tmp.$$" &&
-        cp "$DATA/../managed-switch/config" "$DATA/transaction.managed.tmp.$$" &&
-        mv "$DATA/transaction.profile.tmp.$$" "$DATA/transaction.profile" &&
-        mv "$DATA/transaction.board.tmp.$$" "$DATA/transaction.board" &&
-        mv "$DATA/transaction.managed.tmp.$$" "$DATA/transaction.managed" &&
-        sync && profile_matches && gf_boot_id_record "$DATA/transaction.boot" && record_step snapshot-profile
+    gf_transaction_snapshot "$DATA" && record_step snapshot-profile
 }
 fallback_boot_gate() {
     local expected="$1" elapsed

@@ -1,0 +1,91 @@
+#!/usr/bin/env python3
+"""Test candidate complete snapshot conversion, never run the hardware collector."""
+from pathlib import Path
+import os
+import subprocess
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS = ROOT / "scripts"
+LIB = ROOT / "mods/020-managed-switch-files/usr/lib"
+PARSER = SCRIPTS / "rtl-snapshot.awk"
+POLICY = LIB / "gateway-failover/rtl-readback.awk"
+PORT_PARSER = LIB / "managed-switch/rtl-log.awk"
+
+
+def run(*args, data=""):
+    return subprocess.run([os.environ.get("AX53_TEST_AWK", "awk"), *map(str, args)], input=data, text=True, capture_output=True)
+
+
+def snapshot(mode="primary"):
+    masks = {2: (65566, 28), 99: (65538, 0), 4094: (3, 1)}
+    if mode == "fallback":
+        masks[2] = (65564, 28)
+        masks[4094] = (65537, 1)
+    if mode == "stock":
+        masks = {1: (0x3001f, 0x3001f), 2: (0x1001e, 0x1c), 4094: (3, 1)}
+    rows = ["vid\tmembers_hex\tuntag_hex"]
+    for vid in range(1, 4095):
+        m,u = masks.get(vid, (0,0))
+        rows.append(f"{vid}\t{m:x}\t{u:x}")
+    for port in (0,1,2,3,4,16,17):
+        pv = 4094 if port == 0 else 1 if port == 17 else 99 if port == 1 and mode == "fallback" else 2
+        pt = int(port == 16 or (port == 1 and mode != "stock"))
+        rows.append(f"port\t{port}\t{pv}\t0\t{pt}")
+    rows += ["ingress\t223", "accept\t4096" if mode == "stock" else "accept\t4100"]
+    return "\n".join(rows)+"\n"
+
+
+class Snapshot(unittest.TestCase):
+    def test_primary_and_fallback_complete_contract(self):
+        for mode in ("primary", "fallback"):
+            raw = snapshot(mode)
+            r = run("-f", PARSER, data=raw)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(len(r.stdout.splitlines()), 4103)
+            self.assertEqual(run("-v", "require_full=1", "-v", "control=99", "-v", f"mode={mode}", "-f", POLICY, data=r.stdout).returncode, 0)
+
+    def test_stock_residual_vlan_is_not_qualified(self):
+        r = run("-f", PARSER, data=snapshot("stock"))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("1 196639 196639\n", r.stdout)
+        self.assertNotEqual(run("-v", "require_full=1", "-v", "control=99", "-v", "mode=primary", "-f", POLICY, data=r.stdout).returncode, 0)
+
+    def test_reject_invalid_or_incomplete_snapshot_without_output(self):
+        base = snapshot()
+        for bad in (
+            base.replace("100\t0\t0\n", "", 1),
+            base.replace("100\t0\t0\n", "101\t0\t0\n", 1),
+            base.replace("100\t0\t0\n", "100\t20\t0\n", 1),
+            base.replace("100\t0\t0\n", "100\t1\t2\n", 1),
+            base.replace("port\t17\t1\t0\t0\n", ""),
+            base.replace("port\t17\t1\t0\t0\n", "port\t16\t1\t0\t0\n"),
+            base.replace("port\t0\t4094", "port\t00\t4094"),
+            base.replace("port\t16\t2\t0\t1", "port\t16\t2\t0\t2"),
+            base.replace("accept\t4100", "accept\t4096"),
+            base.replace("ingress\t223", "ingress\t65535"),
+            base+"extra\n",
+        ):
+            with self.subTest(tail=bad[-100:]):
+                r = run("-f", PARSER, data=bad)
+                self.assertNotEqual(r.returncode, 0)
+                self.assertEqual(r.stdout, "")
+
+    def test_correlated_accept_register_response(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            before, after = Path(tmp)/"before", Path(tmp)/"after"
+            anchor = "[  123.000000] prior line\n"
+            before.write_text(anchor)
+            after.write_text(anchor+"[  123.000001] get asic reg addr 7aa value 1004\n")
+            r=run("-v","kind=accept","-f",PORT_PARSER,before,after)
+            self.assertEqual((r.returncode,r.stdout),(0,"4100\n"))
+            for suffix in ("get asic reg addr 7a9 value 1004","get asic reg addr 7aa value 10000","get asic reg addr 7aa value bogus"):
+                after.write_text(anchor+"[  123.000001] "+suffix+"\n")
+                r=run("-v","kind=accept","-f",PORT_PARSER,before,after)
+                self.assertNotEqual(r.returncode,0)
+                self.assertEqual(r.stdout,"")
+
+
+if __name__ == "__main__":
+    unittest.main()
