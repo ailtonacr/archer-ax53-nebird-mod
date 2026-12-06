@@ -260,3 +260,7 @@ Testes isolados host: 4 cenários de polling WAN, 8 de retorno/compensação e 1
 ### Compensação unificada de abertura e retorno (A19/A23)
 
 Abertura de WAN trial, health trial e reconexão podem falhar após mutação parcial. Todos os cinco pontos de falha do retorno passam pelo mesmo recover-return-fence, que exige journal, perfil e L3 off antes de reconhecer/reforçar fencing. RC42 somente após fallback integral. Matriz de testes por posição, incluindo cada segunda falha da compensação, substitui testes por nome que não alcançavam a segunda ocorrência de verificações repetidas. Testes ainda precisam execução; sem alteração física ou firmware.
+
+### OpenWrt FIB qualification (A17)
+
+Before reporting healthy, require actual route lookups to modem (direct eth0), Internet from WAN .3 and from documented AX53 .2 entering br-lan (eth0 via modem). Reject incorrect gateway/device, duplicate route fields and query failures; no inference from default route list alone. A missing DHCP address/default route still yields ready for isolated WAN trial. This only verifies the selected FIB paths; actual firewall/NAT forwarding still requires independent LAN tests. Mock cases expanded, no live configuration touched.

@@ -6,6 +6,7 @@ ROOT=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
 GF_CONTROL_IP=192.168.250.1 GF_PEER_IP=192.168.250.2 GF_CONTROL_VID=99
 DEV=eth3 CONTROL_ROUTE=direct CONTROL_ADDR=good CONTROL_LINK=good V6=link
 WAN_ADDR=good WAN_ROUTE=good PING=good FORWARD=1 FW=1 WAN_DEV=eth0
+MODEM_FIB=good WAN_FIB=good FORWARD_FIB=good
 uci() {
     case "$*" in
         '-q get network.ax53_control.device') echo "$DEV";;
@@ -32,6 +33,12 @@ ip() {
             case "$WAN_ADDR" in good) echo 'inet 192.168.0.3/24 scope global eth0';; wrong) echo 'inet 192.168.0.6/24 scope global eth0';; empty) :;; esac;;
         '-4 route show default')
             case "$WAN_ROUTE" in good) echo 'default via 192.168.0.1 dev eth0';; wrong) echo 'default via 192.168.0.2 dev eth0';; empty) :;; esac;;
+        '-4 route get 192.168.0.1 from 192.168.0.3')
+            case "$MODEM_FIB" in good) echo '192.168.0.1 dev eth0';; via) echo '192.168.0.1 via 192.168.0.2 dev eth0';; error) return 2;; esac;;
+        '-4 route get 1.1.1.1 from 192.168.0.3'|'-4 route get 8.8.8.8 from 192.168.0.3')
+            case "$WAN_FIB" in good) echo "$4 via 192.168.0.1 dev eth0";; wrong) echo "$4 via 172.24.0.1 dev br-lan";; duplicate) echo "$4 via 192.168.0.1 dev eth0 dev eth0";; error) return 2;; esac;;
+        '-4 route get 1.1.1.1 from 172.24.0.2 iif br-lan'|'-4 route get 8.8.8.8 from 172.24.0.2 iif br-lan')
+            case "$FORWARD_FIB" in good) echo "$4 from 172.24.0.2 via 192.168.0.1 dev eth0 iif br-lan";; wrong) echo "$4 via 192.168.0.2 dev eth0";; error) return 2;; esac;;
         *) return 99;;
     esac
 }
@@ -56,5 +63,12 @@ PING=down; [ "$(gf_owrt_primary_state)" = upstream-down ]
 PING=error; [ "$(gf_owrt_primary_state)" = not-ready ]; PING=good
 FORWARD=0; [ "$(gf_owrt_primary_state)" = not-ready ]; FORWARD=1
 FW=0; [ "$(gf_owrt_primary_state)" = not-ready ]; FW=1
+for MODEM_FIB in via error; do [ "$(gf_owrt_primary_state)" = not-ready ]; done
+MODEM_FIB=good
+for WAN_FIB in wrong duplicate error; do [ "$(gf_owrt_primary_state)" = not-ready ]; done
+WAN_FIB=good
+for FORWARD_FIB in wrong error; do [ "$(gf_owrt_primary_state)" = not-ready ]; done
+FORWARD_FIB=good
+[ "$(gf_owrt_primary_state)" = healthy ]
 WAN_DEV=eth1; [ "$(gf_owrt_primary_state)" = not-ready ]
 echo 'OK: OpenWrt access/trunk control link and fenced DHCP readiness, strict WAN health'

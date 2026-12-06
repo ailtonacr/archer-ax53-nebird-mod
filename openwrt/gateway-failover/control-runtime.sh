@@ -29,6 +29,28 @@ gf_owrt_firewall_present() {
     { command -v iptables >/dev/null && iptables -S FORWARD >/dev/null 2>&1 &&
       iptables -t nat -S POSTROUTING >/dev/null 2>&1; }
 }
+# Route listing alone is not the route actually selected by Linux policy
+# routing. Verify the modem's direct path, local WAN-sourced Internet path,
+# and representative forwarded traffic from the documented AX53 management
+# address. This is FIB evidence only, not a proof of firewall/NAT forwarding.
+gf_owrt_route_matches() {
+    local target="$1" source="$2" incoming="$3" gateway="$4" route
+    if [ -n "$incoming" ]; then
+        route=$(ip -4 route get "$target" from "$source" iif "$incoming") || return 1
+    else
+        route=$(ip -4 route get "$target" from "$source") || return 1
+    fi
+    printf '%s\n' "$route" | awk -v target="$target" -v gateway="$gateway" '
+        NR==1 {
+            if($1!=target)bad=1
+            for(i=1;i<=NF;i++){
+                if($i=="dev"){nd++;if($(i+1)!="eth0")bad=1}
+                if($i=="via"){ng++;if($(i+1)!=gateway)bad=1}
+                if($i=="unreachable"||$i=="prohibit"||$i=="blackhole"||$i=="throw")bad=1
+            }
+        }
+        END{exit !(NR>=1&&nd==1&&ng==(gateway==""?0:1)&&!bad)}'
+}
 gf_owrt_primary_state() {
     local dev proto addr route target rc
     [ "$(gf_owrt_forwarding)" = 1 ] && gf_owrt_firewall_present || { echo not-ready; return; }
@@ -50,9 +72,12 @@ gf_owrt_primary_state() {
     printf '%s\n' "$route" | awk -v d="$dev" '
         $1=="default"{n++;for(i=2;i<NF;i++){if($i=="via"&&$(i+1)=="192.168.0.1")gw=1;if($i=="dev"&&$(i+1)==d)dev=1}}
         END{exit !(n==1&&gw&&dev)}' || { echo not-ready; return; }
+    gf_owrt_route_matches 192.168.0.1 192.168.0.3 "" "" || { echo not-ready; return; }
     if ping -I 192.168.0.3 -c 1 -W 1 192.168.0.1 >/dev/null 2>&1; then :
     else rc=$?; [ "$rc" -eq 1 ] && echo upstream-down || echo not-ready; return; fi
     for target in 1.1.1.1 8.8.8.8; do
+        gf_owrt_route_matches "$target" 192.168.0.3 "" 192.168.0.1 &&
+            gf_owrt_route_matches "$target" 172.24.0.2 br-lan 192.168.0.1 || { echo not-ready; return; }
         if ping -I 192.168.0.3 -c 1 -W 1 "$target" >/dev/null 2>&1; then echo healthy; return
         else rc=$?; [ "$rc" -eq 1 ] || { echo not-ready; return; }; fi
     done
