@@ -51,6 +51,7 @@ test-firmware:
 	$(PYTHON) scripts/test-build-input-manifest.py
 	$(PYTHON) scripts/test-build-context.py
 	bash scripts/test-build-stamp.sh
+	$(PYTHON) scripts/test-build-make-recipe.py
 
 test-md5-fix: $(TARGET)
 	$(PYTHON) scripts/test-md5-fix.py $(TARGET)
