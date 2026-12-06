@@ -15,7 +15,7 @@ BEGIN {
     ports["0"]=1;ports["1"]=1;ports["2"]=1;ports["3"]=1;ports["4"]=1;ports["16"]=1;ports["17"]=1
     # VID1 is residual stock, never a control VLAN. Port17 must be
     # observed, but no populated VLAN may include it in this candidate.
-    if(control !~ /^[1-9][0-9]*$/ || control<3 || control>4093)bad=1
+    if(control !~ /^[1-9][0-9]*$/ || control<6 || control>4093)bad=1
 }
 $0=="VID MEMBER UNTAG" || $0=="vid member untag" {if(vhdr++ || phdr)bad=1;next}
 $0=="PORT PVID INGRESS ACCEPT" || $0=="port pvid ingress accept" {if(!vhdr || phdr++)bad=1;next}

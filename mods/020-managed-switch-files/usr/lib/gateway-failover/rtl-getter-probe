@@ -9,7 +9,7 @@ RUN="${GF_RUN_ROOT:-/var/run}"
 case "$1" in stock-candidate|stock-confirmed) ;; *) echo "Only observed stock ABI supported" >&2; exit 2;; esac
 control=$2
 case "$control" in ''|0*|*[!0-9]*) exit 2;; esac
-[ "${#control}" -le 4 ] && [ "$control" -ge 3 ] && [ "$control" -le 4093 ] || exit 2
+[ "${#control}" -le 4 ] && [ "$control" -ge 6 ] && [ "$control" -le 4093 ] || exit 2
 gf_lock_owned_by_ancestor "$RUN/ax53-network.lock" || exit 1
 [ -f "$RUN/gateway-failover.arm.pending" ] || exit 1
 # Finite read-only query sequence; no stock timeout applet exists.

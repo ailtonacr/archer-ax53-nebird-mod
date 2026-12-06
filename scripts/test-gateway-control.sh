@@ -68,6 +68,32 @@ firmware_sha256=0000000000000000000000000000000000000000000000000000000000000000
 PROFILE
 gf_control_load "$tmp/profile"
 [ "$GF_CONTROL_VID" = 99 ] && [ "$GF_CONTROL_IF" = eth1.99 ]
+# Exact kernel VLAN listing format observed on Build2.
+cat > "$tmp/vlans" <<'VLANS'
+VLAN Dev name     | VLAN ID
+Name-Type: VLAN_NAME_TYPE_RAW_PLUS_VID_NO_PAD
+eth1.2         | 2  | eth1
+eth1.3         | 3  | eth1
+eth1.4         | 4  | eth1
+eth1.5         | 5  | eth1
+eth1.4094      | 4094  | eth1
+VLANS
+gf_control_vlan_inventory absent "$tmp/vlans"
+if gf_control_vlan_inventory present "$tmp/vlans"; then exit 1; fi
+cp "$tmp/vlans" "$tmp/stock-vlans"
+printf '%s\n' 'eth1.99 | 99 | eth1' >> "$tmp/vlans"
+gf_control_vlan_inventory present "$tmp/vlans"
+if gf_control_vlan_inventory absent "$tmp/vlans"; then exit 1; fi
+for row in 'vlan99 | 99 | eth1' 'eth1.99 | 100 | eth1' 'eth1.99 | 99 | eth0' 'other | 99 | eth0' 'eth1.100 | 0100 | eth1' 'bad line'; do
+    cp "$tmp/stock-vlans" "$tmp/vlans"
+    printf '%s\n' "$row" >> "$tmp/vlans"
+    if gf_control_vlan_inventory absent "$tmp/vlans"; then exit 1; fi
+    if gf_control_vlan_inventory present "$tmp/vlans"; then exit 1; fi
+done
+cp "$tmp/stock-vlans" "$tmp/vlans"
+printf '%s\n' 'eth1.99 | 99 | eth1' 'other | 99 | eth1' >> "$tmp/vlans"
+if gf_control_vlan_inventory present "$tmp/vlans"; then exit 1; fi
+if gf_control_vlan_inventory absent "$tmp/missing"; then exit 1; fi
 gf_control_manifest > "$tmp/manifest"
 grep -qx 'member_mask=65538' "$tmp/manifest"
 grep -qx 'forwarding=deny' "$tmp/manifest"
@@ -141,6 +167,11 @@ if grep -q "option type '8021q'" "$tmp/uci-access"; then exit 1; fi
 if sh "$ROOT/openwrt/gateway-failover/control-uci.sh" "$tmp/profile" eth3 invalid > /dev/null; then exit 1; fi
 if sh "$ROOT/openwrt/gateway-failover/control-uci.sh" "$tmp/profile" eth3.99 access > /dev/null; then exit 1; fi
 if sh "$ROOT/openwrt/gateway-failover/control-uci.sh" "$tmp/profile" "invalid name"; then exit 1; fi
+for reserved in 1 2 3 4 5 4094; do
+    sed "s/^control_vid=99$/control_vid=$reserved/" "$tmp/profile" > "$tmp/reserved"
+    if gf_control_load "$tmp/reserved"; then exit 1; fi
+    if sh "$ROOT/openwrt/gateway-failover/control-uci.sh" "$tmp/reserved" eth3 access >/dev/null; then exit 1; fi
+done
 printf '%s\n' control_vid=2 >> "$tmp/profile"
 if gf_control_load "$tmp/profile"; then exit 1; fi
 cat > "$tmp/primary" <<'TABLE'
@@ -160,7 +191,7 @@ TABLE
 check() { awk -v control=99 -v mode="$1" -f "$LIB/rtl-readback.awk" "$2"; }
 check primary "$tmp/primary"
 # Reject reserved control IDs and incomplete observation of internal port17.
-for invalid_control in 0 1 2 4094 4095 099 invalid; do
+for invalid_control in 0 1 2 3 4 5 4094 4095 099 invalid; do
     if awk -v control="$invalid_control" -v mode=primary -f "$LIB/rtl-readback.awk" "$tmp/primary"; then exit 1; fi
 done
 sed '/^17 1 1 all$/d' "$tmp/primary" > "$tmp/bad"

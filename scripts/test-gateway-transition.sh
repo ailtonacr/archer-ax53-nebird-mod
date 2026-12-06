@@ -125,7 +125,7 @@ echo "OK: $cases ordinal transition/compensation failure injections"
 [ "$(gf_layout primary 99)" = "$(printf '%s\n' '4094 3 1' '2 65566 28' '99 65538 0')" ]
 [ "$(gf_layout fenced 99)" = "$(printf '%s\n' '4094 1 1' '2 65564 28' '99 65538 0')" ]
 [ "$(gf_layout fallback 99)" = "$(printf '%s\n' '4094 65537 1' '2 65564 28' '99 65538 0')" ]
-for vid in 0 1 2 4094 4095 invalid 099; do
+for vid in 0 1 2 3 4 5 4094 4095 invalid 099; do
     if gf_layout primary "$vid"; then echo "invalid control VID accepted" >&2; exit 1; fi
 done
 # Shipped adapter must fail closed: board qualification is not installed.

@@ -48,7 +48,7 @@ def parse(raw):
 
 
 def plan(raw, control):
-    if not 3<=control<=4093:
+    if not 6<=control<=4093:
         raise ValueError("invalid control VID")
     vlans,ports,regs=parse(raw)
     # Only the exact previously observed stock-managed baseline is supported.

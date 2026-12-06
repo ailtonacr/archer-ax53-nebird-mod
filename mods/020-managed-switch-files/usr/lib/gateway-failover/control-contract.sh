@@ -42,6 +42,29 @@ gf_control_firewall_verify() {
                 count["AX53CTRL_IN"]==2&&count["AX53CTRL_FWD"]==1&&!bad)
         }'
 }
+# Linux VLAN inventory is independent of the switch ASIC table. Reject an
+# existing VID under any alias/parent, and require an exact unique owned row
+# when verifying or removing the dedicated control interface.
+gf_control_vlan_inventory() {
+    local mode="$1" file="${2:-/proc/net/vlan/config}"
+    case "$mode" in absent|present) ;; *) return 1;; esac
+    [ -r "$file" ] || return 1
+    awk -F'|' -v mode="$mode" -v vid="$GF_CONTROL_VID" -v dev="$GF_CONTROL_IF" '
+        function trim(s){sub(/^[[:space:]]+/,"",s);sub(/[[:space:]]+$/,"",s);return s}
+        function name(s){return length(s)<=15 && s~/^[A-Za-z0-9_.-]+$/}
+        NR==1 {if(NF!=2||trim($1)!="VLAN Dev name"||trim($2)!="VLAN ID")bad=1;next}
+        NR==2 {if($0!="Name-Type: VLAN_NAME_TYPE_RAW_PLUS_VID_NO_PAD")bad=1;next}
+        {
+            if(NF!=3){bad=1;next}
+            d=trim($1);v=trim($2);p=trim($3)
+            if(!name(d)||!name(p)||v!~/^[1-9][0-9]*$/||v+0>4094||seen[d]++){bad=1;next}
+            if(v==vid||d==dev){
+                n++
+                if(v!=vid||d!=dev||p!="eth1")bad=1
+            }
+        }
+        END{exit !(NR>=2&&!bad&&((mode=="absent"&&n==0)||(mode=="present"&&n==1)))}' "$file"
+}
 gf_control_addresses_verify() {
     local v4 v6
     v4=$(gf_ip -4 addr show dev "$GF_CONTROL_IF") || return 1

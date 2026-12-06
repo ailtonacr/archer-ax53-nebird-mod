@@ -6,7 +6,7 @@ gf_layout() {
     local mode="$1" control="$2"
     case "$control" in ''|0*|*[!0-9]*) return 1;; esac
     [ "${#control}" -le 4 ] && [ "$control" -ge 1 ] && [ "$control" -le 4094 ] || return 1
-    [ "$control" -ge 3 ] && [ "$control" -le 4093 ] || return 1
+    [ "$control" -ge 6 ] && [ "$control" -le 4093 ] || return 1
     case "$mode" in
         primary)
             printf '%s\n' '4094 3 1' '2 65566 28';;

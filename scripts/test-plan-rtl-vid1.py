@@ -59,7 +59,7 @@ class Plan(unittest.TestCase):
         with self.assertRaises(ValueError):
             p.verify_round_trip(self.raw,99,target[:-20],self.raw)
     def test_invalid_control(self):
-        for vid in (1,2,4094,4095):
+        for vid in (1,2,3,4,5,4094,4095):
             with self.assertRaises(ValueError):
                 p.plan(self.raw,vid)
 

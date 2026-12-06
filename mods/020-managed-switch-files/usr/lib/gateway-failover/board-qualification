@@ -32,6 +32,7 @@ firmware_matches() {
 layout_matches() { "$LIB/rtl-readback" "$1" "$GF_CONTROL_VID"; }
 control_matches() {
     local route link
+    gf_control_vlan_inventory present || return 1
     link=$(ip -d link show dev "$GF_CONTROL_IF") || return 1
     printf '%s\n' "$link" | grep -Eq "vlan .*id $GF_CONTROL_VID([[:space:]]|$)" || return 1
     [ -r "/sys/class/net/$GF_CONTROL_IF/iflink" ] &&
@@ -216,7 +217,7 @@ control_intent() {
     printf '%s\n' "$value"
 }
 control_linux_absent() {
-    [ ! -e "/sys/class/net/$GF_CONTROL_IF" ] &&
+    [ ! -e "/sys/class/net/$GF_CONTROL_IF" ] && gf_control_vlan_inventory absent &&
         gf_control_chains_absent && gf_probe_available && gf_control_route_available
 }
 control_boot_layout() {
@@ -296,7 +297,7 @@ prepare_control_linux() {
     # native vconfig applet as the stock IPTV scripts.
     gf_control_install_firewall &&
         vconfig add eth1 "$GF_CONTROL_VID" &&
-        [ -d "/sys/class/net/$GF_CONTROL_IF" ] &&
+        [ -d "/sys/class/net/$GF_CONTROL_IF" ] && gf_control_vlan_inventory present &&
         printf '1\n' > "/proc/sys/net/ipv6/conf/$GF_CONTROL_IF/disable_ipv6" &&
         gf_ip -4 addr add "$GF_CONTROL_IP/30" dev "$GF_CONTROL_IF" &&
         gf_ip link set dev "$GF_CONTROL_IF" up || return 1
@@ -316,7 +317,7 @@ remove_control_linux() {
     # Leave firewall in place until the interface is verified absent.
     gf_ip link set dev "$GF_CONTROL_IF" down &&
         vconfig rem "$GF_CONTROL_IF" &&
-        [ ! -e "/sys/class/net/$GF_CONTROL_IF" ] &&
+        [ ! -e "/sys/class/net/$GF_CONTROL_IF" ] && gf_control_vlan_inventory absent &&
         gf_control_remove_firewall && gf_probe_remove && { layout_matches primary || layout_matches unarmed; } || return 1
     rm -f "$DATA/control.pending" && sync && rm -f "$DATA/control.profile" && sync
 }
@@ -325,6 +326,7 @@ recover_control_linux() {
     control_maintenance_gate "$operation" || return 1
     gf_control_partial_owned && gf_probe_partial_owned || return 1
     if [ -e "/sys/class/net/$GF_CONTROL_IF" ]; then
+        gf_control_vlan_inventory present || return 1
         link=$(ip -d link show dev "$GF_CONTROL_IF") || return 1
         printf '%s\n' "$link" | grep -Eq "vlan .*id $GF_CONTROL_VID([[:space:]]|$)" || return 1
         [ "$(cat "/sys/class/net/$GF_CONTROL_IF/iflink")" = "$(cat /sys/class/net/eth1/ifindex)" ] &&
@@ -338,7 +340,7 @@ recover_control_linux() {
         command -v vconfig >/dev/null || return 1
         gf_ip link set dev "$GF_CONTROL_IF" down && vconfig rem "$GF_CONTROL_IF" || return 1
     fi
-    [ ! -e "/sys/class/net/$GF_CONTROL_IF" ] &&
+    [ ! -e "/sys/class/net/$GF_CONTROL_IF" ] && gf_control_vlan_inventory absent &&
         gf_control_remove_partial && gf_probe_remove && control_linux_absent || return 1
     if [ "$operation" = boot-cleanup ]; then
         # Keep persistent ownership; the operator can explicitly retry boot.
