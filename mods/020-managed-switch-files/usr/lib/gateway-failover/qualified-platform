@@ -10,6 +10,7 @@ RUN="${GF_RUN_ROOT:-/var/run}"
 DRIVER=/proc/driver/rtl8367s
 . "$LIB/layout.sh"
 . "$LIB/rtl8367s.sh"
+. "$LIB/vid1-transition.sh"
 . "$LIB/platform-l3.sh"
 . "$LIB/primary-probe.sh"
 . "$LIB/control-profile.sh"
@@ -53,6 +54,82 @@ rtl_write() (
 )
 rtl_verify() {
     "$QUAL" verify-layout "$1" "$2"
+}
+# A separate maintenance route avoids the normal preflight circularity:
+# the control interface does not exist until after the ASIC migration.
+# The authoritative reader is still required, including for initial stock.
+vid1_read() { "$LIB/rtl-readback" classify "$1"; }
+vid1_gate() {
+    [ "$1" = "$migration_vid" ] &&
+        [ "$(gf_vid1_profile_digest "$DATA")" = "$migration_digest" ] &&
+        [ "$(gf_boot_id_current)" = "$migration_boot" ] &&
+        "$QUAL" vid1-maintenance-gate "$maintenance_operation"
+}
+vid1_record() {
+    [ "$1" = "$migration_vid" ] && [ "$2" = "$migration_direction" ] &&
+        gf_vid1_intent_record "$DATA/vid1.pending" "$@" "$migration_digest" "$migration_boot"
+}
+vid1_write() {
+    local expected
+    vid1_gate "$1" || return 1
+    expected=$(gf_vid1_intent_read "$DATA/vid1.pending") || return 1
+    [ "$expected" = "$1 $migration_direction $(vid1_read "$1") $migration_digest $migration_boot" ] || return 1
+    # Only the existing stock command grammar is used. These candidate
+    # setters are not invoked until the authoritative readback works.
+    case "$2:$3" in
+        vlan1:empty) rtl_write vlan set 1 0 0;;
+        vlan1:stock) rtl_write vlan set 1 196639 196639;;
+        lan1:tagged) rtl_write port ptype set 1 1;;
+        lan1:all) rtl_write port ptype set 1 0;;
+        control:present) rtl_write vlan set "$1" 65538 0;;
+        control:absent) rtl_write vlan set "$1" 0 0;;
+        *) return 1;;
+    esac
+}
+vid1_maintenance() {
+    local migration_direction="$1" migration_vid migration_digest migration_boot state pending owner
+    case "$migration_direction" in install|remove|restore-normal) ;; *) return 1;; esac
+    migration_vid=$("$QUAL" control-vid) || return 1
+    migration_digest=$(gf_vid1_profile_digest "$DATA") || return 1
+    migration_boot=$(gf_boot_id_current) || return 1
+    # A NORMAL cold-boot repair reuses install steps, but must not be
+    # admitted by the ordinary disarmed gate or touch a fallback journal.
+    local maintenance_operation="$migration_direction"
+    if [ "$migration_direction" = restore-normal ]; then migration_direction=install; fi
+    pending="$DATA/vid1.pending"; owner="$DATA/vid1.owner"
+    # Verify ownership and readback before creating any journal.
+    "$QUAL" vid1-maintenance-gate "$maintenance_operation" || return 1
+    state=$(vid1_read "$migration_vid") || return 1
+    if [ -e "$owner" ] || [ -L "$owner" ]; then
+        gf_vid1_owner_matches "$owner" "$migration_vid" "$migration_digest" || return 1
+        if [ "$maintenance_operation" = restore-normal ]; then
+            [ "$(gf_vid1_intent_read "$owner")" != "$migration_vid install primary $migration_digest $migration_boot" ] || return 1
+            if [ "$state" = primary ] && [ "$(gf_vid1_intent_read "$pending")" = none ]; then
+                vid1_gate "$migration_vid" && [ "$(vid1_read "$migration_vid")" = primary ] &&
+                    gf_vid1_rebind_owner "$pending" "$owner" "$migration_vid" "$migration_digest" "$migration_boot"
+                return $?
+            fi
+        elif [ "$migration_direction" = install ] && [ "$state" = primary ] && [ "$(gf_vid1_intent_read "$pending")" = none ]; then
+            return 0
+        elif [ "$migration_direction" = install ]; then
+            return 1
+        fi
+    elif [ "$maintenance_operation" = restore-normal ]; then
+        return 1
+    elif [ "$migration_direction" = remove ]; then
+        # Resume only a terminal removal interrupted after owner deletion.
+        [ "$state" = stock ] && [ "$(gf_vid1_intent_read "$pending")" = "$migration_vid remove stock $migration_digest $migration_boot" ] || return 1
+    fi
+    gf_vid1_migrate "$migration_direction" "$migration_vid" || return 1
+    vid1_gate "$migration_vid" || return 1
+    case "$migration_direction" in
+        install)
+            [ "$(vid1_read "$migration_vid")" = primary ] &&
+                gf_vid1_publish_owner "$pending" "$owner" "$migration_vid" "$migration_digest" "$migration_boot";;
+        remove)
+            [ "$(vid1_read "$migration_vid")" = stock ] &&
+                gf_vid1_release_owner "$pending" "$owner" "$migration_vid" "$migration_digest" "$migration_boot";;
+    esac
 }
 profile_matches() { gf_transaction_matches "$DATA"; }
 journal_pending() {
@@ -102,6 +179,9 @@ require_recovery() {
 }
 case "${1:-}" in
     control-plan) "$QUAL" control-plan; exit $?;;
+    install-vid1) vid1_maintenance install; exit $?;;
+    remove-vid1) vid1_maintenance remove; exit $?;;
+    restore-vid1-normal-boot) vid1_maintenance restore-normal; exit $?;;
     prepare-ecm|verify-offload-off) "$QUAL" "$1"; exit $?;;
     prepare-control-linux|remove-control-linux|recover-control-linux|restore-control-boot|cleanup-control-boot|verify-writers-quiescent) "$QUAL" "$1"; exit $?;;
     preflight) preflight || fail "board/readback/control/L3 qualification incomplete"; exit 0;;

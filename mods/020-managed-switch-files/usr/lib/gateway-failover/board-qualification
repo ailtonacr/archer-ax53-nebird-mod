@@ -13,6 +13,7 @@ DATA="${GF_DATA_ROOT:-/tp_data}/gateway-failover"
 . "$LIB/primary-probe.sh"
 . "$LIB/process-lock.sh"
 . "$LIB/transaction-profile.sh"
+. "$LIB/vid1-transition.sh"
 . "$LIB/managed-profile.sh"
 . "$LIB/vendor-guard.sh"
 . "$LIB/offload-policy.sh"
@@ -180,6 +181,7 @@ health() {
 preflight() {
     local cmd
     [ ! -e "$DATA/vid1.pending" ] && [ ! -L "$DATA/vid1.pending" ] || return 1
+    gf_vid1_owner_matches "$DATA/vid1.owner" "$GF_CONTROL_VID" "$(gf_vid1_profile_digest "$DATA")" || return 1
     [ "$(id -u)" = 0 ] || return 1
     firmware_matches && gf_managed_profile_matches "${GF_DATA_ROOT:-/tp_data}/managed-switch/config" || return 1
     for cmd in ip iptables sysctl sha256sum awk ls timeout wget tr flock mktemp wc cat; do command -v "$cmd" >/dev/null || return 1; done
@@ -235,6 +237,43 @@ control_boot_layout() {
         *) return 1;;
     esac
 }
+# Pre-control maintenance gate. Does not imply any layout is qualified;
+# the platform must obtain fresh exact ASIC readback separately.
+vid1_maintenance_gate() {
+    local run="${GF_RUN_ROOT:-/var/run}" mode freeze
+    gf_lock_owned_by_ancestor "$run/ax53-network.lock" || return 1
+    [ -f "$run/gateway-failover.arm.pending" ] && [ ! -L "$run/gateway-failover.arm.pending" ] || return 1
+    freeze=$(cat "$run/gateway-failover.arm.pending") || return 1
+    [ "$freeze" = "$(cat "$run/ax53-network.lock/owner")" ] || return 1
+    [ "$(control_intent)" = none ] || return 1
+    [ "$(gf_lock_state "$run/gateway-failover.runner")" = absent ] || return 1
+    local pending
+    for pending in "$run/gateway-failover.monitor-request" "$run/gateway-failover.monitor-active" "$DATA/../managed-switch/transition.pending"; do
+        [ ! -e "$pending" ] && [ ! -L "$pending" ] || return 1
+    done
+    [ -f "$DATA/config" ] && [ ! -L "$DATA/config" ] || return 1
+    mode=$(sed -n 's/^mode=//p' "$DATA/config") || return 1
+    case "$1" in
+        install|remove)
+            case "$mode" in disabled|observe) ;; *) return 1;; esac
+            gf_journal_normal_or_absent "$DATA/journal" &&
+                [ ! -e "$DATA/control.profile" ] && [ ! -L "$DATA/control.profile" ] || return 1;;
+        restore-normal)
+            case "$mode" in disabled|observe|lab|auto) ;; *) return 1;; esac
+            case "$mode" in
+                disabled|observe)
+                    gf_journal_normal_or_absent "$DATA/journal" || return 1
+                    if [ -e "$DATA/control.profile" ] || [ -L "$DATA/control.profile" ]; then
+                        control_profile_matches || return 1
+                    fi;;
+                lab|auto)
+                    gf_journal_is "$DATA/journal" stable:NORMAL && control_profile_matches || return 1;;
+            esac;;
+        *) return 1;;
+    esac
+    firmware_matches && gf_managed_profile_matches "$DATA/../managed-switch/config" &&
+        control_linux_absent && gf_l3_off && native_off && ax53_vendor_quiescent
+}
 control_maintenance_gate() {
     local run="${GF_RUN_ROOT:-/var/run}" mode intent
     [ ! -e "$DATA/vid1.pending" ] && [ ! -L "$DATA/vid1.pending" ] || return 1
@@ -242,6 +281,7 @@ control_maintenance_gate() {
     [ -f "$run/gateway-failover.arm.pending" ] && [ ! -L "$run/gateway-failover.arm.pending" ] || return 1
     mode=$(sed -n 's/^mode=//p' "$DATA/config") || return 1
     intent=$(control_intent) || return 1
+    gf_vid1_owner_matches "$DATA/vid1.owner" "$GF_CONTROL_VID" "$(gf_vid1_profile_digest "$DATA")" || return 1
     case "$1" in
         boot|boot-cleanup)
             case "$mode" in disabled|observe|lab|auto) ;; *) return 1;; esac
@@ -357,6 +397,7 @@ recover_control_linux() {
 case "${1:-}" in
     preflight) [ "$(control_intent)" = none ] && preflight;;
     control-plan) gf_control_manifest;;
+    vid1-maintenance-gate) [ "$#" -eq 2 ] && vid1_maintenance_gate "$2";;
     prepare-ecm) prepare_ecm;;
     verify-offload-off) offload_off && ax53_vendor_quiescent;;
     prepare-control-linux) prepare_control_linux;;

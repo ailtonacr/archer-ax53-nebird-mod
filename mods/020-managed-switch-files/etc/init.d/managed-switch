@@ -5,6 +5,15 @@ STOP=5
 
 start()
 {
+    # An owned or interrupted ASIC migration must not be overwritten by
+    # stock apply. Volatile Linux control and authoritative readback must
+    # be restored separately before requesting a monitor.
+    for file in /tp_data/gateway-failover/vid1.owner /tp_data/gateway-failover/vid1.pending; do
+        if [ -e "$file" ] || [ -L "$file" ]; then
+            logger -t ax53-switch "ASIC ownership retained; explicit boot reconciliation required"
+            return 0
+        fi
+    done
     # Never reset a commissioned or interrupted gateway layout during boot.
     status=$(/usr/sbin/ax53-failover status) || return 1
     mode=$(printf '%s\n' "$status" | sed -n 's/^mode=//p')

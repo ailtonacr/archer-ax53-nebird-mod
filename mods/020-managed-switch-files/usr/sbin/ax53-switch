@@ -511,6 +511,7 @@ acquire_network()
 
 guard_failover()
 {
+    [ ! -e "$FAILOVER_DIR/vid1.owner" ] && [ ! -L "$FAILOVER_DIR/vid1.owner" ] || die "remove owned ASIC control layout before changing switch configuration"
     [ ! -e "$FAILOVER_DIR/vid1.pending" ] && [ ! -L "$FAILOVER_DIR/vid1.pending" ] || die "VID1 migration pending; preserve local recovery state"
     [ ! -e "$FAILOVER_DIR/control.pending" ] && [ ! -L "$FAILOVER_DIR/control.pending" ] || die "control provisioning pending; inspect local recovery state"
     [ ! -e "$FAILOVER_DIR/control.profile" ] || die "remove owned Linux control link before changing switch layout"

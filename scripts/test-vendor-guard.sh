@@ -30,6 +30,11 @@ done
 printf '%s\n' 'unresolved migration' > "$d/vid1.pending"
 if ax53_vendor_allowed || ax53_vendor_vlan_allowed; then exit 1; fi
 rm "$d/vid1.pending"
+for kind in regular symlink; do
+    if [ "$kind" = regular ]; then : > "$d/vid1.owner"; else ln -s "$tmp/missing" "$d/vid1.owner"; fi
+    if ax53_vendor_vlan_allowed; then exit 1; fi
+    rm "$d/vid1.owner"
+done
 printf 'enabled=0\nenabled=1\n' > "$m"
 if ax53_vendor_allowed; then exit 1; fi
 printf 'enabled=1\n' > "$m"

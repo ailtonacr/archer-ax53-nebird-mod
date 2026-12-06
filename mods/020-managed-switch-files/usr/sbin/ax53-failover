@@ -79,7 +79,7 @@ acquire() {
     # An unresolved physical migration blocks configuration and ownership
     # changes, but not inspection or stopping a monitor.
     case "${requested_command:-}" in
-        status|diagnostics|lock-status|diagnose-full-layout|diagnose-vid1-state|diagnose-rtl|stop-monitor|observer-stop) ;;
+        status|diagnostics|lock-status|diagnose-full-layout|diagnose-vid1-state|diagnose-rtl|stop-monitor|observer-stop|install-vid1|remove-vid1|restore-vid1-normal-boot) ;;
         *) [ ! -e "$DATA/gateway-failover/vid1.pending" ] && [ ! -L "$DATA/gateway-failover/vid1.pending" ] ||
             die "VID1 migration pending; preserve local recovery state";;
     esac
@@ -436,6 +436,11 @@ status_snapshot() {
         if auto_allowed; then echo commissioned=yes; else echo commissioned=no; fi
         journal=$(gf_journal_read "$JOURNAL") || die "invalid durable journal"
         printf 'journal=%s\n' "$journal"
+        for record in vid1.pending vid1.owner; do
+            if [ -e "$DATA/gateway-failover/$record" ] || [ -L "$DATA/gateway-failover/$record" ]; then
+                printf '%s=present\n' "$record"
+            else printf '%s=absent\n' "$record"; fi
+        done
 }
 load_network_validators() {
     . "$LIB/control-profile.sh"
@@ -528,6 +533,8 @@ case "${1:-}" in
             [ ! -L "$DATA/managed-switch/config" ] &&
                 gf_managed_profile_matches "$DATA/managed-switch/config" || die "managed switch profile required"
         else
+            [ ! -e "$DATA/gateway-failover/vid1.owner" ] && [ ! -L "$DATA/gateway-failover/vid1.owner" ] ||
+                die "remove owned ASIC layout before restoring stock acceleration"
             [ ! -e "$DATA/gateway-failover/control.profile" ] &&
                 [ ! -L "$DATA/gateway-failover/control.profile" ] || die "remove isolated control before restoring stock acceleration"
         fi
@@ -583,6 +590,30 @@ case "${1:-}" in
         gf_l3_profile_print
         ;;
     init) acquire; read_conf ;;
+    install-vid1|remove-vid1|restore-vid1-normal-boot)
+        [ "$#" -eq 2 ] && [ "$2" = --confirmed-local-lab ] || die "independent local lab required"
+        acquire; read_conf
+        case "$1" in
+            install-vid1|remove-vid1)
+                case "$mode" in disabled|observe) ;; *) die "gateway owner must be disarmed";; esac
+                gf_journal_normal_or_absent "$JOURNAL" || die "gateway journal requires reconciliation";;
+            restore-vid1-normal-boot)
+                case "$mode" in
+                    disabled|observe) gf_journal_normal_or_absent "$JOURNAL" || die "normal boot journal required";;
+                    lab|auto) gf_journal_is "$JOURNAL" stable:NORMAL || die "normal boot journal required";;
+                esac;;
+        esac
+        [ ! -e "$SWITCH_PENDING" ] && [ ! -L "$SWITCH_PENDING" ] || die "switch transition pending"
+        [ "$(gf_lock_state "$RUNNER")" = absent ] || die "monitor runner not stopped"
+        for pending_file in "$MONITOR_REQUEST" "$MONITOR_ACTIVE" "$DATA/gateway-failover/control.pending"; do
+            [ ! -e "$pending_file" ] && [ ! -L "$pending_file" ] || die "network operation pending"
+        done
+        freeze_writers diagnostic
+        rm -f "$LAB_RECEIPT" "$RECEIPT" "$STATE" || die "cannot invalidate old qualification"
+        sync
+        bounded_adapter 90 "$1" || die "VID1 maintenance incomplete; inspect vid1.pending and authoritative reader"
+        say "ASIC migration verified; Linux control lifecycle separate"
+        ;;
     prepare-control-linux|remove-control-linux|recover-control-linux)
         [ "$#" -eq 2 ] && [ "$2" = --confirmed-local-lab ] || die "local recovery access required"
         acquire; read_conf
@@ -961,5 +992,5 @@ case "${1:-}" in
         load_state; reconcile
         ;;
     runner-policy) acquire; read_conf; printf '%s %s\n' "$mode" "$interval" ;;
-    *) die "usage: ax53-failover wan-led-policy|set-wan-led-policy stock|managed --confirmed-local-lab|wan-led-refresh|offload-boot-policy|set-offload-boot-policy stock|software-only --confirmed-local-lab|network-profile|set-network-profile REVISION_OR_NONE WAN_IP PREFIX UPSTREAM PRIMARY_WAN_OR_NONE PRIMARY_START PRIMARY_END FALLBACK_START FALLBACK_END DNS1 DNS2 ALIAS_OR_NONE|init|status|tick|run|run-auto|prepare-control-linux --confirmed-local-lab|remove-control-linux --confirmed-local-lab|recover-control-linux --confirmed-local-lab|restore-control-boot --confirmed-local-lab|cleanup-control-boot --confirmed-local-lab|restore-fallback-boot --confirmed-local-lab|prepare-ecm --confirmed-local-lab|wan-indicator|wan-led-plan|set-lab --confirmed-local-lab|authorize-auto --validated-local-lab|set-auto|set-auto-return 0|1|manual-takeover --confirmed-local-lab|manual-return|set-observe|set-disabled|reconcile-normal|reconcile-fallback|recover-isolated|recover-primary|diagnose-rtl --confirmed-local-lab ABI CONTROL_VID|diagnose-full-layout --confirmed-local-lab SECONDS|diagnose-vid1-state --confirmed-local-lab SECONDS CONTROL_VID|diagnostics|lock-status|recover-locks --confirmed-quiescent" ;;
+    *) die "usage: ax53-failover wan-led-policy|set-wan-led-policy stock|managed --confirmed-local-lab|wan-led-refresh|offload-boot-policy|set-offload-boot-policy stock|software-only --confirmed-local-lab|network-profile|set-network-profile REVISION_OR_NONE WAN_IP PREFIX UPSTREAM PRIMARY_WAN_OR_NONE PRIMARY_START PRIMARY_END FALLBACK_START FALLBACK_END DNS1 DNS2 ALIAS_OR_NONE|init|status|tick|run|run-auto|install-vid1 --confirmed-local-lab|remove-vid1 --confirmed-local-lab|restore-vid1-normal-boot --confirmed-local-lab|prepare-control-linux --confirmed-local-lab|remove-control-linux --confirmed-local-lab|recover-control-linux --confirmed-local-lab|restore-control-boot --confirmed-local-lab|cleanup-control-boot --confirmed-local-lab|restore-fallback-boot --confirmed-local-lab|prepare-ecm --confirmed-local-lab|wan-indicator|wan-led-plan|set-lab --confirmed-local-lab|authorize-auto --validated-local-lab|set-auto|set-auto-return 0|1|manual-takeover --confirmed-local-lab|manual-return|set-observe|set-disabled|reconcile-normal|reconcile-fallback|recover-isolated|recover-primary|diagnose-rtl --confirmed-local-lab ABI CONTROL_VID|diagnose-full-layout --confirmed-local-lab SECONDS|diagnose-vid1-state --confirmed-local-lab SECONDS CONTROL_VID|diagnostics|lock-status|recover-locks --confirmed-quiescent" ;;
 esac

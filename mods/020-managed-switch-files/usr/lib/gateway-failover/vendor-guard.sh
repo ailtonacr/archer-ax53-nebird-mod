@@ -18,8 +18,10 @@ ax53_vendor_policy_allows() {
 }
 ax53_vendor_vlan_allowed() {
     local data="${GF_DATA_ROOT:-/tp_data}/gateway-failover"
-    [ ! -e "$data/control.profile" ] && [ ! -L "$data/control.profile" ] || return 1
-    ax53_vendor_allowed && [ ! -e "$data/control.profile" ] && [ ! -L "$data/control.profile" ]
+    [ ! -e "$data/control.profile" ] && [ ! -L "$data/control.profile" ] &&
+        [ ! -e "$data/vid1.owner" ] && [ ! -L "$data/vid1.owner" ] || return 1
+    ax53_vendor_allowed && [ ! -e "$data/control.profile" ] && [ ! -L "$data/control.profile" ] &&
+        [ ! -e "$data/vid1.owner" ] && [ ! -L "$data/vid1.owner" ]
 }
 ax53_vendor_managed_state() {
     local managed="${GF_DATA_ROOT:-/tp_data}/managed-switch/config" value

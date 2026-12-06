@@ -3,7 +3,8 @@
 # ownership and local lab), vid1_record CONTROL DIRECTION STATE (durable
 # intent before writes), vid1_write CONTROL OBJECT TARGET (typed setter).
 # vid1_record must bind to gf_vid1_intent_record; caller binds the intent to
-# the exact profile digest and boot ID. No live callback backend is shipped.
+# the exact profile digest and boot ID. Physical callbacks must remain
+# gated by the independently qualified reader and board maintenance checks.
 # No direct driver access, no automatic rollback on unknown hardware.
 # Never bind these callbacks to the temporal diagnostic collector.
 gf_vid1_next() {
@@ -104,4 +105,60 @@ gf_vid1_intent_finish() {
     # Caller still owns the exclusive maintenance lock and has freshly
     # verified the terminal physical state before clearing the intent.
     rm -f "$file" && sync && [ "$(gf_vid1_intent_read "$file")" = none ]
+}
+
+# Stable ASIC ownership persists across the gap between physical migration
+# and Linux control provisioning, and across a reboot. It is NOT a readback.
+gf_vid1_owner_matches() {
+    local record
+    record=$(gf_vid1_intent_read "$1") || return 1
+    set -- "$2" "$3" $record
+    [ "$#" -eq 7 ] && [ "$1" = "$3" ] &&
+        [ "$4" = install ] && [ "$5" = primary ] && [ "$2" = "$6" ]
+}
+gf_vid1_publish_owner() {
+    local pending="$1" owner="$2" v="$3" digest="$4" boot="$5"
+    [ "$(gf_vid1_intent_read "$pending")" = "$v install primary $digest $boot" ] || return 1
+    [ ! -L "$owner" ] || return 1
+    if [ -e "$owner" ]; then gf_vid1_owner_matches "$owner" "$v" "$digest" || return 1; fi
+    # Rename the terminal journal into the persistent owner atomically.
+    # At every point either the pending or owner guard excludes writers.
+    mv "$pending" "$owner" && sync &&
+        [ "$(gf_vid1_intent_read "$owner")" = "$v install primary $digest $boot" ]
+}
+gf_vid1_release_owner() {
+    local pending="$1" owner="$2" v="$3" digest="$4" boot="$5"
+    [ "$(gf_vid1_intent_read "$pending")" = "$v remove stock $digest $boot" ] || return 1
+    if [ -e "$owner" ] || [ -L "$owner" ]; then
+        gf_vid1_owner_matches "$owner" "$v" "$digest" || return 1
+        rm -f "$owner" && sync || return 1
+    fi
+    gf_vid1_intent_finish "$pending" "$v" remove stock "$digest" "$boot"
+}
+# Rebind a retained exact primary layout after a different kernel boot.
+# Caller has already verified primary under the maintenance freeze.
+gf_vid1_rebind_owner() (
+    umask 077
+    local pending="$1" owner="$2" v="$3" digest="$4" boot="$5" old tmp
+    [ "$(gf_vid1_intent_read "$pending")" = none ] || return 1
+    gf_vid1_context_valid "$v" install primary "$digest" "$boot" &&
+        gf_vid1_owner_matches "$owner" "$v" "$digest" || return 1
+    old=$(gf_vid1_intent_read "$owner") || return 1
+    [ "$old" != "$v install primary $digest $boot" ] || return 1
+    tmp=$(mktemp "$owner.tmp.XXXXXX") || return 1
+    trap 'rm -f "$tmp"' EXIT
+    trap 'exit 1' HUP INT TERM
+    printf '%s %s %s %s %s\n' "$v" install primary "$digest" "$boot" > "$tmp" &&
+        sync && mv "$tmp" "$owner" && sync &&
+        [ "$(gf_vid1_intent_read "$owner")" = "$v install primary $digest $boot" ]
+)
+gf_vid1_profile_digest() {
+    local board managed hash
+    board=$(gf_txn_hash "$1/board.conf") &&
+        managed=$(gf_txn_hash "$1/../managed-switch/config") || return 1
+    hash=$(printf 'AX53-VID1-OWNER-V1\nboard=%s\nmanaged=%s\n' "$board" "$managed" | sha256sum) || return 1
+    hash=${hash%% *}
+    case "$hash" in ''|*[!0-9a-f]*) return 1;; esac
+    [ "${#hash}" -eq 64 ] || return 1
+    printf '%s\n' "$hash"
 }
