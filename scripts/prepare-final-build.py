@@ -9,7 +9,7 @@ import argparse
 import hashlib
 import importlib.util
 import json
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import shlex
 import shutil
@@ -43,6 +43,31 @@ def regular(path):
 def write_new(path, content):
     with path.open("x", encoding="utf-8") as out:
         out.write(content)
+
+
+def extract_source(archive, workspace):
+    # Stock rootfs legitimately contains absolute symlink TARGETS. Preserve
+    # them as data, but reject any member under a symlink/non-directory and
+    # any absolute/traversing member NAME. No archive member may follow a link.
+    if not workspace.is_dir() or workspace.is_symlink() or any(workspace.iterdir()):
+        raise ValueError("workspace must be an empty real directory")
+    with tarfile.open(archive, "r:") as tar:
+        members = tar.getmembers()
+        entries = {}
+        for member in members:
+            name = PurePosixPath(member.name)
+            if name.is_absolute() or not name.parts or ".." in name.parts or name in entries:
+                raise ValueError("unsafe or duplicate source archive path")
+            if not (member.isfile() or member.isdir() or member.issym()):
+                raise ValueError("unsupported archive member")
+            entries[name] = member
+        for name in entries:
+            for ancestor in name.parents:
+                if ancestor in entries and not entries[ancestor].isdir():
+                    raise ValueError("archive member under a non-directory")
+        # The archive is from the verified Git commit; all paths/types above
+        # have been checked. Fully_trusted preserves stock symlink targets.
+        tar.extractall(workspace, members=members, filter="fully_trusted")
 
 
 def prepare(args):
@@ -94,11 +119,11 @@ def prepare(args):
                             image_id, args.build_number, inputs / "timeout_receipt")
     write_new(inputs / "manifest.json", json.dumps(receipt, indent=2, sort_keys=True) + "\n")
     write_new(inputs / "context.json", json.dumps(frozen, indent=2, sort_keys=True) + "\n")
-    # git archive is from the exact local commit. Python's data filter
-    # rejects archive links escaping the extraction directory.
-    with tarfile.open(archive, "r:") as tar:
-        tar.extractall(workspace, filter="data")
-    (workspace / "BUILD").write_text(str(args.build_number) + "\n", encoding="ascii")
+    extract_source(archive, workspace)
+    build = workspace / "BUILD"
+    if not stat.S_ISREG(build.lstat().st_mode):
+        raise ValueError("BUILD must be a tracked regular file")
+    build.write_text(str(args.build_number) + "\n", encoding="ascii")
     context.verify_source(archive, workspace, args.build_number)
     # Exact immutable Docker image, isolated cgroup, no network. All
     # external inputs are mounted read-only. No secrets in arguments.

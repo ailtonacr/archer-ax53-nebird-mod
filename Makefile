@@ -55,6 +55,7 @@ test-firmware:
 	$(PYTHON) scripts/test-build-context.py
 	bash scripts/test-build-stamp.sh
 	$(PYTHON) scripts/test-build-make-recipe.py
+	$(PYTHON) scripts/test-prepare-final-build.py
 	$(PYTHON) scripts/test-package-timeout.py
 	sh scripts/test-timeout-contract.sh timeout
 
