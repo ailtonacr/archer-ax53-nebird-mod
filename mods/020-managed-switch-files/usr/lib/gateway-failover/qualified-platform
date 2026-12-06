@@ -110,7 +110,8 @@ vid1_maintenance() {
                 return $?
             fi
         elif [ "$migration_direction" = install ] && [ "$state" = primary ] && [ "$(gf_vid1_intent_read "$pending")" = none ]; then
-            return 0
+            gf_vid1_owner_current "$owner" "$migration_vid" "$migration_digest"
+            return $?
         elif [ "$migration_direction" = install ]; then
             return 1
         fi

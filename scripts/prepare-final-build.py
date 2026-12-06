@@ -144,7 +144,7 @@ def prepare(args):
     if not stat.S_ISREG(build.lstat().st_mode):
         raise ValueError("BUILD must be a tracked regular file")
     build.write_text(str(args.build_number) + "\n", encoding="ascii")
-    context.verify_source(archive, workspace, args.build_number)
+    context.verify_source(archive, workspace, args.build_number, exact=True)
     # Exact immutable Docker image, isolated cgroup, no network. All
     # external inputs are mounted read-only. No secrets in arguments.
     env = {"DEVSSH_AUTHORIZED_KEY_FILE": "/inputs/public_key",

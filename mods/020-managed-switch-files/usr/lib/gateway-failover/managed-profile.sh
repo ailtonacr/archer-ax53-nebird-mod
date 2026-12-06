@@ -1,5 +1,5 @@
 gf_managed_profile_matches() {
-    [ -f "$1" ] || return 1
+    [ -f "$1" ] && [ ! -L "$1" ] || return 1
     awk -F= '
         /^#/ || /^$/ {next}
         NF!=2 || $1 !~ /^(enabled|profile|wan_vid|lan_vid|trunk_port|access_ports|cpu_lan|cpu_wan)$/ || seen[$1]++ {bad=1;next}

@@ -67,6 +67,15 @@ class ContextTests(unittest.TestCase):
         self.assertNotIn("operator_public_key_sha256", data)
         self.assertEqual(data["timeout_receipt_sha256"], context.manifest.digest(self.timeout_receipt))
 
+    def test_exact_fresh_workspace_rejects_untracked_members(self):
+        context.verify_source(self.archive, self.workspace, 6, exact=True)
+        extra = self.workspace / "scripts/untracked.sh"
+        extra.write_text("not archived")
+        with self.assertRaises(ValueError):
+            context.verify_source(self.archive, self.workspace, 6, exact=True)
+        # Later build verification allows generated tools by design.
+        context.verify_source(self.archive, self.workspace, 6)
+
     def test_timeout_receipt_changed(self):
         self.timeout_receipt.write_text("replacement receipt")
         with self.assertRaises(ValueError):

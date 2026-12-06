@@ -30,7 +30,27 @@ firmware_matches() {
     [ "${digest%% *}" = "$GF_FIRMWARE_HASH" ] || return 1
     grep -Eq '^soft_ver:1\.7\.1.*(20260213|switch mod)' /etc/partition_config/soft-version
 }
-layout_matches() { "$LIB/rtl-readback" "$1" "$GF_CONTROL_VID"; }
+# Each decision consumes one fresh canonical classification. Never try
+# every possible state with a separate ASIC scan.
+layout_state() {
+    local state
+    state=$("$LIB/rtl-readback" classify "$GF_CONTROL_VID") || return 1
+    case "$state" in
+        stock|vid1-cleared|vid1-tagged|primary|wan-fenced|lan-fenced|fenced|fallback|wan-test|wan-test-pvid)
+            printf '%s\n' "$state";;
+        *) return 1;;
+    esac
+}
+layout_matches() {
+    local state expected
+    state=$(layout_state) || return 1
+    for expected in "$@"; do
+        # Same hardware state; different historical contract name.
+        [ "$expected" != unarmed ] || expected=vid1-tagged
+        [ "$state" != "$expected" ] || return 0
+    done
+    return 1
+}
 control_matches() {
     local route link
     gf_control_vlan_inventory present || return 1
@@ -63,7 +83,7 @@ prepare_ecm() {
     case "$mode" in disabled|observe) ;; *) return 1;; esac
     gf_journal_normal_or_absent "$DATA/journal" || return 1
     firmware_matches && gf_managed_profile_matches "$DATA/../managed-switch/config" &&
-        { layout_matches primary || layout_matches unarmed; } &&
+        layout_matches primary unarmed &&
         gf_l3_off && ax53_vendor_quiescent || return 1
     # Stop stock connection managers in dependency order. Do not force
     # unload datapath/Wi-Fi/NSS or unknown modules. This is disarmed lab
@@ -181,7 +201,7 @@ health() {
 preflight() {
     local cmd
     [ ! -e "$DATA/vid1.pending" ] && [ ! -L "$DATA/vid1.pending" ] || return 1
-    gf_vid1_owner_matches "$DATA/vid1.owner" "$GF_CONTROL_VID" "$(gf_vid1_profile_digest "$DATA")" || return 1
+    gf_vid1_owner_current "$DATA/vid1.owner" "$GF_CONTROL_VID" "$(gf_vid1_profile_digest "$DATA")" || return 1
     [ "$(id -u)" = 0 ] || return 1
     firmware_matches && gf_managed_profile_matches "${GF_DATA_ROOT:-/tp_data}/managed-switch/config" || return 1
     for cmd in ip iptables sysctl sha256sum awk ls timeout wget tr flock mktemp wc cat; do command -v "$cmd" >/dev/null || return 1; done
@@ -195,13 +215,16 @@ preflight() {
     gf_journal_read "$DATA/journal" >/dev/null || return 1
     if gf_journal_pending "$DATA/journal"; then
         gf_probe_partial_owned &&
-        { layout_matches primary || layout_matches fenced || layout_matches fallback || layout_matches wan-test ||
-          layout_matches wan-fenced || layout_matches lan-fenced || layout_matches wan-test-pvid; }
+            layout_matches primary fenced fallback wan-test wan-fenced lan-fenced wan-test-pvid
         return $?
     fi
-    if layout_matches primary; then gf_probe_verify; return $?; fi
-    if layout_matches fallback; then gf_probe_available; return $?; fi
-    return 1
+    local state
+    state=$(layout_state) || return 1
+    case "$state" in
+        primary) gf_probe_verify;;
+        fallback) gf_probe_available;;
+        *) return 1;;
+    esac
 }
 control_profile_matches() {
     [ -f "$DATA/control.profile" ] && [ ! -L "$DATA/control.profile" ] &&
@@ -297,7 +320,9 @@ control_maintenance_gate() {
             else
                 [ "$intent" = none ] || return 1
             fi
-            { layout_matches primary || { [ "$1" != install ] && layout_matches unarmed; }; } || return 1;;
+            gf_vid1_owner_current "$DATA/vid1.owner" "$GF_CONTROL_VID" "$(gf_vid1_profile_digest "$DATA")" || return 1
+            if [ "$1" = install ]; then layout_matches primary || return 1
+            else layout_matches primary unarmed || return 1; fi;;
         *) return 1;;
     esac
     firmware_matches && gf_managed_profile_matches "$DATA/../managed-switch/config" &&
@@ -349,6 +374,17 @@ prepare_control_linux() {
         *) return 1;;
     esac
     control_matches && layout_matches "$target" || return 1
+    if [ "$operation" = boot ]; then
+        # Rebind the retained ASIC installation only after a fresh qualified
+        # layout and Linux control reconstruction. On fallback, the durable
+        # transaction proves which fenced state is expected; no ASIC writes.
+        local digest boot
+        digest=$(gf_vid1_profile_digest "$DATA") && boot=$(gf_boot_id_current) || return 1
+        if ! gf_vid1_owner_current "$DATA/vid1.owner" "$GF_CONTROL_VID" "$digest"; then
+            control_boot_layout >/dev/null &&
+                gf_vid1_rebind_owner "$DATA/vid1.pending" "$DATA/vid1.owner" "$GF_CONTROL_VID" "$digest" "$boot" || return 1
+        fi
+    fi
     rm -f "$DATA/control.pending" && sync
 }
 remove_control_linux() {
@@ -360,7 +396,7 @@ remove_control_linux() {
     gf_ip link set dev "$GF_CONTROL_IF" down &&
         vconfig rem "$GF_CONTROL_IF" &&
         [ ! -e "/sys/class/net/$GF_CONTROL_IF" ] && gf_control_vlan_inventory absent &&
-        gf_control_remove_firewall && gf_probe_remove && { layout_matches primary || layout_matches unarmed; } || return 1
+        gf_control_remove_firewall && gf_probe_remove && layout_matches primary unarmed || return 1
     rm -f "$DATA/control.pending" && sync && rm -f "$DATA/control.profile" && sync
 }
 recover_control_linux() {
@@ -389,7 +425,7 @@ recover_control_linux() {
         control_boot_layout >/dev/null && control_profile_matches || return 1
         rm -f "$DATA/control.pending" && sync
     else
-        { layout_matches primary || layout_matches unarmed; } || return 1
+        layout_matches primary unarmed || return 1
         rm -f "$DATA/control.pending" && sync &&
             rm -f "$DATA/control.profile" && sync
     fi
@@ -415,9 +451,8 @@ case "${1:-}" in
         [ "$#" -eq 2 ] && [ "$2" = "$DATA/transaction.profile" ] &&
             gf_transaction_matches "$DATA" && native_off && owned_rules && gf_probe_partial_owned;;
     probe-primary)
-        if layout_matches primary; then layout=primary
-        elif layout_matches fallback; then layout=fallback
-        elif layout_matches fenced; then layout=fenced
+        layout=$(layout_state) || { echo unknown; exit 0; }
+        if [ "$layout" = primary ] || [ "$layout" = fallback ] || [ "$layout" = fenced ]; then :
         else echo unknown; exit 0; fi
         control_matches || { echo unknown; exit 0; }
         if result=$(health); then
@@ -439,7 +474,7 @@ case "${1:-}" in
         else echo unknown
         fi;;
     verify-primary-ready-isolated)
-        { layout_matches fallback || layout_matches fenced; } || exit 1
+        layout_matches fallback fenced || exit 1
         result=$(health) || exit 1
         case "$result" in ready|healthy|upstream-down) exit 0;; *) exit 1;; esac;;
     verify-primary-wan)
@@ -484,9 +519,7 @@ case "${1:-}" in
         gf_commission_digest "$DATA" "$LIB" "";;
     diagnostics)
         if [ -e "$DATA/control.pending" ]; then echo control_transaction=pending; fi
-        for m in primary fenced fallback wan-test wan-fenced lan-fenced wan-test-pvid; do
-            if layout_matches "$m"; then printf 'layout=%s\n' "$m"; fi
-        done
+        if m=$(layout_state); then printf 'layout=%s\n' "$m"; fi
         if offload_off; then echo offload=off; else echo offload=active-or-unverified; fi
         if native_off; then echo native_services=off; else echo native_services=unverified; fi
         if control_matches; then echo control=present; else echo control=unverified; fi;;

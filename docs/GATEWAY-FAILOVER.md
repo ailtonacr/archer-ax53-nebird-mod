@@ -469,3 +469,15 @@ Implemented: shared collector accepts --operational-layout, queries three batche
 Tests: all ten layouts in both scopes; reject missing/duplicate/wrong VID, unexpected VLAN in audited scope, port/priority/ingress/accept drift, mixed scopes, and verify exact query planning for control VIDs 6/99/4093. Host parser and batch tests RC0. No physical acceptance claimed.
 
 Full offline suite RC0: ~/projects/router_turbo/ax53-scoped-readback-final.Wv33Df/test.log and exit-code=0. First run failed because a test asserted the old full-table stub comment; replaced with an explicit fail-closed behavior assertion, then reran successfully. No gate promoted.
+
+### 2026-12-06 — Scoped decision dispatch, writer admission and boot/build integrity
+
+After publishing seven-VID scope in 6fd5228, board qualification consumes one canonical fresh state per multi-mode decision rather than invoking a reader repeatedly for each candidate state; historical unarmed maps to vid1-tagged. Unrecognized output fails closed. The real production acquisition is still blocked until independently proven ownership of the switch and omitted VIDs (A10/A12); no diagnostic provider is substituted.
+
+A12: known guarded shell writers now reject the recovery-maintenance lock even in stock/inactive mode, including dangling symlink, and recheck managed state and policy after admission. Managed-profile rejects symlink. This closes a known admission gap, not proof of exclusivity for proprietary binaries/descendants.
+
+A24: operational preflight rejects a durable VID1 owner from an earlier boot. Boot control recovery can rebind installed ownership only after independent expected layout and Linux control verification (NORMAL or retained fenced fallback, exact transaction profile and new boot); no ASIC writes in this path. Old owner cannot be used as an idempotent fresh install or regular control maintenance authorization. Unknown/reset fallback layout is still intentionally not reconstructed without physical fencing and recovery evidence.
+
+A28: exact fresh source workspace check rejects extra entries, while subsequent build verification intentionally allows generated tools. Final preparer uses exact mode. Installed immutable toolchain image identity confirmed: sha256:70eeb9accaa839cddfe1a49225ed6f22f5446917038d4a55c2c1e01fde03b1b7 (amd64/linux). No final firmware preparation or build gate bypass; A14 ARM receipt remains absent and prior executor restriction remains in force.
+
+Evidence: full make test RC0, isolated existing Docker toolchain CPU2/RAM2GiB/network none, ~/projects/router_turbo/ax53-scoped-integration.gQ8veo/test.log, exit-code=0; six snapshot tests (including single-classification dispatch), 13 context tests, five preparer tests, vendor guards, VID1 integration and 164 transition injections. Direct proxy regression initially failed because /tmp is noexec; same test passed in the established offline Docker environment. Ubuntu earlier showed elevated IO PSI and D-state processes; subsequently offline suite completed. No Proxmox/OpenWrt administration, AX53 mutation, ARM cross-build, firmware, tags or Actions. No A/B gate promoted.

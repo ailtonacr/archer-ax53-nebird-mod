@@ -3,7 +3,8 @@
 ax53_vendor_policy_allows() {
     local data="${GF_DATA_ROOT:-/tp_data}/gateway-failover"
     local run="${GF_RUN_ROOT:-/var/run}" mode journal
-    [ ! -e "$run/gateway-failover.arm.pending" ] && [ ! -L "$run/gateway-failover.arm.pending" ] &&
+    [ ! -e "$run/ax53-lock-recovery.lock" ] && [ ! -L "$run/ax53-lock-recovery.lock" ] &&
+        [ ! -e "$run/gateway-failover.arm.pending" ] && [ ! -L "$run/gateway-failover.arm.pending" ] &&
         [ ! -e "$data/control.pending" ] && [ ! -L "$data/control.pending" ] &&
         [ ! -e "$data/vid1.pending" ] && [ ! -L "$data/vid1.pending" ] || return 1
     . "${GF_LIB_ROOT:-/usr/lib/gateway-failover}/process-lock.sh" || return 1
@@ -59,7 +60,12 @@ ax53_vendor_allowed() {
     local identity pid start lease managed root
     ax53_vendor_policy_allows || return 1
     managed=$(ax53_vendor_managed_state) || return 1
-    [ "$managed" = active ] || return 0
+    if [ "$managed" = inactive ]; then
+        # Preserve factory mode, but do not grant an inactive-path bypass
+        # if a freeze or managed profile appeared during admission.
+        [ "$(ax53_vendor_managed_state)" = inactive ] && ax53_vendor_policy_allows
+        return $?
+    fi
     # Unit tests source this file from the repository; installed code uses
     # the fixed rootfs library. If unavailable, fail rather than mutate.
     . "$lib/process-lock.sh" || return 1
@@ -76,8 +82,9 @@ ax53_vendor_allowed() {
     [ ! -L "$lease" ] || return 1
     [ -d "$lease" ] || mkdir "$lease" || return 1
     [ -d "$lease" ] && [ ! -L "$lease" ] || return 1
-    # Close the arm race: a writer arriving after the freeze cannot enter.
-    ax53_vendor_policy_allows
+    # Close the arm/profile race: a writer arriving after a freeze or
+    # concurrent policy change cannot enter on a stale admission.
+    [ "$(ax53_vendor_managed_state)" = active ] && ax53_vendor_policy_allows
 }
 ax53_vendor_quiescent() {
     local run="${GF_RUN_ROOT:-/var/run}" root dir pid start current

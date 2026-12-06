@@ -86,6 +86,12 @@ gf_vid1_intent_record "$tmp/intent" 99 install primary "$digest" "$boot"
 gf_vid1_publish_owner "$tmp/intent" "$tmp/owner" 99 "$digest" "$boot"
 [ ! -e "$tmp/intent" ]
 gf_vid1_owner_matches "$tmp/owner" 99 "$digest"
+# A durable owner from another boot is not current authority.
+gf_boot_id_current() { printf '%s\n' "$boot"; }
+gf_vid1_owner_current "$tmp/owner" 99 "$digest"
+gf_boot_id_current() { printf '%s\n' 01234567-89ab-cdef-0123-456789abcdee; }
+reject gf_vid1_owner_current "$tmp/owner" 99 "$digest"
+gf_boot_id_current() { printf '%s\n' "$boot"; }
 reject gf_vid1_owner_matches "$tmp/owner" 100 "$digest"
 reject gf_vid1_owner_matches "$tmp/owner" 99 "$(printf '%064d' 2)"
 gf_vid1_intent_record "$tmp/intent" 99 remove primary "$digest" "$boot"

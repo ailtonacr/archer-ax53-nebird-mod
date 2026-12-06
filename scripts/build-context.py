@@ -52,7 +52,7 @@ def metadata(context, archive, stock, key, image, number, timeout_receipt):
             "timeout_receipt_sha256": context["timeout_receipt_sha256"]}
 
 
-def verify_source(archive, workspace, number):
+def verify_source(archive, workspace, number, *, exact=False):
     # Git archives contain directories, regular files and symlinks only.
     # Do not follow archived symlinks or symlinked parents when checking bytes.
     workspace = workspace.resolve(strict=True)
@@ -94,6 +94,20 @@ def verify_source(archive, workspace, number):
                 raise ValueError(f"source member differs: {rel}")
     if not seen:
         raise ValueError("empty source archive")
+    if exact:
+        # Freshly extracted workspace: no injected/untracked files are
+        # permitted. Implicit archive parents are legal directories.
+        expected = set(seen)
+        for rel in seen:
+            expected.update(parent for parent in rel.parents if parent.parts)
+        def entries(directory):
+            for child in directory.iterdir():
+                rel = PurePosixPath(child.relative_to(workspace).as_posix())
+                if rel not in expected:
+                    raise ValueError(f"unexpected source member: {rel}")
+                if stat.S_ISDIR(child.lstat().st_mode):
+                    entries(child)
+        entries(workspace)
     build = workspace / "BUILD"
     if not stat.S_ISREG(build.lstat().st_mode) or build.read_text(encoding="ascii") != f"{number}\n":
         raise ValueError("build number file differs")

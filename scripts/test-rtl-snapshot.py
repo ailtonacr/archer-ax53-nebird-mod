@@ -127,6 +127,25 @@ class Snapshot(unittest.TestCase):
         for vid in (1,2,3,4,5,4094):
             self.assertNotEqual(classify(primary,vid).returncode,0)
 
+    def test_operational_dispatch_classifies_once_and_rejects_unknown(self):
+        source=(LIB/"gateway-failover/board-qualification").read_text()
+        funcs=source[source.index("layout_state() {"):source.index("control_matches() {")]
+        with tempfile.TemporaryDirectory() as tmp:
+            reader=Path(tmp)/"rtl-readback"
+            reader.write_text("#!/bin/sh\n[ \"$1:$2\" = classify:99 ] || exit 1\nprintf '%s\\n' call >> \"$LIB/calls\"\nprintf '%s\\n' \"$STATE\"\n")
+            reader.chmod(0o755)
+            for state, expected, ok in (("primary","primary fenced fallback",True),
+                                         ("fallback","primary fenced fallback",True),
+                                         ("vid1-tagged","unarmed",True),
+                                         ("wan-test","primary fallback",False),
+                                         ("unknown","primary fallback",False)):
+                calls=Path(tmp)/"calls"
+                if calls.exists(): calls.unlink()
+                cmd=f'LIB="$1"; GF_CONTROL_VID=99; export LIB STATE; STATE="$2"\n{funcs}\nlayout_matches {expected}'
+                r=subprocess.run(["sh","-c",cmd,"fixture",tmp,state],capture_output=True,text=True)
+                self.assertEqual(r.returncode==0,ok,r.stderr)
+                self.assertEqual(calls.read_text().splitlines(),["call"])
+
     def test_correlated_accept_register_response(self):
         with tempfile.TemporaryDirectory() as tmp:
             before, after = Path(tmp)/"before", Path(tmp)/"after"

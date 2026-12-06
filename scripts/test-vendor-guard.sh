@@ -74,6 +74,17 @@ touch "$GF_RUN_ROOT/gateway-failover.arm.pending"
 if ax53_vendor_callback l3 mock_callback invalid; then exit 1; fi
 rm "$GF_RUN_ROOT/gateway-failover.arm.pending"
 grep -qx stock "$tmp/callback"
+# Recovery itself must exclude newly entering vendor writers in both modes.
+for enabled in 0 1; do
+    printf 'enabled=%s\n' "$enabled" > "$m"
+    for kind in directory symlink; do
+        if [ "$kind" = directory ]; then mkdir "$GF_RUN_ROOT/ax53-lock-recovery.lock"
+        else ln -s "$tmp/missing" "$GF_RUN_ROOT/ax53-lock-recovery.lock"; fi
+        if ax53_vendor_allowed || ax53_vendor_vlan_allowed; then exit 1; fi
+        if [ "$kind" = directory ]; then rmdir "$GF_RUN_ROOT/ax53-lock-recovery.lock"
+        else rm "$GF_RUN_ROOT/ax53-lock-recovery.lock"; fi
+    done
+done
 # Broken maintenance locks and malformed ownership records remain blocked.
 lock="$GF_RUN_ROOT/test.lock"
 maint="$GF_RUN_ROOT/maintenance.lock"

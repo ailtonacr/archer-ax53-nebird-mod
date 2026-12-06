@@ -116,6 +116,14 @@ gf_vid1_owner_matches() {
     [ "$#" -eq 7 ] && [ "$1" = "$3" ] &&
         [ "$4" = install ] && [ "$5" = primary ] && [ "$2" = "$6" ]
 }
+# Ownership is durable, not proof of the current hardware generation.
+# Normal operational admission must reject a previous kernel boot.
+gf_vid1_owner_current() {
+    local boot
+    boot=$(gf_boot_id_current) || return 1
+    gf_vid1_owner_matches "$1" "$2" "$3" &&
+        [ "$(gf_vid1_intent_read "$1")" = "$2 install primary $3 $boot" ]
+}
 gf_vid1_publish_owner() {
     local pending="$1" owner="$2" v="$3" digest="$4" boot="$5"
     [ "$(gf_vid1_intent_read "$pending")" = "$v install primary $digest $boot" ] || return 1
@@ -135,8 +143,10 @@ gf_vid1_release_owner() {
     fi
     gf_vid1_intent_finish "$pending" "$v" remove stock "$digest" "$boot"
 }
-# Rebind a retained exact primary layout after a different kernel boot.
-# Caller has already verified primary under the maintenance freeze.
+# Rebind the installed VID1 ownership after a different kernel boot.
+# Caller has freshly verified the expected primary or retained fenced
+# fallback layout under the maintenance freeze; record means installed,
+# not a claim about current ASIC mode.
 gf_vid1_rebind_owner() (
     umask 077
     local pending="$1" owner="$2" v="$3" digest="$4" boot="$5" old tmp
