@@ -48,6 +48,8 @@ test-firmware:
 	$(PYTHON) scripts/test-rtl-vlan-inventory.py
 	$(PYTHON) scripts/test-build-gate.py
 	$(PYTHON) scripts/test-build-input-manifest.py
+	$(PYTHON) scripts/test-build-context.py
+	bash scripts/test-build-stamp.sh
 
 test-md5-fix: $(TARGET)
 	$(PYTHON) scripts/test-md5-fix.py $(TARGET)
@@ -67,6 +69,10 @@ firmware: check-build-gate test-md5-fix test-firmware
 		test "$(BUILD_WORKSPACE_CONFIRMED)" = 1 || { echo "Use a disposable private checkout; set BUILD_WORKSPACE_CONFIRMED=1 only after verifying it" >&2; exit 1; }; \
 		test -n "$$DEVSSH_AUTHORIZED_KEY_FILE" && test -f "$$DEVSSH_AUTHORIZED_KEY_FILE" || { echo "Operator public key required" >&2; exit 1; }; \
 		test ! -e "$(FIRMWARE_OUTPUT)" && test ! -L "$(FIRMWARE_OUTPUT)" || { echo "Refusing to replace an existing firmware image" >&2; exit 1; }; \
+		test -n "$BUILD_CONTEXT_FILE" && test -n "$BUILD_SOURCE_ARCHIVE" && test -n "$BUILD_TOOLCHAIN_IMAGE_ID" || { echo "Frozen build context, source archive and immutable toolchain ID required" >&2; exit 1; }; \
+		BUILD_METADATA="$(mktemp)"; \
+		trap "rm -f -- \"$BUILD_METADATA\"" EXIT; \
+		$(PYTHON) scripts/build-context.py verify --context "$BUILD_CONTEXT_FILE" --archive "$BUILD_SOURCE_ARCHIVE" --stock "$(STOCK)" --public-key "$DEVSSH_AUTHORIZED_KEY_FILE" --image-id "$BUILD_TOOLCHAIN_IMAGE_ID" --build-number "$BUILD_NO" --workspace . > "$BUILD_METADATA"; \
 		mkdir -p "$(dir $(FIRMWARE_OUTPUT))"; \
 		echo "=== Managed Switch Build $$BUILD_NO ==="; \
 		echo "=== [1/6] Unpacking stock firmware ==="; \
@@ -75,7 +81,7 @@ firmware: check-build-gate test-md5-fix test-firmware
 		echo "=== [2/6] Applying SSH + managed-switch modifications ==="; \
 		ROOTFS_DIR=rootfs bash apply-mods.sh 2>&1; \
 		echo "=== [3/6] Stamping build identity ==="; \
-		bash scripts/stamp-switch-build.sh stamp rootfs "$$BUILD_NO"; \
+		bash scripts/stamp-switch-build.sh stamp rootfs "$BUILD_NO" "$BUILD_METADATA"; \
 		STAMPED_VERSION="$$(sed -n "s/^soft_ver://p" rootfs/etc/partition_config/soft-version | head -n1)"; \
 		case "$$STAMPED_VERSION" in *"-switch mod Build $$BUILD_NO") : ;; *) echo "Error: unexpected stamped version: $$STAMPED_VERSION" >&2; exit 1;; esac; \
 		echo "=== [4/6] Verifying modified rootfs ==="; \
