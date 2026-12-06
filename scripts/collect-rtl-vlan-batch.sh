@@ -7,7 +7,13 @@ export PATH=/sbin:/usr/sbin:/bin:/usr/bin
 export LC_ALL=C
 umask 077
 [ "$#" -eq 2 ] || [ "$#" -eq 6 ] || [ "$#" -eq 7 ] || exit 2
-[ "$1" = --confirmed-local-lab ] || exit 2
+# The scoped collector is observational only; the production wrapper
+# obtains exclusive writer authority separately. Full audit stays lab-only.
+case "$1:$#:${3:-}" in
+    --confirmed-local-lab:*) ;;
+    --scoped-observation:7:--operational-layout) ;;
+    *) exit 2;;
+esac
 parser=$2
 [ -f "$parser" ] && [ ! -L "$parser" ] || exit 2
 full=0

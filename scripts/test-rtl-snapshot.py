@@ -146,6 +146,77 @@ class Snapshot(unittest.TestCase):
                 self.assertEqual(r.returncode==0,ok,r.stderr)
                 self.assertEqual(calls.read_text().splitlines(),["call"])
 
+    def test_reader_dispatch_uses_raw_observation_and_requires_owner(self):
+        # Private fixture only: neither real collector nor driver is run.
+        # The mock ownership executable exists exclusively in this test.
+        import shutil
+        source=LIB/"gateway-failover"
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            for name in ("rtl-readback","process-lock.sh"):
+                shutil.copy2(source/name,root/name)
+            shutil.copy2(PARSER,root/"rtl-snapshot.awk")
+            raw=snapshot().replace("port\t16\t2\t0\t1","port\t16\t1\t0\t1")
+            lines=raw.splitlines()
+            scoped="\n".join([lines[0],*[lines[v] for v in (1,2,3,4,5,99,4094)],*lines[4095:]])+"\n"
+            (root/"capture").write_text(scoped)
+            collector=root/"rtl-full-diagnostic"
+            collector.write_text('''#!/bin/sh
+[ "$#" -eq 7 ] && [ "$3" = --operational-layout ] && [ "$7" = 99 ] || exit 1
+case "$1:$6" in --confirmed-local-lab:10|--scoped-observation:7) ;; *) exit 1;; esac
+printf '%s\n' "$1" >> "$GF_LIB_ROOT/calls"
+cat "$GF_LIB_ROOT/capture"
+[ ! -e "$GF_LIB_ROOT/collector-fail" ]
+''')
+            collector.chmod(0o755)
+            env={**os.environ,"GF_LIB_ROOT":tmp,"GF_RUN_ROOT":tmp}
+            def invoke(*args, lock=True):
+                cmd='set -eu; . "$GF_LIB_ROOT/process-lock.sh"; '
+                if lock:
+                    cmd+="gf_lock_acquire \"$GF_RUN_ROOT/ax53-network.lock\" \"$GF_RUN_ROOT/maintenance\"; trap 'gf_lock_release \"$GF_RUN_ROOT/ax53-network.lock\"' EXIT; "
+                cmd+='sh "$GF_LIB_ROOT/rtl-readback" "$@"'
+                return subprocess.run(["sh","-c",cmd,"fixture",*args],env=env,text=True,capture_output=True)
+            r=invoke("classify","99")
+            self.assertNotEqual(r.returncode,0)
+            self.assertEqual(r.stdout,"")
+            self.assertFalse((root/"calls").exists())
+            r=invoke("observe","99","10","--confirmed-local-lab")
+            self.assertEqual((r.returncode,r.stdout),(0,"observed_state=primary\nscope=operational\nqualification=INCOMPLETE\n"),r.stderr)
+            owner=root/"rtl-ownership"
+            owner.write_text('''#!/bin/sh
+[ "$#" -eq 10 ] && [ "$1:$2" = with-readback:99 ] || exit 1
+[ ! -e "$GF_LIB_ROOT/owner-fail" ] || exit 1
+shift 2
+"$@"
+''')
+            owner.chmod(0o755)
+            r=invoke("classify","99",lock=False)
+            self.assertNotEqual(r.returncode,0)
+            self.assertEqual(r.stdout,"")
+            r=invoke("classify","99")
+            self.assertEqual((r.returncode,r.stdout),(0,"primary\n"),r.stderr)
+            self.assertEqual(invoke("primary","99").returncode,0)
+            self.assertNotEqual(invoke("fallback","99").returncode,0)
+            self.assertEqual((root/"calls").read_text().splitlines(),["--confirmed-local-lab"]+["--scoped-observation"]*3)
+            for failure in ("owner-fail","collector-fail"):
+                (root/failure).touch()
+                r=invoke("classify","99")
+                self.assertNotEqual(r.returncode,0)
+                self.assertEqual(r.stdout,"")
+                (root/failure).unlink()
+            for bad in ("primary\n",scoped.replace("3\t0\t0\n",""),raw):
+                (root/"capture").write_text(bad)
+                r=invoke("classify","99")
+                self.assertNotEqual(r.returncode,0)
+                self.assertEqual(r.stdout,"")
+            owner.unlink()
+            owner.symlink_to(collector)
+            r=invoke("classify","99")
+            self.assertNotEqual(r.returncode,0)
+            self.assertEqual(r.stdout,"")
+            for vid in ("1","5","4094","099","x"):
+                self.assertNotEqual(invoke("classify",vid).returncode,0)
+
     def test_correlated_accept_register_response(self):
         with tempfile.TemporaryDirectory() as tmp:
             before, after = Path(tmp)/"before", Path(tmp)/"after"

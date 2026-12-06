@@ -30,7 +30,7 @@ printf 'enabled\n' > "$data/wan-led.conf"
 rm "$data/wan-led.conf"
 [ "$(gf_commission_digest "$data" "$lib" "$stock")" = "$token" ]
 
-for path in "$lib/offload-policy.sh" "$lib/transaction-profile.sh" "$stock/usr/bin/timeout" "$stock/etc/hotplug.d/iface/99-set_vlanid" "$stock/usr/share/licenses/ax53-timeout/receipt.json"; do
+for path in "$lib/rtl-ownership" "$lib/offload-policy.sh" "$lib/transaction-profile.sh" "$stock/usr/bin/timeout" "$stock/etc/hotplug.d/iface/99-set_vlanid" "$stock/usr/share/licenses/ax53-timeout/receipt.json"; do
     cp "$path" "$tmp/saved"
     printf 'changed\n' >> "$path"
     [ "$(gf_commission_digest "$data" "$lib" "$stock")" != "$token" ]

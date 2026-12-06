@@ -827,12 +827,10 @@ case "${1:-}" in
         if [ "$diagnostic_verb" = diagnose-full-layout ]; then
             /usr/bin/timeout -k 2 "$budget" "$LIB/rtl-full-diagnostic" --confirmed-local-lab "$LIB/rtl-vlan-batch.awk" --full-layout /usr/lib/managed-switch/rtl-log.awk "$LIB/rtl-snapshot.awk" "$budget"
         else
-            # Never feed this result into the production reader. A temporal
-            # diagnostic is not authority even when the state is recognized.
-            set -o pipefail || die "pipefail required"
-            state=$(/usr/bin/timeout -k 2 "$budget" "$LIB/rtl-full-diagnostic" --confirmed-local-lab "$LIB/rtl-vlan-batch.awk" --operational-layout /usr/lib/managed-switch/rtl-log.awk "$LIB/rtl-snapshot.awk" "$budget" "$control" |
-                awk -v scope=operational -v classify=1 -v control="$control" -f "$LIB/rtl-snapshot.awk") || die "unrecognized or incomplete operational observation"
-            printf 'observed_state=%s\nscope=operational\nqualification=INCOMPLETE\n' "$state"
+            # Same acquisition/classification implementation, explicitly
+            # non-authoritative diagnostic output.
+            /usr/bin/timeout -k 2 "$budget" "$LIB/rtl-readback" observe "$control" "$budget" --confirmed-local-lab ||
+                die "unrecognized or incomplete operational observation"
         fi
         ;;
     diagnose-rtl)

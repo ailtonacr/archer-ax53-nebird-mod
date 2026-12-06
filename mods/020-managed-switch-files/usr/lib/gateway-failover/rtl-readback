@@ -1,9 +1,59 @@
 #!/bin/sh
-# Operational contract: the seven configured/reserved VIDs, all seven
-# ports including PVID priority, and complete ingress/accept words.
-# Full inventory belongs to commissioning, cold-boot audit and explicit
-# investigation, not the watchdog. Scoped observations do NOT establish
-# ownership of omitted VIDs; no verified exclusive writer backend exists.
-# Until the independent ownership/physical gates are met, fail closed.
-echo "rtl-readback: production qualification unavailable: exclusive switch ownership and scoped ingress proof required" >&2
-exit 1
+# One scoped readback implementation shared by diagnostics and the board
+# adapter. A real ownership backend must hold/prove exclusive writer
+# ownership across the entire acquisition, not just return a success flag.
+set -eu
+export LC_ALL=C
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+LIB="${GF_LIB_ROOT:-/usr/lib/gateway-failover}"
+PORT_PARSER=/usr/lib/managed-switch/rtl-log.awk
+fail() { echo "rtl-readback: $*" >&2; exit 1; }
+valid_control() {
+    case "$1" in ''|0*|*[!0-9]*) return 1;; esac
+    [ "${#1}" -le 4 ] && [ "$1" -ge 6 ] && [ "$1" -le 4093 ]
+}
+valid_budget() {
+    case "$1" in ''|0*|*[!0-9]*) return 1;; esac
+    [ "${#1}" -le 2 ] && [ "$1" -le 10 ]
+}
+classify_raw() {
+    awk -v scope=operational -v classify=1 -v control="$control" -f "$LIB/rtl-snapshot.awk"
+}
+[ "$#" -ge 2 ] || fail "mode and control VID required"
+mode=$1 control=$2
+valid_control "$control" || fail "invalid control VID"
+case "$mode" in
+    observe)
+        [ "$#" -eq 4 ] && [ "$4" = --confirmed-local-lab ] && valid_budget "$3" ||
+            fail "observation requires a local lab and 1..10 second budget"
+        budget=$3
+        # Caller (CLI) holds network lock and freeze, with an external timeout.
+        raw=$("$LIB/rtl-full-diagnostic" --confirmed-local-lab "$LIB/rtl-vlan-batch.awk" --operational-layout "$PORT_PARSER" "$LIB/rtl-snapshot.awk" "$budget" "$control") ||
+            fail "scoped observation failed"
+        state=$(printf '%s\n' "$raw" | classify_raw) || fail "invalid scoped observation"
+        printf 'observed_state=%s\nscope=operational\nqualification=INCOMPLETE\n' "$state"
+        ;;
+    classify|stock|vid1-cleared|vid1-tagged|unarmed|primary|wan-fenced|lan-fenced|fenced|fallback|wan-test|wan-test-pvid)
+        [ "$#" -eq 2 ] || fail "unexpected readback arguments"
+        # A12 is deliberately not emulated by a receipt, lease or marker.
+        # Only a separately qualified executable backend may run the
+        # fixed collector while maintaining the live ownership invariant.
+        owner="$LIB/rtl-ownership"
+        [ -f "$owner" ] && [ ! -L "$owner" ] && [ -x "$owner" ] ||
+            fail "exclusive switch ownership backend unavailable"
+        . "$LIB/process-lock.sh"
+        gf_lock_owned_by_ancestor "${GF_RUN_ROOT:-/var/run}/ax53-network.lock" ||
+            fail "network ownership lock required"
+        # Outer board-adapter deadline owns process-group termination.
+        # Backend must return only the raw capture, never a state/token.
+        raw=$("$owner" with-readback "$control" "$LIB/rtl-full-diagnostic" --scoped-observation "$LIB/rtl-vlan-batch.awk" --operational-layout "$PORT_PARSER" "$LIB/rtl-snapshot.awk" 7 "$control") ||
+            fail "exclusive scoped readback rejected"
+        state=$(printf '%s\n' "$raw" | classify_raw) || fail "invalid scoped readback"
+        case "$mode" in
+            classify) printf '%s\n' "$state";;
+            unarmed) [ "$state" = vid1-tagged ];;
+            *) [ "$state" = "$mode" ];;
+        esac
+        ;;
+    *) fail "unknown readback mode";;
+esac
