@@ -76,7 +76,7 @@ case "$1" in
  verify-isolated) [ -f "$GF_DATA_ROOT/isolated" ];;
  recover-primary) [ -f "$GF_DATA_ROOT/isolated" ] && : > "$GF_DATA_ROOT/recovered-primary";;
  commission-token) printf "%064d\n" 0;;
- probe-primary) cat "$GF_DATA_ROOT/probe";;
+ probe-primary) printf "probe\n" >> "$GF_DATA_ROOT/probe-calls"; cat "$GF_DATA_ROOT/probe";;
  *) exit 1;;
 esac
 EOF
@@ -132,6 +132,55 @@ grep -qx stable:NORMAL "$GF_DATA_ROOT/gateway-failover/journal"
 sh "$CLI" authorize-auto --validated-local-lab
 sh "$CLI" set-auto
 sh "$CLI" status | grep -qx 'commissioned=yes'
+# Only fixture copies of the LED renderer/daemon identity are substituted.
+# The real policy runner must reuse exactly one qualified probe.
+cat >> "$GF_LIB_ROOT/wan-led-bridge.sh" <<'EOF'
+gf_led_daemon_uses_shim() { return 0; }
+EOF
+cat > "$GF_LIB_ROOT/led-shim/ledcli" <<'EOF'
+#!/bin/sh
+[ "$1" = --refresh ] || exit 1
+printf 'render\n' >> "$GF_DATA_ROOT/led-calls"
+[ ! -e "$GF_DATA_ROOT/led-fail" ]
+EOF
+chmod +x "$GF_LIB_ROOT/led-shim/ledcli"
+printf 'enabled\n' > "$GF_DATA_ROOT/gateway-failover/wan-led.conf"
+sh "$CLI" request-monitor auto
+led_state="$GF_RUN_ROOT/ax53-wan-led.state"
+: > "$GF_DATA_ROOT/probe-calls"
+echo healthy > "$GF_DATA_ROOT/probe"
+advance; sh "$CLI" tick-auto supervised
+grep -q ' stable:NORMAL [0-9]* green$' "$led_state"
+[ "$(wc -l < "$GF_DATA_ROOT/probe-calls")" -eq 1 ]
+[ "$(wc -l < "$GF_DATA_ROOT/led-calls")" -eq 1 ]
+echo upstream-down > "$GF_DATA_ROOT/probe"
+advance; sh "$CLI" tick-auto supervised
+grep -q ' orange$' "$led_state"
+echo unknown > "$GF_DATA_ROOT/probe"
+advance; sh "$CLI" tick-auto supervised
+[ ! -e "$led_state" ]
+[ "$(wc -l < "$GF_DATA_ROOT/led-calls")" -eq 2 ]
+echo healthy > "$GF_DATA_ROOT/probe"
+touch "$GF_DATA_ROOT/led-fail"
+advance; sh "$CLI" tick-auto supervised
+[ ! -e "$led_state" ]
+grep -q '^NORMAL 0 healthy none ' "$GF_RUN_ROOT/gateway-failover.state"
+rm "$GF_DATA_ROOT/led-fail"
+sh "$CLI" manual-takeover --confirmed-local-lab
+echo ready > "$GF_DATA_ROOT/probe"
+advance; sh "$CLI" tick-auto supervised
+[ ! -e "$led_state" ]
+[ "$(wc -l < "$GF_DATA_ROOT/led-calls")" -eq 3 ]
+# Return to the original test baseline through the real recovery policy.
+for n in $(seq 1 25); do tick; done
+sh "$CLI" manual-return
+echo healthy > "$GF_DATA_ROOT/probe"
+advance; sh "$CLI" tick-auto supervised
+[ -e "$led_state" ]
+sh "$CLI" stop-monitor
+[ ! -e "$led_state" ]
+rm "$GF_DATA_ROOT/gateway-failover/wan-led.conf"
+sh "$CLI" set-auto-return 0
 echo down > "$GF_DATA_ROOT/probe"
 if sh "$CLI" manual-return; then echo "FAIL premature manual return" >&2; exit 1; fi
 tick

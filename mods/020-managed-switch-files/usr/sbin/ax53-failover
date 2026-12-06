@@ -103,7 +103,7 @@ auto_allowed() {
 save_policy() {
     atomic "$CONF" "$(printf 'mode=%s\ninterval=%s\nfail_samples=%s\nrecovery_samples=%s\nauto_return=%s' "$mode" "$interval" "$fail_samples" "$recovery_samples" "$auto_return")"
     sync
-    rm -f "$STATE"
+    rm -f "$STATE" "$RUN/ax53-wan-led.state"
     case "$mode" in disabled|lab) rm -f "$MONITOR_REQUEST";; esac
 }
 writers_quiescent() {
@@ -145,6 +145,7 @@ reset_samples() {
     count=0 last=0 since=0 probe=unknown action=none
 }
 block() {
+    rm -f "$RUN/ax53-wan-led.state" || :
     phase=ERROR; reset_samples; action=blocked; save_state
     die "$*"
 }
@@ -253,7 +254,25 @@ reconcile() {
         *) phase=$physical; reset_samples;;
     esac
 }
+# Reuse the already qualified primary sample; never run a second WAN probe
+# in the watchdog. The fallback peer sample is readiness, not WAN health.
+# LED errors are deliberately separate from the saved network decision.
+publish_primary_led_sample() {
+    local color boot journal
+    gf_led_bridge_enabled "$DATA/gateway-failover/wan-led.conf" || return 0
+    [ "$(cat "$MONITOR_REQUEST" 2>/dev/null)" = auto ] || return 0
+    gf_journal_is "$JOURNAL" stable:NORMAL || return 0
+    color=$(fo_wan_indicator primary "$1") || return 0
+    case "$color" in green|orange) ;; *) return 0;; esac
+    gf_led_daemon_uses_shim || return 0
+    boot=$(gf_boot_id_current) || return 0
+    journal=$(gf_journal_read "$JOURNAL") || return 0
+    gf_led_publish "$RUN/ax53-wan-led.state" "$boot" "$journal" "$2" "$color" || return 1
+    # Renderer is best-effort and independently bounded.
+    timeout -k 1 1 "$LIB/led-shim/ledcli" --refresh || return 1
+}
 tick() {
+    local tick_source="${2:-}"
     acquire
     read_conf
     if [ -n "${1:-}" ] && [ "$mode" != "$1" ]; then return 0; fi
@@ -275,6 +294,11 @@ tick() {
         [ -f "$DATA/managed-switch/config" ] &&
             grep -Eq '^enabled=(1|"1")$' "$DATA/managed-switch/config" ||
             die "observation requires managed profile"
+    fi
+    # Drop previous primary indication before live reconciliation. Failed
+    # preflight or a hung sample must not preserve an old observation.
+    if [ "$mode" = auto ] && gf_journal_is "$JOURNAL" stable:NORMAL; then
+        rm -f "$RUN/ax53-wan-led.state" || :
     fi
     reconcile
     now=$(monotonic_now)
@@ -306,7 +330,14 @@ tick() {
     esac
     save_state
     if [ "$mode" = auto ]; then
-        case "$action" in takeover|return) transition "$action";; esac
+        case "$action" in
+            takeover|return) transition "$action";;
+            none)
+                if [ "$tick_source" = supervised ]; then
+                    publish_primary_led_sample "$probe" "$last" ||
+                        { rm -f "$RUN/ax53-wan-led.state" || :; logger -t ax53-failover "WAN LED refresh failed" 2>/dev/null || :; }
+                fi;;
+        esac
     fi
 }
 monitor_active() {
@@ -454,7 +485,7 @@ case "${1:-}" in
         boot=$(gf_boot_id_current) || exit 0
         journal=$(gf_journal_read "$JOURNAL") || exit 0
         gf_led_publish "$RUN/ax53-wan-led.state" "$boot" "$journal" "$(monotonic_now)" "$result" || exit 1
-        "$LIB/led-shim/ledcli" --refresh
+        timeout -k 1 1 "$LIB/led-shim/ledcli" --refresh || { rm -f "$RUN/ax53-wan-led.state" || :; exit 1; }
         ;;
     offload-boot-policy)
         acquire
@@ -653,7 +684,7 @@ case "${1:-}" in
         # Only policy/volatile state; no L2/L3 mutation and no auto activation.
         atomic "$CONF" "$(printf 'mode=%s\ninterval=%s\nfail_samples=%s\nrecovery_samples=%s\nauto_return=%s' "$mode" "$interval" "$fail_samples" "$recovery_samples" "$auto_return")"
         sync
-        rm -f "$STATE"
+        rm -f "$STATE" "$RUN/ax53-wan-led.state"
         if [ "$mode" = disabled ]; then rm -f "$MONITOR_REQUEST"; fi
         ;;
     status)
@@ -671,6 +702,7 @@ case "${1:-}" in
             reconcile-normal) phase=NORMAL; verification=verify-return;;
             reconcile-fallback) phase=FAILOVER; verification=verify-takeover;;
         esac
+        rm -f "$RUN/ax53-wan-led.state" || die "cannot invalidate WAN observation"
         # Readback-only reconciliation; never replay a half-complete transition.
         bounded_adapter 15 "$verification" || die "physical reconciliation failed"
         policy="$mode:$interval:$fail_samples:$recovery_samples:$auto_return"
@@ -803,7 +835,7 @@ case "${1:-}" in
         ;;
     stop-monitor)
         acquire
-        rm -f "$MONITOR_REQUEST" || die "cannot stop monitor"
+        rm -f "$MONITOR_REQUEST" "$RUN/ax53-wan-led.state" || die "cannot stop monitor"
         # No signal to the tick process: acquire above ensures no mutation
         # is running. The supervisor will see the missing request.
         ;;
