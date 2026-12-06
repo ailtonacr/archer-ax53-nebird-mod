@@ -1,0 +1,49 @@
+#!/bin/bash
+set -euo pipefail
+root=$(cd "$(dirname "$0")/.." && pwd)
+. "$root/mods/020-managed-switch-files/usr/lib/gateway-failover/health-auth.sh"
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+umask 077
+key="$tmp/key"
+fixture=000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f
+printf '%s\n' "$fixture" > "$key"
+gf_hmac_selftest
+expected=a14355ea35517f700449d671620036445c207ef92e83a7ab9514f388287b935c
+[ "$(gf_hmac "$key" 'GF1 selftest')" = "$expected" ]
+printf '%s' "$fixture" > "$key"
+[ "$(gf_hmac "$key" 'GF1 selftest')" = "$expected" ]
+for suffix in '\n\n' '\nextra\n' '\000'; do
+    printf '%s' "$fixture" > "$key"
+    printf '%b' "$suffix" >> "$key"
+    if gf_health_key_ok "$key"; then exit 1; fi
+done
+printf '%s\n' "$fixture" > "$key"
+chmod 0644 "$key"
+if gf_health_key_ok "$key"; then exit 1; fi
+chmod 0600 "$key"
+ln -s "$key" "$tmp/link"
+if gf_health_key_ok "$tmp/link"; then exit 1; fi
+# Simulate producer failures while leaving the final sha256sum functional.
+(
+    gf_hmac_pad() { printf partial; return 1; }
+    if result=$(gf_hmac "$key" 'GF1 selftest'); then exit 1; fi
+    [ -z "$result" ]
+)
+(
+    gf_hex_bytes() { printf partial; return 1; }
+    if result=$(gf_hmac "$key" 'GF1 selftest'); then exit 1; fi
+    [ -z "$result" ]
+)
+(
+    sha256sum() { printf '%064d  -\n' 0; return 1; }
+    if result=$(gf_hmac "$key" 'GF1 selftest'); then exit 1; fi
+    [ -z "$result" ]
+)
+# A single validated key snapshot feeds both hash pads. Do not reread it.
+(
+    gf_health_key_read() { printf '%s\n' "$fixture"; rm -f "$1"; }
+    [ "$(gf_hmac "$key" 'GF1 selftest')" = "$expected" ]
+    [ ! -e "$key" ]
+)
+echo 'OK: HMAC known vector, malformed inputs, producer failures and one validated key snapshot'
