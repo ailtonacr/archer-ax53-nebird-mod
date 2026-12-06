@@ -1,4 +1,4 @@
-#!/bin/sh
+#!/bin/bash
 set -eu
 ROOT=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
 LIB="$ROOT/mods/020-managed-switch-files/usr/lib/gateway-failover"
