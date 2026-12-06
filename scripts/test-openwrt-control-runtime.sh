@@ -1,0 +1,60 @@
+#!/bin/sh
+# No real UCI, interface, firewall or packet mutation. All state is simulated.
+set -eu
+ROOT=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
+. "$ROOT/openwrt/gateway-failover/control-runtime.sh"
+GF_CONTROL_IP=192.168.250.1 GF_PEER_IP=192.168.250.2 GF_CONTROL_VID=99
+DEV=eth3 CONTROL_ROUTE=direct CONTROL_ADDR=good CONTROL_LINK=good V6=link
+WAN_ADDR=good WAN_ROUTE=good PING=good FORWARD=1 FW=1 WAN_DEV=eth0
+uci() {
+    case "$*" in
+        '-q get network.ax53_control.device') echo "$DEV";;
+        '-q get network.wan.device') echo "$WAN_DEV";;
+        '-q get network.wan.proto') echo dhcp;;
+        *) return 1;;
+    esac
+}
+ip() {
+    case "$*" in
+        "-d link show dev $DEV")
+            if [ "$CONTROL_LINK" = master ]; then echo "$DEV: master br-lan"; return; fi
+            if [ "$DEV" = ax53ctrl ] || [ "$CONTROL_LINK" = doubletag ]; then echo 'vlan protocol 802.1Q id 99'; else echo 'link/ether'; fi;;
+        "-4 addr show dev $DEV")
+            echo "inet $GF_PEER_IP/30 scope global $DEV"
+            [ "$CONTROL_ADDR" = good ] || echo "inet 192.168.250.3/30 scope global $DEV";;
+        "-6 addr show dev $DEV")
+            if [ "$V6" = link ]; then echo 'inet6 fe80::1/64 scope link'; else echo 'inet6 fd00::1/64 scope global'; fi;;
+        "-4 route get $GF_CONTROL_IP from $GF_PEER_IP")
+            if [ "$CONTROL_ROUTE" = direct ]; then echo "$GF_CONTROL_IP dev $DEV"; else echo "$GF_CONTROL_IP via 172.24.0.1 dev br-lan"; fi;;
+        '-4 addr show dev br-lan') echo 'inet 172.24.0.1/24 scope global br-lan';;
+        'link show dev eth0') echo 'eth0: UP';;
+        '-4 addr show dev eth0')
+            case "$WAN_ADDR" in good) echo 'inet 192.168.0.3/24 scope global eth0';; wrong) echo 'inet 192.168.0.6/24 scope global eth0';; empty) :;; esac;;
+        '-4 route show default')
+            case "$WAN_ROUTE" in good) echo 'default via 192.168.0.1 dev eth0';; wrong) echo 'default via 192.168.0.2 dev eth0';; empty) :;; esac;;
+        *) return 99;;
+    esac
+}
+gf_owrt_forwarding() { echo "$FORWARD"; }
+gf_owrt_firewall_present() { [ "$FW" = 1 ]; }
+ping() { case "$PING" in good) return 0;; down) return 1;; error) return 2;; esac; }
+gf_owrt_control_ready
+DEV=ax53ctrl; gf_owrt_control_ready
+DEV=eth0; if gf_owrt_control_ready; then exit 1; fi
+DEV=eth3
+CONTROL_ROUTE=via; if gf_owrt_control_ready; then exit 1; fi; CONTROL_ROUTE=direct
+CONTROL_ADDR=bad; if gf_owrt_control_ready; then exit 1; fi; CONTROL_ADDR=good
+CONTROL_LINK=master; if gf_owrt_control_ready; then exit 1; fi
+CONTROL_LINK=doubletag; if gf_owrt_control_ready; then exit 1; fi; CONTROL_LINK=good
+V6=global; if gf_owrt_control_ready; then exit 1; fi; V6=link
+[ "$(gf_owrt_primary_state)" = healthy ]
+WAN_ADDR=empty; [ "$(gf_owrt_primary_state)" = ready ]
+WAN_ADDR=wrong; [ "$(gf_owrt_primary_state)" = not-ready ]; WAN_ADDR=good
+WAN_ROUTE=empty; [ "$(gf_owrt_primary_state)" = ready ]
+WAN_ROUTE=wrong; [ "$(gf_owrt_primary_state)" = not-ready ]; WAN_ROUTE=good
+PING=down; [ "$(gf_owrt_primary_state)" = upstream-down ]
+PING=error; [ "$(gf_owrt_primary_state)" = not-ready ]; PING=good
+FORWARD=0; [ "$(gf_owrt_primary_state)" = not-ready ]; FORWARD=1
+FW=0; [ "$(gf_owrt_primary_state)" = not-ready ]; FW=1
+WAN_DEV=eth1; [ "$(gf_owrt_primary_state)" = not-ready ]
+echo 'OK: OpenWrt access/trunk control link and fenced DHCP readiness, strict WAN health'

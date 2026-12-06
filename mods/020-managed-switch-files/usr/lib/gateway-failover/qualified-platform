@@ -11,6 +11,7 @@ DRIVER=/proc/driver/rtl8367s
 . "$LIB/layout.sh"
 . "$LIB/rtl8367s.sh"
 . "$LIB/platform-l3.sh"
+. "$LIB/primary-probe.sh"
 . "$LIB/control-profile.sh"
 . "$LIB/control-contract.sh"
 . "$LIB/process-lock.sh"
@@ -36,11 +37,19 @@ preflight() {
     # Require proof of the configured control link and current services.
     "$QUAL" verify-control "$control" || return 1
 }
-rtl_write() {
-    node=$1; shift
+rtl_write() (
+    local node="$1" native_lock="$RUN/switch-set.lock"
+    shift
     case "$node" in vlan|port) ;; *) return 1;; esac
+    gf_lock_owned_by_ancestor "$RUN/ax53-network.lock" || return 1
+    [ -f "$native_lock" ] && [ ! -L "$native_lock" ] || return 1
+    [ -e "$DRIVER/$node" ] && [ -w "$DRIVER/$node" ] || return 1
+    exec 9<>"$native_lock"
+    flock -n -x 9 || return 1
+    # Same serialization primitive as stock. Never hold this descriptor
+    # across rtl_verify (the independent reader acquires its own lock).
     printf '%s\n' "$*" > "$DRIVER/$node"
-}
+)
 rtl_verify() {
     "$QUAL" verify-layout "$1" "$2"
 }
@@ -76,7 +85,7 @@ snapshot_profile() {
     gf_lock_owned_by_ancestor "$RUN/ax53-network.lock" || return 1
     grep -qx 'pending:takeover' "$DATA/journal" || return 1
     rules=$(gf_rules_read) && gf_policy_precedence "$rules" || return 1
-    rtl_verify primary "$control" && gf_l3_off &&
+    rtl_verify primary "$control" && gf_l3_off && gf_probe_verify &&
         "$QUAL" verify-native-services-off && "$QUAL" verify-l3-off || return 1
     # All three inputs must match the exact pre-takeover configuration.
     cp "$DATA/platform.conf" "$DATA/transaction.profile.tmp.$$" &&
@@ -109,7 +118,7 @@ case "${1:-}" in
 esac
 preflight || fail "unqualified board"
 case "$1" in
-    primary-layout) rtl_verify primary "$control";;
+    primary-layout) rtl_verify primary "$control" && gf_probe_verify;;
     snapshot-profile) snapshot_profile;;
     verify-isolated-layout) rtl_verify fenced "$control";;
     verify-fenced)
@@ -141,19 +150,19 @@ case "$1" in
             rtl_verify fenced "$control" || rtl_verify fallback "$control"
         fi;;
     verify-local-gateway)
-        profile_matches && rtl_verify fallback "$control" && gf_l3_verify && "$QUAL" verify-native-services-off && "$QUAL" verify-l3-fallback;;
+        profile_matches && rtl_verify fallback "$control" && gf_probe_available && gf_l3_verify && "$QUAL" verify-native-services-off && "$QUAL" verify-l3-fallback;;
     fence-primary) require_intent takeover "$1" && rtl_fence "$control";;
     enable-local-wan)
         require_intent takeover "$1" && gf_l3_addresses_services_off && gf_firewall_verify &&
             rtl_enable_local_wan "$control";;
     prepare-firewall)
         require_intent takeover "$1" && gf_l3_off && gf_l3_prepare_firewall && gf_firewall_verify;;
-    claim-gateway) require_intent takeover "$1" && gf_l3_claim;;
+    claim-gateway) require_intent takeover "$1" && gf_probe_remove && gf_l3_claim;;
     start-routing) require_intent takeover "$1" && gf_l3_start_routing;;
     start-dns-dhcp) require_intent takeover "$1" && gf_l3_start_dns;;
     stop-dns-dhcp) require_intent return "$1" && "$QUAL" verify-recovery-ownership "$DATA/transaction.profile" && gf_l3_stop_dns;;
     stop-routing) require_intent return "$1" && "$QUAL" verify-recovery-ownership "$DATA/transaction.profile" && gf_l3_stop_routing;;
-    release-gateway) require_intent return "$1" && "$QUAL" verify-recovery-ownership "$DATA/transaction.profile" && gf_l3_release;;
+    release-gateway) require_intent return "$1" && "$QUAL" verify-recovery-ownership "$DATA/transaction.profile" && gf_l3_release && gf_probe_restore;;
     disable-local-wan)
         require_intent return "$1" &&
             "$QUAL" verify-recovery-ownership "$DATA/transaction.profile" &&
@@ -165,10 +174,10 @@ case "$1" in
             rtl_enable_local_wan "$control";;
     restore-firewall)
         require_intent return "$1" && gf_l3_off && gf_l3_prepare_firewall && gf_firewall_verify;;
-    restore-gateway) require_intent return "$1" && gf_l3_claim;;
+    restore-gateway) require_intent return "$1" && gf_probe_remove && gf_l3_claim;;
     restore-routing) require_intent return "$1" && gf_l3_start_routing;;
     restore-dns-dhcp) require_intent return "$1" && gf_l3_start_dns;;
-    recover-l3) require_recovery "$1" && rtl_verify fenced "$control" && gf_l3_recover;;
+    recover-l3) require_recovery "$1" && rtl_verify fenced "$control" && gf_l3_recover && gf_probe_restore;;
     recover-local-wan)
         require_recovery "$1" || exit 1
         if rtl_verify fenced "$control"; then exit 0; fi
@@ -176,6 +185,6 @@ case "$1" in
     reconnect-primary)
         require_intent return "$1" && gf_l3_off &&
             "$QUAL" verify-native-services-off && "$QUAL" verify-l3-off &&
-            "$QUAL" verify-primary-wan && rtl_reconnect "$control";;
+            gf_probe_verify && "$QUAL" verify-primary-wan && rtl_reconnect "$control";;
     *) fail "unknown platform operation";;
 esac

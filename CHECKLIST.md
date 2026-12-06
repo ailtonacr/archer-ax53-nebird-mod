@@ -1,0 +1,83 @@
+# AX53 — Checklist de implementação e homologação do failover
+
+Atualizado: 2026-12-05. Branch: `feat/managed-switch-router-on-a-stick`. Base: `1e7eba1706c1fbeffe901719fed996749b2251fb`, com alterações locais ainda não commitadas. Produção: Build 2. Último candidato histórico: Build 5, não instalado.
+
+## Regras obrigatórias
+
+Somente três status: **Pendente**, **Parcial**, **Concluído**. Parcial significa implementação em andamento, inclusive quando existe código mas falta a validação exigida na própria linha. Concluído requer evidência do critério de aceite; testes mock não equivalem a testes físicos. Atualizar este arquivo ao concluir cada item, preservar IDs estáveis, registrar evidência e próximo passo. Não inventar percentuais ou marcar tarefas por estimativa.
+
+**PROIBIDO gerar novo firmware enquanto houver qualquer item da seção A ou B em Pendente ou Parcial.** Testes unitários, sintaxe, análise estática, emulação e preparação isolada de dependências são permitidos; não executar `make firmware`, repack ou build intermediário de firmware. A seção C é o build final, e D é a homologação que depende da imagem final: não criar dependência circular nem tratar a imagem como pronta para produção antes de D. Se D revelar defeito de implementação, reabrir o item correspondente em A/B, corrigir e revalidar todos os gates antes de outro build. Não fazer flash sem recuperação local independente comprovada. Não criar tags nem GitHub Actions. Não registrar segredos.
+
+Fonte canônica da infraestrutura: Obsidian `Infraestrutura/Homelab/`; este checklist é o tracker de engenharia do repositório, não substitui as notas de arquitetura/recuperação.
+
+## A — Implementação e evidências técnicas antes do build
+
+| ID | Status | Trabalho | Evidência atual / critério para concluir |
+| --- | --- | --- | --- |
+| A01 | Concluído | Recuperar ambiente, branch, fontes e toolchain de firmware | Branch e HEAD verificados; stock/GPL e toolchain Docker existentes; builds históricos 4/5 RC0. |
+| A02 | Concluído | Acesso SSH administrativo e transferência | Proxy → Ubuntu 172.24.0.113 → AX53 172.24.0.2:2222; identidade verificada, login root por chave e upload via stdin com SHA256 idêntico. Runbook Obsidian. |
+| A03 | Concluído | Mapear topologia e funções WAN/LAN | WAN VID4094, LAN VID2, trunk LAN1; OpenWrt VM103 gateway; AX53 L2. |
+| A04 | Concluído | Mapear portas e registradores no SDK | Lógicos 0–4→físicos 0–4, 16→6,17→7; 0x07a9 ingress, 0x07aa accept, 0x0700 PVID index, 0x0851 priority; valores ptype 0/1/2. |
+| A05 | Concluído | Inventário completo de VLANs no hardware | 4094/4094 VIDs, 4091 vazios; VID1 0x3001f/0x3001f, VID2 0x1001e/0x1c, VID4094 0x3/0x1; RC0, TSV e JSON preservados. |
+| A06 | Concluído | Getters stock de VLAN/PVID/ptype e ingress bruto | Driver hash confirmado, lock nativo, comandos get sem newline, dmesg; ingress 0xdf observado repetidamente. |
+| A07 | Parcial | Confirmar mapa efetivo do driver Linux e registrador accept-frame | SDK conhecido; leitura cruzada 0x07aa e inspeção do módulo bloqueadas. Concluir com evidência correlacionada real, sem supor mapeamento. |
+| A08 | Concluído | Automatizar inventário físico completo | Coletor final executado no AX53 real; RC0, 4094 VIDs, TSV byte a byte idêntico à captura anterior; evidência ax53-vlan-revalidation.CpNbtk. Varredura temporal, não autoridade para transição. |
+| A09 | Concluído | Diagnóstico ASIC na CLI, Lua e SPA | Port17, ingress raw, validação de respostas, hash/trava/amostras; parser/Lua/UI testes offline e empacotamento Build4/5 verificados. Este item cobre implementação diagnóstica, não homologação do firmware. |
+| A10 | Parcial | Leitura de produção rápida e autoritativa | Contrato sintético exige porta17, sem membership, control VID3–4093; swconfig real é QCA MP interno, não RTL8367S. Gate runtime fail-closed: falta leitura autoritativa dentro do deadline e exclusão de writers. |
+| A11 | Parcial | Isolamento VLAN1 e política de tagged/untagged | Associação WAN/access comprovada, vazamento não comprovado. Definir política segura, comprovar dependências stock e teste de tráfego em bancada, implementar correção com rollback. |
+| A12 | Parcial | Exclusão de escritores stock e concorrência | Guards para shortcut-fe, 08-switch_lut, 99-set_vlanid e iptv_arch; writes qualificados exigem ancestral com lock e flock nativo. Fixtures passaram; falta excluir filhos assíncronos e binários e provar comportamento em hotplug/reboot. |
+| A13 | Parcial | Compatibilidade runtime de ferramentas | QEMU confirmou BusyBox 1.19.4, wget sem -T, head -c, pipefail, arping -U/-I/-c, iproute2 3.3.0 e dnsmasq 2.83. Corrigidos hexdump e wget; falta timeout, testes reais dos demais contratos. |
+| A14 | Pendente | Dependência timeout ARM | Tentativa de cross-build GNU bloqueada. Fornecer binário/solução robusta compatível com TERM/KILL, grupo de processos, limites e descendentes; testar ARM, empacotar e documentar origem/licença/hash. Não remover deadlines. |
+| A15 | Parcial | HMAC e health check autenticado | Fetch sem -T, proxy desativado, limite de arquivo, resposta canônica; testes positivos/negativos passaram. HMAC integral ARM e health peer real pendentes. |
+| A16 | Parcial | Canal de controle AX53 | Perfil, firewall, journal e lifecycle Linux implementados, incluindo tabela 204 de probes estritamente próprios. Falta controle físico, FIB real e readback autoritativo. |
+| A17 | Parcial | Canal de controle OpenWrt | UCI access/trunk sem dupla tag; runtime verifica NIC, rota direta, /30, WAN isolada sem lease e saúde WAN. Testes mock passaram; falta NIC/serviço/health reais. |
+| A18 | Pendente | Reservar parâmetros reais | Confirmar VID /30 de controle, WAN de contingência, DHCP/pool, DNS e ausência de colisões com leases, rotas e inventário. Não usar fixtures como reservas. |
+| A19 | Parcial | Fencing e transferência do gateway | Transições, máscaras e lifecycle de probes implementados; remove probes antes de assumir gateway e restaura após liberar. Mocks passam; falta readback/ownership físico e segurança contra split-brain. |
+| A20 | Parcial | L3 de contingência | Parser agora protege VM100 .113 e DNS no bloco LAN futuro 172.24/13; testes de conflito passam. Falta comprovar pool, leases, ferramentas reais, IPv6 e ownership. |
+| A21 | Parcial | Offload e serviços nativos | ECM e Shortcut-FE reais ativos; existe prepare-ecm e gate conservador. Definir/validar quiescência e restauro sem remover NSS/Wi-Fi indiscriminadamente. |
+| A22 | Parcial | Política de observação e failover automático | Histerese, supervisor, commissioning, readiness de WAN cercada e probes dedicados; mocks passaram. Faltam deadlines ARM, temporização real de DHCP/retorno e validação de peer. |
+| A23 | Parcial | Journal e recuperação de transições interrompidas | Implementado e mockado; completar estados verificáveis, locks/filhos, restauração e precondições reais. |
+| A24 | Parcial | Cold boot e recuperação após energia | Supervisor e bloqueio fail-closed existem; reconstrução segura da configuração/recursos voláteis não implementada integralmente. Implementar e testar cenários de reboot em bancada/emulação antes da imagem final. |
+| A25 | Parcial | LED WAN / estado de saúde | Comandos LED stock testados manualmente; integrar sinal real de gateway/Internet, sem falsos positivos e sem interferir no fluxo stock. |
+| A26 | Parcial | UI de controle e integração stock | CLI/Lua/SPA existentes e testes offline; revisar estados, transporte/auth/CSRF, mensagens de falha e concorrência, manter autorização de lab/auto restrita. |
+| A27 | Concluído | Telemetria reutilizável de build | build-metrics.py, build.log, metrics.csv 1s e summary.json comprovados nos builds 4/5; CPU, RAM/cache, swap, I/O, PIDs e OOM. |
+| A28 | Parcial | Reprodutibilidade da toolchain | Makefile tools incorpora CFLAGS sys/sysmacros.h comprovado nos builds históricos; falta lock/proveniência integral e validação de preparação final, sem build intermediário. |
+
+## B — Gates antes do build final
+
+| ID | Status | Trabalho | Evidência atual / critério para concluir |
+| --- | --- | --- | --- |
+| B01 | Parcial | Cobertura de testes | Suíte completa make test RC0 em Docker isolado; log ax53-offline-validation.DJwRDX/test.log. Repetir após fechar itens A restantes. |
+| B02 | Parcial | Revisão técnica ponta a ponta | Auditoria corrigiu wget stock, NIC access Proxmox, writers, VID1/porta17, colisão .113 e DNS, readiness sem lease, rotas de probe e gate de build. Faltam bloqueios físicos/dependências. |
+| B03 | Pendente | Plano e acesso de recovery independente | Confirmar operador/estação diretamente em LAN2–4, IP estático, backups e recuperação AX53/Proxmox, sem depender da VM100. |
+| B04 | Pendente | Validar bancada pré-build | Usar hardware/firmware já disponível ou testes isolados de componentes (sem novo build de firmware) para fechar evidências de A; não tocar trunk ativo sem recovery. |
+| B05 | Parcial | Documentação e rastreabilidade final | Tracker, docs do repo e Obsidian atualizados com evidência real e limites dos mocks; falta consolidar fechamento A/B. |
+| B06 | Pendente | Congelar candidato final | Gate executável scripts/check-build-gate.py integrado ao Makefile; rejeita itens A/B abertos, ausentes, duplicados e status inválidos. Congelamento só após A/B concluídos. |
+
+## C — Build final (somente após A/B concluídos)
+
+| ID | Status | Trabalho | Evidência atual / critério para concluir |
+| --- | --- | --- | --- |
+| C01 | Pendente | Gerar firmware final uma vez | Checkout descartável, toolchain reproduzível, versão/commit/patch rastreáveis, telemetria completa, RC0. Build 4/5 são históricos e não satisfazem este item. |
+| C02 | Pendente | Verificação independente da imagem final | Reextração, manifesto, kernel/driver stock, header/MD5/geometria, defaults desabilitados, capacidade NAND e SHA256; preservar verify.log. |
+
+## D — Homologação da imagem final (após C, laboratório antes de produção)
+
+| ID | Status | Trabalho | Evidência atual / critério para concluir |
+| --- | --- | --- | --- |
+| D01 | Pendente | Instalação controlada e SSH pós-flash | Operador local/recovery confirmado, backup e imagem verificada; validar boot/UI/SSH, baseline e ausência de alterações inesperadas. |
+| D02 | Pendente | Isolamento WAN/LAN e control VLAN real | Testes positivos/negativos tagged/untagged, VID1, portas, Wi-Fi, control sem encaminhamento e repetição após hotplug/reboot. |
+| D03 | Pendente | Takeover manual | Fencing antes de assumir 172.24.0.1, exatamente um DHCP/gateway, NAT/DNS/ARP/IPv6/clientes e Internet verificados. |
+| D04 | Pendente | Failback manual | Retirar recursos AX53 antes de reconectar produção; saúde OpenWrt, recuperação dos clientes, falha de WAN trial e rollback. |
+| D05 | Pendente | Falhas e reboot reais | NORMAL/fallback/transição interrompida, perda de energia, restart de supervisor, locks, journal, recuperação independente. |
+| D06 | Pendente | Observação e automático | Observar sem mudanças, validar histerese, autorização lab/commissioning vinculada ao código/perfil e testar auto/failback seguro. |
+| D07 | Pendente | Encerramento e autorização de produção | Evidências reais, riscos/rollback, inventário/topologia atualizados no Obsidian; não confundir candidato compilado com homologado. |
+
+## Evidências e referências
+
+- `docs/GATEWAY-FAILOVER.md`: arquitetura, contratos, mudanças e evidências históricas; `docs/MANAGED-SWITCH.md`: camada L2.
+- Obsidian: `Redes/validacoes.md`, `Redes/01-visao-geral.md`, `Redes/02-topologia.md`, `Runbooks/recuperacao.md` (SSH e checklist físico).
+- Inventário: `~/projects/router_turbo/ax53-vlan-inventory.n7l229/` (scan.tsv SHA256 54a1c97d4c21e7723b637c4fed6da8801b6052055c519a2776760e887c91fb8a).
+- Build5 histórico: `~/projects/router_turbo/ax53-failover-build5.bLhhN2/`; SHA256 6e932d3de842049b7fb3d54b37e931c761f04f5deda2cb168a56f1fdc98d56da; RC0 76.102s; 3707 entradas idênticas; não instalado nem qualificado.
+- Bloqueios atuais do executor: leitura cruzada 0x07aa/inspeção binária, cross-build timeout ARM e HMAC integral ARM. Não contornar. Se houver bloqueio, registrar no item e seguir trabalho independente.
+- Próxima sequência: A07/A10/A11/A12 e A13/A14/A15, depois controle, transições e cold boot. Avançar sem gerar firmware intermediário.

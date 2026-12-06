@@ -9,12 +9,12 @@ RUN="${GF_RUN_ROOT:-/var/run}"
 case "$1" in stock-candidate|stock-confirmed) ;; *) echo "Only observed stock ABI supported" >&2; exit 2;; esac
 control=$2
 case "$control" in ''|0*|*[!0-9]*) exit 2;; esac
-[ "${#control}" -le 4 ] && [ "$control" -le 4093 ] && [ "$control" -ne 2 ] || exit 2
+[ "${#control}" -le 4 ] && [ "$control" -ge 3 ] && [ "$control" -le 4093 ] || exit 2
 gf_lock_owned_by_ancestor "$RUN/ax53-network.lock" || exit 1
 [ -f "$RUN/gateway-failover.arm.pending" ] || exit 1
 # Finite read-only query sequence; no stock timeout applet exists.
 # The helper acquires the native switch lock, checks the driver hash and
 # compares two fresh samples. Do not use this diagnostic in the watchdog.
 sample=$(/usr/lib/managed-switch/rtl-readback 2 4094 "$control") || exit 1
-printf '%s\n' 'abi=stock-confirmed' 'qualification=INCOMPLETE' 'ingress=UNKNOWN' 'vlan_inventory=PARTIAL' 'correlation=BEST_EFFORT'
+printf '%s\n' 'abi=stock-confirmed' 'qualification=INCOMPLETE' 'ingress=RAW_ONLY' 'vlan_inventory=PARTIAL' 'correlation=BEST_EFFORT'
 printf '%s\n' "$sample"

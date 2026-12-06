@@ -149,7 +149,7 @@ unset FAIL_STEP
 [ "$(gf_layout primary 99)" = "$(printf '%s\n' '4094 3 1' '2 65566 28' '99 65538 0')" ]
 [ "$(gf_layout fenced 99)" = "$(printf '%s\n' '4094 1 1' '2 65564 28' '99 65538 0')" ]
 [ "$(gf_layout fallback 99)" = "$(printf '%s\n' '4094 65537 1' '2 65564 28' '99 65538 0')" ]
-for vid in 0 2 4094 4095 invalid 099; do
+for vid in 0 1 2 4094 4095 invalid 099; do
     if gf_layout primary "$vid"; then echo "invalid control VID accepted" >&2; exit 1; fi
 done
 # Shipped adapter must fail closed: board qualification is not installed.
@@ -226,6 +226,10 @@ sed 's/192.168.0.250/192.168.0.3/' "$tmp/profile" > "$tmp/bad"
 if gf_l3_load "$tmp/bad"; then echo "primary WAN collision accepted" >&2; exit 1; fi
 sed 's/172.24.0.210/172.24.0.52/' "$tmp/profile" > "$tmp/bad"
 if gf_l3_load "$tmp/bad"; then echo "reserved pool collision accepted" >&2; exit 1; fi
+sed 's/172.24.0.210/172.24.0.113/' "$tmp/profile" > "$tmp/bad"
+if gf_l3_load "$tmp/bad"; then echo "observed VM address collision accepted" >&2; exit 1; fi
+sed 's/192.0.2.1$/172.31.0.53/' "$tmp/profile" > "$tmp/bad"
+if gf_l3_load "$tmp/bad"; then echo "future LAN DNS dependency accepted" >&2; exit 1; fi
 echo "wan_ip=192.168.0.249" >> "$tmp/profile"
 if gf_l3_load "$tmp/profile"; then echo "duplicate profile accepted" >&2; exit 1; fi
 # Policy routing probes are pure mock functions, never live ip commands.

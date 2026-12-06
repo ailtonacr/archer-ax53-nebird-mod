@@ -31,6 +31,7 @@ package.loaded["luci.sys"] = {
             if cmd:find("'stop'",1,true) then gateway=gateway:gsub("running=yes","running=no") end
             return "\n__AX53_RC:0\n"
         end
+        if cmd:find("'physical-status'", 1, true) then return result .. "\n__AX53_RC:0\n" end
         if cmd:find("'status'", 1, true) then return result .. "\n__AX53_RC:0\n" end
         return "mock mutation\n__AX53_RC:0\n"
     end,
@@ -51,6 +52,16 @@ result = status:gsub("wan_vid=4094\n", "")
 assert(not invoke({operation="status"}).success, "missing status field accepted")
 result = status:gsub("enabled=0\n", "enabled=0\nenabled=1\n")
 assert(not invoke({operation="status"}).success, "duplicate status accepted")
+result = "vlan|1|196639|196639\nvlan|2|65566|28\nvlan|3|0|0\nvlan|4|0|0\nvlan|5|0|0\nvlan|4094|3|1\nport|0|4094|0|0\nport|1|2|0|0\nport|2|2|0|0\nport|3|2|0|0\nport|4|2|0|0\nport|16|1|0|1\nport|17|1|0|0\ningress|1961|223\n"
+local physical = result
+local response = invoke({operation="physical"})
+assert(response.success and response.data.ingress_raw==223 and response.data.qualification=="incomplete")
+result = physical:gsub("ingress|1961|223\n", "")
+assert(not invoke({operation="physical"}).success)
+result = physical .. "ingress|1961|223\n"
+assert(not invoke({operation="physical"}).success)
+result = physical:gsub("ingress|1961|223", "ingress|1961|65536")
+assert(not invoke({operation="physical"}).success)
 result = status
 reject({operation={"status","rollback"}})
 reject({operation="not-supported"})

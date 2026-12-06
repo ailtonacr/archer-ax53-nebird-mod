@@ -19,7 +19,7 @@ parser=/usr/lib/managed-switch/rtl-log.awk
 expected=f7f8c2968a11fdf3ec8e85ea59e8e476315f84a0a0f773541a5a27a5401fb428
 [ "$(sha256sum "$module" | awk '{print $1}')" = "$expected" ] || fail "driver version not qualified"
 [ -r "$parser" ] || fail "parser missing"
-[ -e "$driver/vlan" ] && [ -e "$driver/port" ] || fail "driver nodes missing"
+[ -e "$driver/vlan" ] && [ -e "$driver/port" ] && [ -e "$driver/reg" ] || fail "driver nodes missing"
 lockfile=/var/run/switch-set.lock
 [ -f "$lockfile" ] && [ ! -L "$lockfile" ] || fail "native switch lock unavailable"
 # Native lock applet uses flock(LOCK_EX); tested mutual exclusion on device.
@@ -34,6 +34,7 @@ query(){
     case "$kind" in
         vlan) node=vlan; command="get $index";;
         pvid|ptype) node=port; command="$kind get $index";;
+        ingress) [ "$index" = 0x07a9 ] || return 1; node=reg; command="get reg 0x07a9";;
         *) return 1;;
     esac
     dmesg > "$tmp/before" || return 1
@@ -51,11 +52,13 @@ scan(){
         mask=$(query vlan "$vid") || return 1
         printf 'vlan|%s|%s\n' "$vid" "$mask"
     done
-    for p in 0 1 2 3 4 16; do
+    for p in 0 1 2 3 4 16 17; do
         pvid=$(query pvid "$p") || return 1
         ptype=$(query ptype "$p") || return 1
         printf 'port|%s|%s|%s\n' "$p" "$pvid" "$ptype"
     done
+    mask=$(query ingress 0x07a9) || return 1
+    printf 'ingress|1961|%s\n' "$mask"
 }
 scan "$@" > "$tmp/first" || fail "ambiguous or incomplete kernel response"
 scan "$@" > "$tmp/second" || fail "ambiguous or incomplete repeated response"

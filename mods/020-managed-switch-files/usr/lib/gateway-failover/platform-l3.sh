@@ -99,7 +99,7 @@ gf_l3_load() {
             if(a[1]==0 || a[1]==127 || a[1]>=224 ||
                (a[1]==169 && a[2]==254) ||
                (a[1]==100 && a[2]>=64 && a[2]<=127) ||
-               (a[1]==172 && a[2]==24 && a[3]==0))return 0
+               (a[1]==172 && a[2]>=24 && a[2]<=31))return 0
             return 1
         }
         /^#/ || /^$/ {next}
@@ -113,7 +113,8 @@ gf_l3_load() {
             if(v["legacy_dns_alias"]!="" && v["legacy_dns_alias"]!="none" && v["legacy_dns_alias"]!="172.24.0.53")exit 1
             if(v["legacy_dns_alias"]=="")v["legacy_dns_alias"]="none"
             split(v["dhcp_start"],a,"."); split(v["dhcp_end"],b,".")
-            if(a[4]<3 || a[4]>b[4] || (a[4]<=53 && b[4]>=53) || (a[4]<=200 && b[4]>=200))exit 1
+            if(a[4]<3 || a[4]>b[4] || (a[4]<=53 && b[4]>=53) ||
+                (a[4]<=113 && b[4]>=113) || (a[4]<=200 && b[4]>=200))exit 1
             print v["wan_ip"],v["dhcp_start"],v["dhcp_end"],v["dns1"],v["dns2"],v["legacy_dns_alias"]
         }' "$f") || return 1
     set -- $row

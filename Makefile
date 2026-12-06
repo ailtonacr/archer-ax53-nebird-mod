@@ -41,12 +41,22 @@ test-firmware:
 	sh scripts/test-gateway-failover.sh
 	for f in mods/020-managed-switch-files/usr/lib/gateway-failover/board-qualification mods/020-managed-switch-files/usr/lib/gateway-failover/rtl-readback mods/020-managed-switch-files/usr/lib/gateway-failover/rtl-getter-probe openwrt/gateway-failover/* scripts/test-gateway-control.sh; do sh -n "$$f" || exit 1; done
 	sh scripts/test-gateway-control.sh
+	sh scripts/test-openwrt-control-runtime.sh
+	sh scripts/test-primary-probe.sh
 	sh scripts/test-rtl-getters.sh
+	sh -n scripts/collect-rtl-vlan-inventory.sh
+	$(PYTHON) scripts/test-rtl-vlan-inventory.py
+	$(PYTHON) scripts/test-build-gate.py
 
 test-md5-fix: $(TARGET)
 	$(PYTHON) scripts/test-md5-fix.py $(TARGET)
 
-firmware: test-md5-fix test-firmware
+check-build-gate:
+	$(PYTHON) scripts/check-build-gate.py CHECKLIST.md
+
+.PHONY: check-build-gate
+firmware: check-build-gate test-md5-fix test-firmware
+	$(PYTHON) scripts/check-build-gate.py CHECKLIST.md
 	@bash -o pipefail -c 'set -e; \
 		BUILD_NO="$$(tr -d "[:space:]" < BUILD)"; \
 		case "$$BUILD_NO" in ""|*[!0-9]*) echo "Error: BUILD must contain a positive integer" >&2; exit 1;; esac; \
@@ -60,9 +70,9 @@ firmware: test-md5-fix test-firmware
 		echo "=== Managed Switch Build $$BUILD_NO ==="; \
 		echo "=== [1/6] Unpacking stock firmware ==="; \
 		rm -rf rootfs tmp-ubi; \
-		bash 01-unpack-ubi.sh "$(STOCK)" 2>&1 | tail -8; \
+		bash 01-unpack-ubi.sh "$(STOCK)" 2>&1; \
 		echo "=== [2/6] Applying SSH + managed-switch modifications ==="; \
-		ROOTFS_DIR=rootfs bash apply-mods.sh 2>&1 | tail -80; \
+		ROOTFS_DIR=rootfs bash apply-mods.sh 2>&1; \
 		echo "=== [3/6] Stamping build identity ==="; \
 		bash scripts/stamp-switch-build.sh stamp rootfs "$$BUILD_NO"; \
 		STAMPED_VERSION="$$(sed -n "s/^soft_ver://p" rootfs/etc/partition_config/soft-version | head -n1)"; \
@@ -92,7 +102,7 @@ firmware: test-md5-fix test-firmware
 		grep -Fxq "wan_vid=4094" rootfs/etc/managed-switch/default.conf || { echo "Error: stock-compatible WAN VID missing" >&2; exit 1; }; \
 		grep -Fxq "lan_vid=2" rootfs/etc/managed-switch/default.conf || { echo "Error: stock-compatible LAN VID missing" >&2; exit 1; }; \
 		echo "=== [5/6] Repacking firmware ==="; \
-		bash 02-repack-ubi.sh "$(FIRMWARE_OUTPUT)" 2>&1 | tail -8; \
+		bash 02-repack-ubi.sh "$(FIRMWARE_OUTPUT)" 2>&1; \
 		test -s "$(FIRMWARE_OUTPUT)" || { echo "Error: firmware output missing/empty" >&2; exit 1; }; \
 		echo "=== [6/6] Firmware ready ==="; \
 		ls -lh "$(FIRMWARE_OUTPUT)"; \
@@ -102,7 +112,7 @@ firmware: test-md5-fix test-firmware
 		bash scripts/stamp-switch-build.sh advance "$$BUILD_NO"'
 
 tools:
-	$(MAKE) -C vendor/mtd-utils
+	$(MAKE) -C vendor/mtd-utils CFLAGS="-O2 -g -include sys/sysmacros.h"
 	$(MAKE) -C vendor/squashfs
 	$(MAKE) -C vendor/squashfs4
 

@@ -10,3 +10,7 @@ Rules:
 - If graphify-out/wiki/index.md exists, use it for broad navigation instead of raw source browsing.
 - Read graphify-out/GRAPH_REPORT.md only for broad architecture review or when query/path/explain do not surface enough context.
 - After modifying code, run `graphify update .` to keep the graph current (AST-only, no API cost).
+
+## Gateway failover — mandatory implementation tracker and build gate
+
+Before resuming this work, read `CHECKLIST.md` and relevant `docs/GATEWAY-FAILOVER.md` evidence. Update the stable item IDs as work advances using only Pendente, Parcial (implementation in progress), Concluído (acceptance evidence met). **Do not build/repack firmware until every A/B item is Concluído.** Run component/offline tests without firmware builds. C is the final build; D is on-target qualification. If D exposes a defect, reopen the corresponding A/B items before any new build. Preserve artifacts and telemetry, no automatic flash, no GitHub Actions or tags. Do not mark a physical test as passed from mocks. Obsidian remains the canonical infrastructure documentation.

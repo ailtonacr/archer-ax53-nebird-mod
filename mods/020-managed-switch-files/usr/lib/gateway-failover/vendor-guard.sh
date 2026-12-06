@@ -19,12 +19,15 @@ ax53_vendor_vlan_allowed() {
     [ ! -e "$data/control.profile" ] || return 1
     ax53_vendor_allowed && [ ! -e "$data/control.profile" ]
 }
+ax53_vendor_managed_active() {
+    local managed="${GF_DATA_ROOT:-/tp_data}/managed-switch/config"
+    [ -f "$managed" ] && grep -Eq '^enabled=(1|"1")$' "$managed"
+}
 ax53_vendor_allowed() {
     local lib="${GF_LIB_ROOT:-/usr/lib/gateway-failover}" run="${GF_RUN_ROOT:-/var/run}"
     local identity pid start lease
     ax53_vendor_policy_allows || return 1
-    local managed="${GF_DATA_ROOT:-/tp_data}/managed-switch/config"
-    [ -f "$managed" ] && grep -Eq '^enabled=(1|"1")$' "$managed" || return 0
+    ax53_vendor_managed_active || return 0
     # Unit tests source this file from the repository; installed code uses
     # the fixed rootfs library. If unavailable, fail rather than mutate.
     . "$lib/process-lock.sh" || return 1

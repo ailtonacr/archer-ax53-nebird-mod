@@ -10,7 +10,13 @@ function number(s, i,c,n) {
 function bit(n,b) {return int(n/(2^b))%2}
 function subset(a,b, i) {for(i=0;i<=16;i++)if(bit(a,i)&&!bit(b,i))return 0;return 1}
 function want(v,m,u) {if(members[v]!=m || untag[v]!=u || !seen_vlan[v])bad=1}
-BEGIN {allowed=65567; ports["0"]=1;ports["1"]=1;ports["2"]=1;ports["3"]=1;ports["4"]=1;ports["16"]=1}
+BEGIN {
+    allowed=65567
+    ports["0"]=1;ports["1"]=1;ports["2"]=1;ports["3"]=1;ports["4"]=1;ports["16"]=1;ports["17"]=1
+    # VID1 is residual stock, never a control VLAN. Port17 must be
+    # observed, but no populated VLAN may include it in this candidate.
+    if(control !~ /^[1-9][0-9]*$/ || control<3 || control>4093)bad=1
+}
 $0=="VID MEMBER UNTAG" || $0=="vid member untag" {if(vhdr++ || phdr)bad=1;next}
 $0=="PORT PVID INGRESS ACCEPT" || $0=="port pvid ingress accept" {if(!vhdr || phdr++)bad=1;next}
 /^[[:space:]]*$/ {next}
@@ -42,6 +48,9 @@ END {
         if(seen_vlan[control] && members[control]!=0)bad=1
     } else want(control,65538,0)
     if(pvid[0]!=4094 || type[16]!="tagged")bad=1
+    if(pvid[17]!=1)bad=1
+    # Port17 has no member bit in the allowed mask. It is not an
+    # alternate CPU data path in the proposed qualified layout.
     for(port=2;port<=4;port++)if(pvid[port]!=2 || type[port]=="tagged")bad=1
     if(type[0]=="tagged")bad=1
     if(mode=="primary"||mode=="unarmed"||mode=="wan-fenced"||mode=="lan-fenced"||mode=="wan-test-pvid") {if(pvid[1]!=2)bad=1}

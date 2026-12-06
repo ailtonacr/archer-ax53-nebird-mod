@@ -40,6 +40,11 @@ END {
         split(v[1],p,/[^0-9]+/)
         if(p[2]<1||p[2]>4094||p[3]<0||p[3]>7)exit 1
         printf "%d|%d\n",p[2],p[3]
+    } else if(kind=="ingress"){
+        if(v[1]!~/^get asic reg addr 7[aA]9 value [0-9a-fA-F]+$/)exit 1
+        n=split(v[1],p," "); raw=hex(p[n])
+        if(raw<0 || raw>65535)exit 1
+        printf "%.0f\n",raw
     } else if(kind=="ptype"){
         if(v[1]!~/^type=[012]$/)exit 1
         print substr(v[1],6)

@@ -8,6 +8,17 @@ LIB="$ROOT/mods/020-managed-switch-files/usr/lib/gateway-failover"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 gf_hmac_selftest
+gf_hex_valid "$(gf_health_nonce)" 32
+(
+    # Simulate the stock hexdump applet; no od needed and no malformed
+    # digest can become an accepted nonce.
+    hexdump() { printf '%s' 00112233445566778899aabbccddeeff; }
+    [ "$(gf_health_nonce)" = 00112233445566778899aabbccddeeff ]
+    hexdump() { printf '%s' invalid; }
+    if gf_health_nonce; then exit 1; fi
+    hexdump() { return 1; }
+    if gf_health_nonce; then exit 1; fi
+)
 umask 077
 printf '%s\n' '000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f' > "$tmp/key"
 nonce=00112233445566778899aabbccddeeff
@@ -16,6 +27,34 @@ mac=$(gf_hmac "$tmp/key" "GF1 response $nonce healthy")
 if gf_health_reply "GF1 $nonce upstream-down $mac" "$nonce" "$tmp/key"; then exit 1; fi
 if gf_health_reply "GF1 $nonce healthy $mac" 00000000000000000000000000000000 "$tmp/key"; then exit 1; fi
 if gf_health_reply "$(printf 'GF1 %s\nhealthy %s' "$nonce" "$mac")" "$nonce" "$tmp/key"; then exit 1; fi
+# Stock wget contract: never use -T or a proxy; bounded response file.
+(
+    fixed_nonce=$nonce; reply_mac=$mac
+    gf_health_nonce() { printf '%s\n' "$fixed_nonce"; }
+    timeout() {
+        [ "$1 $2 $3" = "-k 1 7" ] || return 90
+        shift 3
+        "$@"
+    }
+    wget() {
+        [ "$1 $2 $3 $4" = "-Y off -q -O" ] || return 91
+        [ "$#" -eq 6 ] || return 92
+        case "$6" in http://192.168.250.2:18765/cgi-bin/health?nonce=*) ;; *) return 93;; esac
+        case "$FETCH" in
+            good) printf 'GF1 %s healthy %s\n' "$fixed_nonce" "$reply_mac" > "$5";;
+            no-newline) printf 'GF1 %s healthy %s' "$fixed_nonce" "$reply_mac" > "$5";;
+            wrong-state) printf 'GF1 %s not-ready %s\n' "$fixed_nonce" "$reply_mac" > "$5";;
+            too-long) printf '%0200d\n' 0 > "$5";;
+            failed) return 1;;
+            *) return 94;;
+        esac
+    }
+    FETCH=good
+    [ "$(gf_health_fetch "$tmp/key" 192.168.250.2)" = healthy ]
+    for FETCH in no-newline wrong-state too-long failed; do
+        if gf_health_fetch "$tmp/key" 192.168.250.2; then exit 1; fi
+    done
+)
 chmod 644 "$tmp/key"
 if gf_health_key_ok "$tmp/key"; then exit 1; fi
 cat > "$tmp/profile" <<'PROFILE'
@@ -92,6 +131,12 @@ unset MOCK_V6
 sh "$ROOT/openwrt/gateway-failover/control-uci.sh" "$tmp/profile" eth0 > "$tmp/uci"
 grep -Fq "option ipaddr '192.168.250.2'" "$tmp/uci"
 grep -Fq "option src_ip '192.168.250.1'" "$tmp/uci"
+# Proxmox tags the access NIC; the guest must not double-tag.
+sh "$ROOT/openwrt/gateway-failover/control-uci.sh" "$tmp/profile" eth3 access > "$tmp/uci-access"
+grep -Fq "option device 'eth3'" "$tmp/uci-access"
+if grep -q "option type '8021q'" "$tmp/uci-access"; then exit 1; fi
+if sh "$ROOT/openwrt/gateway-failover/control-uci.sh" "$tmp/profile" eth3 invalid > /dev/null; then exit 1; fi
+if sh "$ROOT/openwrt/gateway-failover/control-uci.sh" "$tmp/profile" eth3.99 access > /dev/null; then exit 1; fi
 if sh "$ROOT/openwrt/gateway-failover/control-uci.sh" "$tmp/profile" "invalid name"; then exit 1; fi
 printf '%s\n' control_vid=2 >> "$tmp/profile"
 if gf_control_load "$tmp/profile"; then exit 1; fi
@@ -107,9 +152,22 @@ PORT PVID INGRESS ACCEPT
 3 2 1 all
 4 2 1 all
 16 2 1 tagged
+17 1 1 all
 TABLE
 check() { awk -v control=99 -v mode="$1" -f "$LIB/rtl-readback.awk" "$2"; }
 check primary "$tmp/primary"
+# Reject reserved control IDs and incomplete observation of internal port17.
+for invalid_control in 0 1 2 4094 4095 099 invalid; do
+    if awk -v control="$invalid_control" -v mode=primary -f "$LIB/rtl-readback.awk" "$tmp/primary"; then exit 1; fi
+done
+sed '/^17 1 1 all$/d' "$tmp/primary" > "$tmp/bad"
+if check primary "$tmp/bad"; then exit 1; fi
+sed 's/^17 1 1 all$/17 1 0 all/' "$tmp/primary" > "$tmp/bad"
+if check primary "$tmp/bad"; then exit 1; fi
+sed 's/^17 1 1 all$/17 2 1 all/' "$tmp/primary" > "$tmp/bad"
+if check primary "$tmp/bad"; then exit 1; fi
+sed 's/^2 65566 28$/2 196638 28/' "$tmp/primary" > "$tmp/bad"
+if check primary "$tmp/bad"; then exit 1; fi
 # Sparse snapshots cannot be used as live complete-table qualification.
 if awk -v require_full=1 -v control=99 -v mode=primary -f "$LIB/rtl-readback.awk" "$tmp/primary"; then exit 1; fi
 awk '/^PORT PVID/{for(i=1;i<=4094;i++)if(i!=2&&i!=99&&i!=4094)print i,0,0}{print}' "$tmp/primary" > "$tmp/full"

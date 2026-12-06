@@ -19,9 +19,10 @@ trap 'rm -rf "$tmp"' EXIT INT TERM
 fake_root="$tmp/rootfs"
 mkdir -p "$fake_root/etc/rc.d" "$fake_root/etc/dropbear" "$fake_root/www/webpages/js" "$fake_root/etc/init.d" "$fake_root/etc/hotplug.d/switch" "$fake_root/etc/hotplug.d/iface" "$fake_root/lib/iptv"
 # Exact stock files are copied as inert fixtures; no vendor code is executed.
-for f in etc/inittab etc/init.d/switch etc/hotplug.d/switch/65-iptv lib/iptv/iptv_core.sh \
+for f in etc/inittab etc/init.d/switch etc/hotplug.d/switch/65-iptv lib/iptv/iptv_core.sh lib/iptv/iptv_arch.sh \
     etc/init.d/firewall etc/init.d/nat etc/init.d/network etc/init.d/networkx \
-    etc/init.d/dnsmasq etc/init.d/radvd etc/init.d/dhcp6s etc/init.d/qca-nss-ecm \
+    etc/init.d/dnsmasq etc/init.d/radvd etc/init.d/dhcp6s etc/init.d/qca-nss-ecm etc/init.d/shortcut-fe \
+    etc/hotplug.d/iface/08-switch_lut etc/hotplug.d/iface/99-set_vlanid \
     etc/hotplug.d/iface/20-firewall etc/hotplug.d/iface/20-nat \
     etc/hotplug.d/iface/01-ipv6 etc/hotplug.d/iface/03-lanv6; do
     cp "rootfs/$f" "$fake_root/$f"
@@ -73,10 +74,13 @@ python3 scripts/patch-gateway-vendor-guards.py "$fake_root"
 grep -Fq AX53_REAPPLY_AFTER_VENDOR_UNLOCK "$fake_root/etc/hotplug.d/switch/65-iptv" || fail "direct vendor reapply missing"
 grep -Fq AX53_GATEWAY_VENDOR_GUARD_V1 "$fake_root/etc/init.d/switch" || fail "stock switch guard missing"
 grep -Fq AX53_GATEWAY_VENDOR_GUARD_V1 "$fake_root/lib/iptv/iptv_core.sh" || fail "IPTV guard missing"
-for f in firewall nat network networkx dnsmasq radvd dhcp6s qca-nss-ecm; do
+[ "$(grep -Fc AX53_GATEWAY_VENDOR_GUARD_V1 "$fake_root/lib/iptv/iptv_arch.sh")" -eq 2 ] || fail "direct ASIC writer guards missing"
+grep -Fq AX53_SYNC_MANAGED_WIFI "$fake_root/etc/hotplug.d/iface/99-set_vlanid" || fail "managed wifi lease missing"
+grep -Fq ax53_vendor_vlan_allowed "$fake_root/etc/hotplug.d/iface/99-set_vlanid" || fail "wifi VLAN ownership guard missing"
+for f in firewall nat network networkx dnsmasq radvd dhcp6s qca-nss-ecm shortcut-fe; do
     grep -Fq AX53_GATEWAY_VENDOR_GUARD_V1 "$fake_root/etc/init.d/$f" || fail "native service guard missing: $f"
 done
-for f in 20-firewall 20-nat 01-ipv6 03-lanv6; do
+for f in 20-firewall 20-nat 01-ipv6 03-lanv6 08-switch_lut 99-set_vlanid; do
     grep -Fq AX53_GATEWAY_VENDOR_GUARD_V1 "$fake_root/etc/hotplug.d/iface/$f" || fail "native callback guard missing: $f"
 done
 

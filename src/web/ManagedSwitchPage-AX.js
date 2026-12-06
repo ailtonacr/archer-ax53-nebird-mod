@@ -188,7 +188,7 @@ export function openManagedSwitch() {
       const r=unwrap(await req("physical"));
       if(!r||r.scope!=="sampled"||!Array.isArray(r.vlans)||!Array.isArray(r.ports))throw new Error("Leitura física incompleta ou indisponível.");
       target.textContent="";
-      const portName=p=>p===0?"WAN":p>=1&&p<=4?"LAN"+p:p===16?"CPU 16":"Porta "+p;
+      const portName=p=>p===0?"WAN":p>=1&&p<=4?"LAN"+p:p===16?"CPU 16":p===17?"Interna 17":"Porta "+p;
       const names=mask=>Array.from({length:32},(_,p)=>p).filter(p=>Math.floor(mask/2**p)%2>=1).map(portName).join(", ")||"—";
       const table=(head,rows)=>{
         const t=document.createElement("table"), h=document.createElement("thead"), hr=document.createElement("tr"), b=document.createElement("tbody");
@@ -199,11 +199,13 @@ export function openManagedSwitch() {
       };
       table(["VID","Membros","Untagged"],r.vlans.map(x=>[x.vid,names(x.members),names(x.untag)]));
       table(["Porta","PVID","Prioridade","Tipo bruto"],r.ports.map(x=>[portName(x.port),x.pvid,x.priority,x.ptype]));
+      if(r.ingress_register!==1961||!Number.isInteger(r.ingress_raw)||r.ingress_raw<0||r.ingress_raw>65535||r.qualification!=="incomplete")throw new Error("Registro ASIC inválido.");
+      table(["Registro ASIC","Valor bruto"],[["0x07a9","0x"+r.ingress_raw.toString(16)]]);
       const shared=r.vlans.filter(x=>x.members%2>=1 && Array.from({length:4},(_,p)=>p+1).some(p=>Math.floor(x.members/2**p)%2>=1 && p!==Number(state.trunk_port)));
       const warning=document.createElement("p");warning.className="ms-small";
       warning.textContent=shared.length?"Atenção: WAN e portas LAN não-trunk compartilham VID(s) "+shared.map(x=>x.vid).join(", ")+". Investigar isolamento; não comprova vazamento.":"Nenhuma WAN/LAN access compartilhada nos VIDs consultados.";
       target.appendChild(warning);
-      q('[data-role="driver-note"]').textContent="Amostra física lida duas vezes sob a trava do switch. Correlação pelo log: melhor esforço; filtro de ingresso e inventário completo ainda desconhecidos.";
+      q('[data-role="driver-note"]').textContent="Amostra física lida duas vezes sob a trava do switch. Correlação pelo log: melhor esforço; registro de ingresso bruto; mapeamento físico, inventário completo e isolamento ainda não comprovados.";
     } catch(e){target.textContent="Leitura física indisponível: "+errMsg(e);}
     finally{busy=false;syncControls();}
   }

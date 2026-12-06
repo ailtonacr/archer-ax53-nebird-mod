@@ -250,9 +250,11 @@ local function op_physical()
     local rc, output = run_cli({"physical-status"})
     if rc ~= 0 then return error_reply("physical_read_failed", output) end
     local vlans, ports, seenV, seenP = {}, {}, {}, {}
+    local ingress_raw
     for line in output:gmatch("[^\r\n]+") do
         local v,m,u = line:match("^vlan|(%d+)|(%d+)|(%d+)$")
         local p,vid,priority,ptype = line:match("^port|(%d+)|(%d+)|(%d+)|(%d+)$")
+        local raw = line:match("^ingress|1961|(%d+)$")
         if v then
             v,m,u=tonumber(v),tonumber(m),tonumber(u)
             if v<1 or v>4094 or m>4294967295 or u>4294967295 or seenV[v] then return error_reply("invalid_physical_response") end
@@ -260,14 +262,18 @@ local function op_physical()
             vlans[#vlans+1]={vid=v,members=m,untag=u}
         elseif p then
             p,vid,priority,ptype=tonumber(p),tonumber(vid),tonumber(priority),tonumber(ptype)
-            if not (p<=4 or p==16) or vid<1 or vid>4094 or priority>7 or ptype>2 or seenP[p] then return error_reply("invalid_physical_response") end
+            if not (p<=4 or p==16 or p==17) or vid<1 or vid>4094 or priority>7 or ptype>2 or seenP[p] then return error_reply("invalid_physical_response") end
             seenP[p]=true
             ports[#ports+1]={port=p,pvid=vid,priority=priority,ptype=ptype}
+        elseif raw then
+            raw=tonumber(raw)
+            if ingress_raw~=nil or raw>65535 then return error_reply("invalid_physical_response") end
+            ingress_raw=raw
         else return error_reply("invalid_physical_response") end
     end
-    if #vlans<5 or #vlans>7 or #ports~=6 then return error_reply("incomplete_physical_response") end
+    if #vlans<5 or #vlans>7 or #ports~=7 or ingress_raw==nil then return error_reply("incomplete_physical_response") end
     for v=1,5 do if not seenV[v] then return error_reply("incomplete_physical_response") end end
-    return reply({scope="sampled", correlation="best_effort", ingress="unknown", vlans=vlans, ports=ports})
+    return reply({scope="sampled", correlation="best_effort", ingress="raw_only", ingress_register=1961, ingress_raw=ingress_raw, qualification="incomplete", vlans=vlans, ports=ports})
 end
 
 local function op_save(body)

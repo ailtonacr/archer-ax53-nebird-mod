@@ -33,20 +33,27 @@ case "${1:-}" in
             grep -Ei '^(ecm|ecm_ovs|qca_nss|qca_ssdk|shortcut_fe|sfe|fast_classifier)' /proc/modules || :
         fi
         printf '%s\n' '--- available native tools ---'
-        for tool in ip iptables vconfig arping timeout sha256sum sysctl wget; do
+        for tool in ip iptables vconfig arping timeout sha256sum sysctl wget hexdump od flock; do
             if command -v "$tool" >/dev/null; then printf '%s=present\n' "$tool"
             else printf '%s=missing\n' "$tool"; fi
         done
         printf '%s\n' '--- read-only kernel networking ---'
         command -v ip >/dev/null && ip -d link show || :
-        for node in vlan port; do
-            if [ -r "/proc/driver/rtl8367s/$node" ]; then
-                printf '%s\n' "--- rtl8367s/$node ---"
-                cat "/proc/driver/rtl8367s/$node"
-            fi
-        done
+        # Stock proc nodes accept getter commands and log replies, not cat.
+        # The separate reader verifies the driver hash, obtains the native
+        # lock and compares two finite samples. This is diagnostics only.
+        printf '%s\n' '--- sampled ASIC readback (not qualification) ---'
+        if [ -x /usr/lib/managed-switch/rtl-readback ]; then
+            /usr/lib/managed-switch/rtl-readback 2 4094 || printf '%s\n' 'asic_sample=unavailable'
+        else
+            printf '%s\n' 'asic_sample=unavailable'
+        fi
         command -v ip >/dev/null && { ip -4 addr show; ip -4 route show; } || :
-        [ ! -x "$PLATFORM" ] || "$PLATFORM" diagnostics
+        if [ -x "$PLATFORM" ]; then
+            "$PLATFORM" diagnostics || printf '%s\n' 'platform_qualification=unavailable'
+        else
+            printf '%s\n' 'platform_qualification=unavailable'
+        fi
         exit 0;;
 esac
 [ -x "$PLATFORM" ] || { echo "board platform not qualified" >&2; exit 1; }

@@ -37,7 +37,14 @@ gf_hmac() {
 }
 gf_health_nonce() {
     local nonce
-    nonce=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n') || return 1
+    # Stock AX53 BusyBox has hexdump, not od. Require exactly 16 bytes.
+    if command -v hexdump >/dev/null 2>&1; then
+        nonce=$(hexdump -v -n 16 -e '16/1 "%02x"' /dev/urandom) || return 1
+    elif command -v od >/dev/null 2>&1; then
+        nonce=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n') || return 1
+    else
+        return 1
+    fi
     gf_hex_valid "$nonce" 32 || return 1
     printf '%s\n' "$nonce"
 }
@@ -53,14 +60,25 @@ gf_health_reply() (
     [ "$4" = "$expected" ] || return 1
     printf '%s\n' "$3"
 )
-gf_health_fetch() {
-    local nonce mac body
+gf_health_fetch() (
+    local nonce mac body tmp size canonical
     nonce=$(gf_health_nonce) || return 1
     mac=$(gf_hmac "$1" "GF1 request $nonce") || return 1
-    body=$(timeout -k 1 7 wget -q -O - -T 6 "http://$2:18765/cgi-bin/health?nonce=$nonce&mac=$mac") || return 1
-    [ "${#body}" -le 160 ] || return 1
+    umask 077
+    tmp=$(mktemp -d) || return 1
+    trap 'rm -f "$tmp/response"; rmdir "$tmp"' EXIT
+    trap 'exit 1' HUP INT TERM
+    # Stock wget 1.19.4 has no -T. The qualified external timeout is
+    # mandatory; disable HTTP proxies and cap output before reading it.
+    (ulimit -f 1 && timeout -k 1 7 wget -Y off -q -O "$tmp/response" "http://$2:18765/cgi-bin/health?nonce=$nonce&mac=$mac") || return 1
+    [ -f "$tmp/response" ] || return 1
+    size=$(wc -c < "$tmp/response") || return 1
+    [ "$size" -gt 0 ] && [ "$size" -le 160 ] || return 1
+    body=$(cat "$tmp/response") || return 1
+    canonical=$(printf '%s\n' "$body" | wc -c) || return 1
+    [ "$size" -eq "$canonical" ] || return 1
     gf_health_reply "$body" "$nonce" "$1"
-}
+)
 
 gf_hmac_selftest() (
     umask 077
