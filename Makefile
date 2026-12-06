@@ -46,6 +46,7 @@ test-firmware:
 	sh scripts/test-gateway-journal.sh
 	sh scripts/test-vendor-guard.sh
 	sh scripts/test-offload-policy.sh
+	bash scripts/test-offload-boot.sh
 	for f in mods/020-managed-switch-files/usr/lib/gateway-failover/board-qualification mods/020-managed-switch-files/usr/lib/gateway-failover/rtl-readback mods/020-managed-switch-files/usr/lib/gateway-failover/rtl-getter-probe openwrt/gateway-failover/* scripts/test-gateway-control.sh; do sh -n "$$f" || exit 1; done
 	bash scripts/test-gateway-control.sh
 	bash scripts/test-gateway-health-cgi.sh

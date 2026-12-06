@@ -61,10 +61,29 @@ native_services = {
     "qca-nss-ecm": ("start", "stop"),
     "shortcut-fe": ("start", "stop"),
 }
+offload_source = '. /usr/lib/gateway-failover/offload-boot.sh'
+offload_gate = offload_source + ' && gf_offload_stock_allowed'
+offload_start_guard = 'if ! { ' + offload_gate + '; }; then return 0; fi # AX53_OFFLOAD_BOOT_POLICY'
 for service, methods in native_services.items():
     patch("etc/init.d/" + service, [
-        ("\n" + name + "() {\n", "\n" + name + "() {\n    " + marker + "\n    " + source + "\n    " + guard + "\n")
+        ("\n" + name + "() {\n", "\n" + name + "() {\n    " + marker + "\n    " +
+         (offload_start_guard + "\n    " if name == "start" and service in ("qca-nss-ecm", "shortcut-fe") else "") +
+         source + "\n    " + guard + "\n")
         for name in methods
+    ])
+# Exactly the stock autoload list and service helper paths observed in the
+# original ROM. Keep all other module entries, including Wi-Fi/NSS drivers.
+boot_load = 'load_modules "$(ls /etc/modules.d/* | grep -v -e 33-qca-wifi-* -e button-poll)"'
+patch("etc/init.d/boot", [
+    ('\t' + boot_load,
+     '\tif ' + offload_gate + '; then # AX53_OFFLOAD_BOOT_POLICY\n\t\t' + boot_load +
+     '\n\telse\n\t\t' + boot_load.replace('-e button-poll)', "-e button-poll -e '^/etc/modules.d/53-shortcut-fe$')") +
+     '\n\tfi'),
+])
+for service, helpers in (("qca-nss-ecm", ("load_sfe", "load_ecm")), ("shortcut-fe", ("load_sfe_cm",))):
+    patch("etc/init.d/" + service, [
+        ("\n" + name + "() {\n", "\n" + name + "() {\n    " + offload_start_guard + "\n")
+        for name in helpers
     ])
 iface_guard = 'ax53_vendor_allowed || { logger -t ax53-switch "vendor L3 callback blocked"; exit 1; }'
 for hook in ("20-firewall", "20-nat", "01-ipv6", "03-lanv6", "08-switch_lut", "99-set_vlanid"):
@@ -83,5 +102,32 @@ for path, anchor in (
     ("etc/hotplug.d/iface/20-nat", 'nat_event network "$INTERFACE" ifup "$DEVICE" &'),
 ):
     patch(path, [(anchor, anchor[:-2] + " # AX53_SYNC_VENDOR_CALLBACK")])
+# MSCS is a real ECM holder on AX53. The stock Wi-Fi setup directly
+# changes its classifier and loads/unloads qca-nss-mscs. Guard just these
+# optional QoS blocks, not the remaining AP configuration or radio setup.
+# The normal stock path is unchanged whenever the writer policy allows it.
+wifi_source = offload_gate + ' && ' + source
+patch("lib/wifi/tplink.sh", [
+    ('\t\t\t### config mscs\n\t\t\tif [ "$wireless_qos_support" = "yes" ]; then',
+     '\t\t\t### config mscs\n\t\t\tif [ "$wireless_qos_support" = "yes" ] && { '+wifi_source+' && ax53_vendor_allowed; }; then # AX53_MSCS_WRITER_GUARD'),
+])
+# The alternate QCA configuration path has two independent module loads
+# plus per-VIF knobs. Keep the guard around the complete contiguous block.
+qca_mscs = (
+    '\t\tconfig_get hlos_tidoverride "$vif" hlos_tidoverride\n'
+    '\t\tif [ "$hlos_tidoverride" -eq 1 ]; then\n'
+    '\t\t\tinsmod qca-nss-mscs\n'
+    '\t\tfi\n\n'
+    '\t\t[ -n "$hlos_tidoverride" ] && "$device_if" "$ifname" hlos_tidoverride "$hlos_tidoverride"\n\n'
+    '\t\tconfig_get mscs "$vif" mscs 0\n'
+    '\t\tif [ "$mscs" -eq 1 ]; then\n'
+    '\t\t\tinsmod qca-nss-mscs\n'
+    '\t\tfi\n'
+    '\t\t[ -n "$mscs" ] && "$device_if" "$ifname" mscs "$mscs"'
+)
+patch("lib/wifi/qcawificfg80211.sh", [
+    (qca_mscs, '\t\tif '+wifi_source+' && ax53_vendor_allowed; then # AX53_MSCS_WRITER_GUARD\n'+qca_mscs+'\n\t\tfi'),
+])
+
 for target, text in planned.items():
     target.write_text(text)

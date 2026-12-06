@@ -16,6 +16,7 @@ DATA="${GF_DATA_ROOT:-/tp_data}/gateway-failover"
 . "$LIB/managed-profile.sh"
 . "$LIB/vendor-guard.sh"
 . "$LIB/offload-policy.sh"
+. "$LIB/offload-boot.sh"
 . "$LIB/commission-profile.sh"
 KEY="$DATA/control.key"
 fail() { echo "board qualification: $*" >&2; exit 1; }
@@ -46,9 +47,9 @@ control_matches() {
 offload_off() {
     local modules
     modules=$(cat /proc/modules) || return 1
-    if printf '%s\n' "$modules" | grep -Ei '^(ecm|ecm_ovs|qca_nss_ecm|shortcut_fe|shortcut_fe_cm|shortcut_fe_ipv6|shortcut_fe_drv|fast_classifier|sfe|qca_nss_ppe|ppe_drv)([[:space:]]|$)' >/dev/null; then return 1; fi
+    if printf '%s\n' "$modules" | grep -Ei '^(ecm|ecm_ovs|qca_nss_ecm|qca_nss_mscs|shortcut_fe|shortcut_fe_cm|shortcut_fe_ipv6|shortcut_fe_drv|fast_classifier|sfe|qca_nss_ppe|ppe_drv)([[:space:]]|$)' >/dev/null; then return 1; fi
     # A built-in driver may not appear in /proc/modules.
-    for mod in ecm ecm_ovs qca_nss_ecm shortcut_fe shortcut_fe_cm shortcut_fe_ipv6 shortcut_fe_drv fast_classifier sfe qca_nss_ppe ppe_drv; do
+    for mod in ecm ecm_ovs qca_nss_ecm qca_nss_mscs shortcut_fe shortcut_fe_cm shortcut_fe_ipv6 shortcut_fe_drv fast_classifier sfe qca_nss_ppe ppe_drv; do
         [ ! -d "/sys/module/$mod" ] || return 1
     done
 }

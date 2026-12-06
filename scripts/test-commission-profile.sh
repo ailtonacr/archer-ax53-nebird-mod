@@ -3,6 +3,7 @@
 set -eu
 ROOT=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
 . "$ROOT/mods/020-managed-switch-files/usr/lib/gateway-failover/commission-profile.sh"
+. "$ROOT/mods/020-managed-switch-files/usr/lib/gateway-failover/offload-boot.sh"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 data="$tmp/data/gateway-failover"; lib="$tmp/lib"; stock="$tmp/stock"
@@ -19,6 +20,11 @@ receipt="$tmp/receipt"
 gf_commission_receipt_write "$receipt" "$token"
 [ "$(gf_commission_receipt_read "$receipt")" = "$token" ]
 [ "$(stat -c %a "$receipt")" = 600 ]
+gf_offload_boot_write "$data/offload-boot.conf" software-only
+[ "$(gf_commission_digest "$data" "$lib" "$stock")" != "$token" ]
+gf_offload_boot_write "$data/offload-boot.conf" stock
+[ "$(gf_commission_digest "$data" "$lib" "$stock")" = "$token" ]
+
 for path in "$lib/offload-policy.sh" "$lib/transaction-profile.sh" "$stock/usr/bin/timeout" "$stock/etc/hotplug.d/iface/99-set_vlanid" "$stock/usr/share/licenses/ax53-timeout/receipt.json"; do
     cp "$path" "$tmp/saved"
     printf 'changed\n' >> "$path"

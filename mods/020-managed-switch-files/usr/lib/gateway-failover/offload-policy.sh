@@ -5,7 +5,7 @@ gf_offload_stop_plan() (
     local modules="$1" root="$2" snapshot final mod loaded present ref count h holder order target sfe=0 ecm=0
     [ -r "$modules" ] && [ -d "$root" ] || return 1
     snapshot=$(cat "$modules") || return 1
-    for mod in shortcut_fe_cm fast_classifier ecm_ovs ecm shortcut_fe shortcut_fe_ipv6 shortcut_fe_drv qca_nss_ecm sfe qca_nss_ppe ppe_drv; do
+    for mod in shortcut_fe_cm fast_classifier ecm_ovs ecm qca_nss_mscs shortcut_fe shortcut_fe_ipv6 shortcut_fe_drv qca_nss_ecm sfe qca_nss_ppe ppe_drv; do
         loaded=0; present=0
         if printf '%s\n' "$snapshot" | grep -Eq "^$mod[[:space:]]"; then loaded=1; fi
         if [ -d "$root/$mod" ]; then present=1; fi
