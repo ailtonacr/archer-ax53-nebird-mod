@@ -12,7 +12,8 @@ import sys
 text=Path(sys.argv[1]).read_text()
 start=text.index("fallback_reset_rebuild() {")
 end=text.index("\nrequire_recovery() {",start)
-Path(sys.argv[2]).write_text(text[start:end]+"\n")
+profile=text[text.index("boot_recovery_profile() {"):start]
+Path(sys.argv[2]).write_text(profile+text[start:end]+"\n")
 PY
 . "$tmp/functions.sh"
 LIB="$tmp/lib" RUN="$tmp/run" DATA="$tmp/data" GF_CONTROL_VID=99
@@ -22,8 +23,11 @@ mkdir -p "$LIB" "$RUN" "$DATA"
 printf 'stable:FAILOVER\n' > "$DATA/journal"
 cat > "$QUAL" <<'QUAL'
 #!/bin/sh
-[ "$1" = verify-fallback-reset ] || exit 1
-printf 'gate\n' >> "$TRACE"
+case "$1" in
+    control-vid) printf '%s\n' "${ALT_CONTROL:-99}";;
+    verify-fallback-reset) printf 'gate\n' >> "$TRACE";;
+    *) exit 1;;
+esac
 QUAL
 chmod 0755 "$QUAL"
 cat > "$LIB/rtl-ownership" <<'OWNER'
@@ -36,6 +40,13 @@ esac
 OWNER
 chmod 0755 "$LIB/rtl-ownership"
 export QUAL TRACE="$tmp/trace"
+gf_control_load() { GF_CONTROL_VID=99; }
+gf_l3_load() { :; }
+boot_recovery_profile
+[ "$control" = 99 ] && [ "$GF_CONTROL_VID" = 99 ]
+ALT_CONTROL=100; export ALT_CONTROL
+if boot_recovery_profile; then exit 1; fi
+unset ALT_CONTROL
 gf_lock_owned_by_ancestor() { :; }
 gf_journal_is() { [ "$(cat "$1")" = "$2" ]; }
 gf_journal_write() { printf '%s\n' "$2" > "$1"; }

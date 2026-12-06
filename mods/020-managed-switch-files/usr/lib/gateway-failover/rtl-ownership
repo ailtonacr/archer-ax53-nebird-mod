@@ -58,8 +58,14 @@ mode_read() {
     [ -f "$DATA/config" ] && [ ! -L "$DATA/config" ] || return 1
     value=$(awk -F= '
         /^#/ || /^$/ {next}
-        NF!=2 || $1!="mode" || seen++ {bad=1}
-        END{if(bad||seen!=1||$2!~/^(disabled|observe|lab|auto)$/)exit 1;print $2}
+        NF!=2 || $1 !~ /^(mode|interval|fail_samples|recovery_samples|auto_return)$/ || seen[$1]++ {bad=1;next}
+        {v[$1]=$2;n++}
+        END {
+            if(bad || n!=5 || v["mode"] !~ /^(disabled|observe|lab|auto)$/ ||
+                v["interval"] !~ /^[1-9][0-9]*$/ || v["fail_samples"] !~ /^[1-9][0-9]*$/ ||
+                v["recovery_samples"] !~ /^[1-9][0-9]*$/ || v["auto_return"] !~ /^[01]$/)exit 1
+            print v["mode"]
+        }
     ' "$DATA/config") || return 1
     printf '%s\n' "$value"
 }

@@ -28,7 +28,9 @@ case "$1" in
         case "${RTL_TEST_ACTION:-ok}" in
             fail) printf 'partial-output\n'; exit 1;;
             mutate) printf 'partial-output\n'; printf 'changed\n' >> "$GF_DATA_ROOT/gateway-failover/platform.conf";;
-            mode-drift) printf 'mode=auto\n' > "$GF_DATA_ROOT/gateway-failover/config";;
+            mode-drift)
+                sed 's/^mode=lab$/mode=auto/' "$GF_DATA_ROOT/gateway-failover/config" > "$GF_LIB_ROOT/new-config"
+                mv "$GF_LIB_ROOT/new-config" "$GF_DATA_ROOT/gateway-failover/config";;
             journal-drift) printf 'stable:FAILOVER\n' > "$GF_DATA_ROOT/gateway-failover/journal";;
             freeze-drift) cp "$GF_RUN_ROOT/ax53-network.lock/owner" "$GF_RUN_ROOT/gateway-failover.arm.pending";;
             ok) :;;
@@ -67,7 +69,13 @@ MANAGED
 cat > "$data/gateway-failover/platform.conf" <<'PROFILE'
 fixture-profile
 PROFILE
-printf 'mode=lab\n' > "$data/gateway-failover/config"
+cat > "$data/gateway-failover/config" <<'POLICY'
+mode=lab
+interval=5
+fail_samples=6
+recovery_samples=24
+auto_return=0
+POLICY
 printf 'stable:NORMAL\n' > "$data/gateway-failover/journal"
 : > "$run/switch-set.lock"
 export GF_LIB_ROOT="$lib" GF_DATA_ROOT="$data" GF_RUN_ROOT="$run"
@@ -85,13 +93,15 @@ if "$lib/rtl-ownership" assert-transition 99 > "$tmp/out" 2>"$tmp/err"; then exi
 [ "$(invoke)" = raw-scoped-capture ]
 
 # No operational owner or disarmed mode means no acquisition.
-printf 'mode=disabled\n' > "$data/gateway-failover/config"
+sed 's/^mode=lab$/mode=disabled/' "$data/gateway-failover/config" > "$tmp/config"
+cp "$tmp/config" "$data/gateway-failover/config"
 if invoke > "$tmp/out" 2>"$tmp/err"; then exit 1; fi
 [ ! -s "$tmp/out" ]
 if "$lib/rtl-ownership" assert-transition 99 > "$tmp/out" 2>"$tmp/err"; then exit 1; fi
 [ ! -s "$tmp/out" ]
 rm -f "$run/gateway-failover.arm.pending"
-printf 'mode=lab\n' > "$data/gateway-failover/config"
+sed 's/^mode=disabled$/mode=lab/' "$data/gateway-failover/config" > "$tmp/config"
+cp "$tmp/config" "$data/gateway-failover/config"
 
 # Any extant writer lease is a live blocker, not a stale marker.
 lease_root="$run/gateway-failover.vendor"
@@ -126,7 +136,13 @@ if RTL_TEST_ACTION=mutate invoke > "$tmp/out" 2>"$tmp/err"; then exit 1; fi
 for action in mode-drift journal-drift freeze-drift; do
     if RTL_TEST_ACTION="$action" invoke > "$tmp/out" 2>"$tmp/err"; then exit 1; fi
     [ ! -s "$tmp/out" ]
-    printf 'mode=lab\n' > "$data/gateway-failover/config"
+    cat > "$data/gateway-failover/config" <<'POLICY'
+mode=lab
+interval=5
+fail_samples=6
+recovery_samples=24
+auto_return=0
+POLICY
     printf 'stable:NORMAL\n' > "$data/gateway-failover/journal"
     rm -f "$run/gateway-failover.arm.pending"
 done

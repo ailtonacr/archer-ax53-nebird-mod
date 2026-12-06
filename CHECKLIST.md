@@ -47,6 +47,8 @@ Fonte canônica da infraestrutura: Obsidian `Infraestrutura/Homelab/`; este chec
 
 ## B — Gates antes do build final
 
+**Correções adicionais A12/A24 (06/12):** `rtl-ownership` agora interpreta os cinco campos do arquivo de política real; o parser anterior rejeitava a configuração normal por esperar apenas `mode`. `verify-fallback-boot` e `rebuild-fallback-reset` agora carregam board e L3 explicitamente antes da operação (o preflight normal não pode validar um ASIC resetado). Regressões direcionadas usam política de cinco campos, drift para outro modo válido e recusa VID divergente. Permanecem Parciais: cobertura física dos escritores, teste real de cold boot/isolamento e timeout ARM.
+
 | ID | Status | Trabalho | Evidência atual / critério para concluir |
 | --- | --- | --- | --- |
 | B01 | Parcial | Cobertura de testes | Suíte integral não repetida conforme stop point anterior. Testes direcionados desta rodada: `test-rtl-ownership.sh` (admissão live e reset audit com collector sintético), `test-fallback-reset-recovery.sh` (ordem/falha antes WAN), `test-vid1-transition.sh` (rebind contíguo entre boots), `test-gateway-failover.sh` (164 injeções e CLI reset-route fixture), `test-vid1-platform.sh`, vendor guard e commission; `test-managed-switch.sh` em Docker isolado Lua 5.1 verificou staging e guards diretos/phyport. Logs/RC: `~/projects/router_turbo/ax53-final-a12-a24.UnB649/`. Sintéticos não são evidência física. ARM e hardware continuam pendentes. Nova regressão de drift: backend corrigido RC0 em cópia privada com Bash host (proxy usa dash; shebang alterado somente na cópia), backend anterior RC1 no caso mode-drift. Sintaxe sh -n e diff --check OK; logs /workspace/router_turbo/ax53-context-drift.NVJLZu/. Não é suite ARM/integral. |

@@ -205,6 +205,15 @@ fallback_boot_gate() {
     elapsed=$(awk 'NR==1&&$1~/^[0-9]+\.[0-9]+$/{print int($1);ok=1}END{exit !ok}' /proc/uptime) || return 1
     [ "$elapsed" -ge 360 ]
 }
+# Boot repair cannot use normal preflight: a reset ASIC or an old VID1 owner
+# is precisely what this explicit path must inspect. Load the same validated
+# profiles without claiming that the physical layout has passed preflight.
+boot_recovery_profile() {
+    gf_control_load "$DATA/board.conf" &&
+        gf_l3_load "$DATA/platform.conf" || return 1
+    control=$("$QUAL" control-vid) || return 1
+    [ "$control" = "$GF_CONTROL_VID" ]
+}
 fallback_reset_rebuild() {
     local state
     gf_lock_owned_by_ancestor "$RUN/ax53-network.lock" || return 1
@@ -252,9 +261,13 @@ require_recovery() {
 }
 case "${1:-}" in
     control-plan) "$QUAL" control-plan; exit $?;;
-    verify-fallback-boot) fallback_boot_gate stable:FAILOVER; exit $?;;
+    verify-fallback-boot)
+        boot_recovery_profile && fallback_boot_gate stable:FAILOVER
+        exit $?;;
     verify-fallback-reset) "$QUAL" verify-fallback-reset; exit $?;;
-    rebuild-fallback-reset) fallback_reset_rebuild; exit $?;;
+    rebuild-fallback-reset)
+        boot_recovery_profile && fallback_reset_rebuild
+        exit $?;;
     install-vid1) vid1_maintenance install; exit $?;;
     remove-vid1) vid1_maintenance remove; exit $?;;
     restore-vid1-normal-boot) vid1_maintenance restore-normal; exit $?;;

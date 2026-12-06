@@ -63,6 +63,8 @@ A/B são pré-condições do build final C; D é homologação da imagem. Não e
 
 ## Decisão posterior — 2026-12-06: revisão de A10
 
+Correção posterior no código de A12/A24: o backend deve ler todos os cinco campos da política real e o dispatcher de recuperação deve carregar board/L3 antes de chamar os gates sem preflight. Ambos os defeitos foram corrigidos com testes direcionados, não homologação física. Ver `docs/GATEWAY-FAILOVER.md` e o checklist.
+
 O operador substituiu a exigência de inventário completo a cada verificação por readback operacional de sete VIDs (1–5, controle, 4094), sete portas/PVID/prioridades/ptype e registradores ingress/accept. Inventário full apenas para homologação, auditoria de boot e sob demanda. Coletor e classificador dos dois escopos implementados; diagnose-vid1-state usa o caminho limitado (1–10 s). A decisão anterior de inviabilidade da leitura full no hot path permanece como evidência histórica, mas não impede o novo contrato. Não reintroduzir a exigência de 4094 VIDs por transição. A10 depende agora da prova de exclusividade A12/invariância dos VIDs omitidos desde auditoria, isolamento físico e benchmark real. Não confundir leitura de escopo reduzido com prova de autoridade; manter fail-closed até critérios satisfeitos.
 
 ## Continuidade — estabilidade do contexto de aquisição
