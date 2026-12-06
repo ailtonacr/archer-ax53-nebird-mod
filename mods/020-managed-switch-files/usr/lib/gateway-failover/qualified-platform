@@ -147,6 +147,7 @@ case "$1" in
         rtl_verify fenced "$control" || rtl_verify fallback "$control";;
     local-services-off) gf_l3_off && "$QUAL" verify-native-services-off && "$QUAL" verify-l3-off;;
     probe-primary) "$QUAL" probe-primary;;
+    wan-indicator) "$QUAL" wan-indicator;;
     commission-token) "$QUAL" commission-token;;
     primary-ready-isolated) "$QUAL" verify-primary-ready-isolated;;
     verify-primary-forwarding) "$QUAL" verify-primary-forwarding;;

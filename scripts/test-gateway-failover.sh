@@ -238,3 +238,12 @@ if ax53_vendor_allowed; then echo "vendor writer allowed in auto" >&2; exit 1; f
     if fo_wait_wan_trial; then exit 1; fi
     [ "$attempts" -eq 1 ]
 )
+
+# Native LED command plan is a pure policy; never operate actual LEDs here.
+for tuple in 'primary healthy green' 'primary down orange' 'primary upstream-down orange' 'primary ready unknown' 'primary local-reachable unknown' 'fallback healthy green' 'fallback upstream-down orange' 'fallback ready unknown' 'fallback unknown unknown'; do
+    set -- $tuple
+    [ "$(fo_wan_indicator "$1" "$2")" = "$3" ] || exit 1
+done
+[ "$(fo_led_actions green)" = "$(printf '%s\n' WAN0_OFF WAN1_ON)" ]
+[ "$(fo_led_actions orange)" = "$(printf '%s\n' WAN1_OFF WAN0_ON)" ]
+if fo_led_actions unknown; then exit 1; fi

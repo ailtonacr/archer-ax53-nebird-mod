@@ -248,3 +248,7 @@ Source extraction was refined to preserve stock absolute symlink targets as opaq
 ### Reproducible ARM timeout dependency recipe
 
 `scripts/prepare-arm-timeout.sh COREUTILS_TAR TRUSTED_SHA256 VERSION NEW_OUTPUT_DIR [JOBS]` compiles only the GNU timeout dependency in a pre-provisioned offline cross-toolchain. Validates trusted source SHA256 before extraction, cross compiler tuple, conservative ARMv7 soft-float flags and static ELF; captures configure/compiler/build evidence and license. Requires Python 3.12+ and a known toolchain/source, never fetches packages. The binary is not qualified by compilation: run the v2 contract on isolated ARM and record the receipt. Not executed in the remote session, no ARM compiler/sysroot/source tar available. No firmware build.
+
+### WAN LED health policy (A25)
+
+The active primary must have authenticated WAN health plus verified primary forwarding; fallback must have qualified L3 state and external ICMP on the actual fallback source/FIB path. `ax53-failover wan-indicator` reports green/orange/unknown; `wan-led-plan` emits the two known native command names, never executes them. `ready`, local ICMP, ambiguous layout and stale/unverified observations cannot yield green. The stock `switch_led` daemon is started by S99zswitch_led and also handles link indicators; automatic LED writes remain blocked until native ownership/integration is proven. Do not kill that daemon or change stock LED behavior just to show green. Regression policy cases added.

@@ -62,6 +62,7 @@ platform preflight || exit 1
 case "${1:-}" in
     preflight) exit 0;;
     probe-primary) platform probe-primary;;
+    wan-indicator) platform wan-indicator;;
     commission-token) platform commission-token;;
     takeover) gf_takeover;;
     verify-takeover) gf_verify_takeover;;

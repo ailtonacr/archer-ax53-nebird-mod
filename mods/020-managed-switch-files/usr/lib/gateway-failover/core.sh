@@ -55,3 +55,20 @@ fo_wait_wan_trial() {
     done
     return 1
 }
+
+# WAN indicator describes the active gateway's own verified forwarding.
+# Peer readiness and local ICMP alone must never light the green LED.
+fo_wan_indicator() {
+    case "$1:$2" in
+        primary:healthy|fallback:healthy) echo green;;
+        primary:down|primary:upstream-down|fallback:upstream-down) echo orange;;
+        *) echo unknown;;
+    esac
+}
+fo_led_actions() {
+    case "$1" in
+        green) printf '%s\n' WAN0_OFF WAN1_ON;;
+        orange) printf '%s\n' WAN1_OFF WAN0_ON;;
+        *) return 1;;
+    esac
+}

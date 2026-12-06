@@ -389,6 +389,30 @@ case "${1:-}" in
             case "$reply" in healthy) return 0;; ready|upstream-down) return 1;; *) return 2;; esac
         }
         fo_wait_wan_trial;;
+    wan-indicator)
+        if layout_matches primary && gf_l3_off && native_off; then
+            result=$(health) || { echo unknown; exit 0; }
+            rc=2
+            if [ "$result" = healthy ]; then rc=0; primary_forwarding || rc=$?; fi
+            layout_matches primary && control_matches || { echo unknown; exit 0; }
+            fo_wan_indicator primary "$(fo_signed_probe primary "$result" "$rc")"
+        elif layout_matches fallback && gf_probe_available && native_off && owned_rules && gf_l3_verify; then
+            # Confirm the selected source's FIB path before testing either
+            # external address. This is router connectivity, not a client
+            # throughput or DNS availability claim.
+            failed=0; result=unknown
+            for target in 1.1.1.1 8.8.8.8; do
+                gf_route_via_wan "$target" "$GF_WAN_IP" "" || { echo unknown; exit 0; }
+                if ping -I "$GF_WAN_IP" -c 1 -W 1 "$target" >/dev/null 2>&1; then
+                    result=healthy; break
+                else rc=$?; [ "$rc" -eq 1 ] || { echo unknown; exit 0; }; fi
+                failed=$((failed+1))
+            done
+            [ "$failed" -ne 2 ] || result=upstream-down
+            layout_matches fallback && gf_l3_verify && control_matches || { echo unknown; exit 0; }
+            fo_wan_indicator fallback "$result"
+        else echo unknown
+        fi;;
     verify-primary-wan-final)
         layout_matches wan-test && gf_l3_off && native_off &&
             [ "$(health)" = healthy ] && layout_matches wan-test && control_matches;;

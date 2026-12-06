@@ -573,6 +573,21 @@ case "${1:-}" in
         # Candidate diagnostics only. Never writes the receipt or policy.
         "$LIB/rtl-getter-probe" "$3" "$4"
         ;;
+    wan-indicator)
+        # Read-only diagnostic; do not compete with the stock switch_led
+        # daemon (which also owns LAN/link indicators). No green without
+        # live qualification and a verified stable gateway.
+        acquire; read_conf
+        gf_journal_stable "$JOURNAL" && adapter_ok || { echo unknown; exit 0; }
+        result=$(bounded_adapter 20 wan-indicator) || result=unknown
+        case "$result" in green|orange|unknown) echo "$result";; *) echo unknown;; esac
+        ;;
+    wan-led-plan)
+        acquire; read_conf
+        gf_journal_stable "$JOURNAL" && adapter_ok || die "WAN indication not qualified"
+        result=$(bounded_adapter 20 wan-indicator) || die "WAN indication unknown"
+        fo_led_actions "$result" || die "WAN indication unknown"
+        ;;
     diagnostics)
         # Read only; no config creation or secret disclosure.
         bounded_adapter 25 diagnostics ;;
@@ -706,5 +721,5 @@ case "${1:-}" in
         load_state; reconcile
         ;;
     runner-policy) acquire; read_conf; printf '%s %s\n' "$mode" "$interval" ;;
-    *) die "usage: ax53-failover init|status|tick|run|run-auto|prepare-control-linux --confirmed-local-lab|remove-control-linux --confirmed-local-lab|recover-control-linux --confirmed-local-lab|prepare-ecm --confirmed-local-lab|set-lab --confirmed-local-lab|authorize-auto --validated-local-lab|set-auto|set-auto-return 0|1|manual-takeover --confirmed-local-lab|manual-return|set-observe|set-disabled|reconcile-normal|reconcile-fallback|recover-isolated|recover-primary|diagnose-rtl --confirmed-local-lab ABI CONTROL_VID|diagnostics|lock-status|recover-locks --confirmed-quiescent" ;;
+    *) die "usage: ax53-failover init|status|tick|run|run-auto|prepare-control-linux --confirmed-local-lab|remove-control-linux --confirmed-local-lab|recover-control-linux --confirmed-local-lab|restore-control-boot --confirmed-local-lab|cleanup-control-boot --confirmed-local-lab|restore-fallback-boot --confirmed-local-lab|prepare-ecm --confirmed-local-lab|wan-indicator|wan-led-plan|set-lab --confirmed-local-lab|authorize-auto --validated-local-lab|set-auto|set-auto-return 0|1|manual-takeover --confirmed-local-lab|manual-return|set-observe|set-disabled|reconcile-normal|reconcile-fallback|recover-isolated|recover-primary|diagnose-rtl --confirmed-local-lab ABI CONTROL_VID|diagnostics|lock-status|recover-locks --confirmed-quiescent" ;;
 esac
