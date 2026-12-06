@@ -396,6 +396,18 @@ case "${1:-}" in
         bounded_adapter 90 "$1" || die "control Linux lifecycle incomplete; inspect control.pending"
         say "Linux control resources verified; physical membership unchanged"
         ;;
+    restore-control-boot|cleanup-control-boot)
+        [ "$#" -eq 2 ] && [ "$2" = --confirmed-local-lab ] || die "independent local recovery access required"
+        acquire; read_conf
+        [ ! -e "$SWITCH_PENDING" ] && [ ! -L "$SWITCH_PENDING" ] || die "managed-switch transition pending"
+        gf_journal_is "$JOURNAL" stable:NORMAL || die "boot repair requires verified normal journal"
+        freeze_writers diagnostic
+        # No gateway claim, ASIC mutation or primary reconnection. The board
+        # independently verifies primary layout and exact resource ownership.
+        bounded_adapter 90 "$1" || die "control boot repair incomplete; preserve durable intent"
+        rm -f "$STATE"
+        say "control boot repair completed; normal qualification still required"
+        ;;
     prepare-ecm)
         [ "$#" -eq 2 ] && [ "$2" = --confirmed-local-lab ] || die "local recovery access required"
         acquire; read_conf

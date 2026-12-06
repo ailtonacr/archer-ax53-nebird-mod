@@ -166,7 +166,7 @@ preflight() {
     command -v hexdump >/dev/null || command -v od >/dev/null || return 1
     gf_health_nonce >/dev/null || return 1
     command -v arping >/dev/null || return 1
-    [ -f "$DATA/control.profile" ] && cmp -s "$DATA/board.conf" "$DATA/control.profile" || return 1
+    control_profile_matches || return 1
     gf_health_key_ok "$KEY" && gf_hmac_selftest && control_matches && native_off || return 1
     # A partial probe lifecycle is allowed only during durable transition
     # recovery. Stable primary/fallback must have their exact route state.
@@ -181,43 +181,85 @@ preflight() {
     if layout_matches fallback; then gf_probe_available; return $?; fi
     return 1
 }
+control_profile_matches() {
+    [ -f "$DATA/control.profile" ] && [ ! -L "$DATA/control.profile" ] &&
+        [ -f "$DATA/board.conf" ] && [ ! -L "$DATA/board.conf" ] &&
+        cmp -s "$DATA/board.conf" "$DATA/control.profile"
+}
+control_intent() {
+    local file="$DATA/control.pending" value bytes
+    [ -e "$file" ] || [ -L "$file" ] || { echo none; return 0; }
+    [ -f "$file" ] && [ ! -L "$file" ] || return 1
+    bytes=$(wc -c < "$file") || return 1
+    [ "$bytes" -le 16 ] || return 1
+    IFS= read -r value < "$file" || return 1
+    case "$value" in install|remove|boot) ;; *) return 1;; esac
+    [ "$bytes" -eq $((${#value}+1)) ] || return 1
+    printf '%s\n' "$value"
+}
+control_linux_absent() {
+    [ ! -e "/sys/class/net/$GF_CONTROL_IF" ] &&
+        gf_control_chains_absent && gf_probe_available && gf_control_route_available
+}
 control_maintenance_gate() {
-    local run="${GF_RUN_ROOT:-/var/run}" mode
+    local run="${GF_RUN_ROOT:-/var/run}" mode intent
     gf_lock_owned_by_ancestor "$run/ax53-network.lock" || return 1
-    [ -f "$run/gateway-failover.arm.pending" ] || return 1
+    [ -f "$run/gateway-failover.arm.pending" ] && [ ! -L "$run/gateway-failover.arm.pending" ] || return 1
     mode=$(sed -n 's/^mode=//p' "$DATA/config") || return 1
-    case "$mode" in disabled|observe) ;; *) return 1;; esac
-    gf_journal_normal_or_absent "$DATA/journal" || return 1
-    if [ "$1" = recover ]; then
-        [ -f "$DATA/control.profile" ] && cmp -s "$DATA/board.conf" "$DATA/control.profile" || return 1
-        if [ -e "$DATA/control.pending" ]; then
-            grep -Eq '^(install|remove)$' "$DATA/control.pending" || return 1
-        else
-            # A power loss after snapshot but before intent, or after
-            # clearing intent: never touch an active interface here.
-            [ ! -e "/sys/class/net/$GF_CONTROL_IF" ] && gf_control_chains_absent && gf_probe_available || return 1
-        fi
-    else
-        [ ! -e "$DATA/control.pending" ] || return 1
-    fi
+    intent=$(control_intent) || return 1
+    case "$1" in
+        boot|boot-cleanup)
+            case "$mode" in disabled|observe|lab|auto) ;; *) return 1;; esac
+            gf_journal_is "$DATA/journal" stable:NORMAL && control_profile_matches && layout_matches primary || return 1
+            if [ "$1" = boot ]; then [ "$intent" = none ] && control_linux_absent || return 1
+            else [ "$intent" = boot ] || return 1; fi;;
+        install|remove|recover)
+            case "$mode" in disabled|observe) ;; *) return 1;; esac
+            gf_journal_normal_or_absent "$DATA/journal" || return 1
+            if [ "$1" = recover ]; then
+                control_profile_matches || return 1
+                case "$intent" in install|remove) ;; none) control_linux_absent || return 1;; *) return 1;; esac
+            else
+                [ "$intent" = none ] || return 1
+            fi
+            { layout_matches primary || { [ "$1" != install ] && layout_matches unarmed; }; } || return 1;;
+        *) return 1;;
+    esac
     firmware_matches && gf_managed_profile_matches "$DATA/../managed-switch/config" &&
-        { layout_matches primary || { [ "$1" != install ] && layout_matches unarmed; }; } &&
         gf_l3_off && native_off && ax53_vendor_quiescent
 }
 control_begin() {
-    # Durable profile ownership before first Linux mutation.
-    cp "$DATA/board.conf" "$DATA/control.profile.tmp.$$" &&
-        mv "$DATA/control.profile.tmp.$$" "$DATA/control.profile" &&
-        printf '%s\n' "$1" > "$DATA/control.pending.tmp.$$" &&
-        mv "$DATA/control.pending.tmp.$$" "$DATA/control.pending" && sync
+    # Durable profile ownership and intent before the first Linux mutation.
+    local tmp
+    [ "$(control_intent)" = none ] || return 1
+    case "$1" in install|remove|boot) ;; *) return 1;; esac
+    if [ -e "$DATA/control.profile" ] || [ -L "$DATA/control.profile" ]; then
+        control_profile_matches || return 1
+    else
+        [ "$1" = install ] || return 1
+        tmp=$(mktemp "$DATA/control.profile.tmp.XXXXXX") || return 1
+        if ! cp "$DATA/board.conf" "$tmp" || ! chmod 0600 "$tmp" || ! mv "$tmp" "$DATA/control.profile"; then
+            rm -f "$tmp"; return 1
+        fi
+    fi
+    tmp=$(mktemp "$DATA/control.pending.tmp.XXXXXX") || return 1
+    if ! printf '%s\n' "$1" > "$tmp" || ! sync || ! mv "$tmp" "$DATA/control.pending"; then
+        rm -f "$tmp"; return 1
+    fi
+    sync && [ "$(control_intent)" = "$1" ]
 }
 prepare_control_linux() {
-    control_maintenance_gate install || return 1
+    local operation="${1:-install}"
+    control_maintenance_gate "$operation" || return 1
     gf_health_key_ok "$KEY" && gf_hmac_selftest || return 1
     command -v vconfig >/dev/null && command -v sysctl >/dev/null || return 1
-    [ -d /sys/class/net/eth1 ] && [ ! -e "/sys/class/net/$GF_CONTROL_IF" ] || return 1
-    [ ! -e "$DATA/control.profile" ] && gf_control_route_available && gf_control_chains_absent && gf_probe_available || return 1
-    control_begin install || return 1
+    [ -d /sys/class/net/eth1 ] && control_linux_absent || return 1
+    case "$operation" in
+        install) [ ! -e "$DATA/control.profile" ] && [ ! -L "$DATA/control.profile" ] || return 1;;
+        boot) control_profile_matches || return 1;;
+        *) return 1;;
+    esac
+    control_begin "$operation" || return 1
     # Guard the interface before creating or bringing it up. Use the same
     # native vconfig applet as the stock IPTV scripts.
     gf_control_install_firewall &&
@@ -243,8 +285,8 @@ remove_control_linux() {
     rm -f "$DATA/control.pending" && sync && rm -f "$DATA/control.profile" && sync
 }
 recover_control_linux() {
-    local link addresses
-    control_maintenance_gate recover || return 1
+    local link addresses operation="${1:-recover}"
+    control_maintenance_gate "$operation" || return 1
     gf_control_partial_owned && gf_probe_partial_owned || return 1
     if [ -e "/sys/class/net/$GF_CONTROL_IF" ]; then
         link=$(ip -d link show dev "$GF_CONTROL_IF") || return 1
@@ -261,20 +303,27 @@ recover_control_linux() {
         gf_ip link set dev "$GF_CONTROL_IF" down && vconfig rem "$GF_CONTROL_IF" || return 1
     fi
     [ ! -e "/sys/class/net/$GF_CONTROL_IF" ] &&
-        gf_control_remove_partial && gf_probe_remove && { layout_matches primary || layout_matches unarmed; } || return 1
-    # Clear intent only after cleanup. An orphan profile is recoverable
-    # only when the interface and both chains are independently absent.
-    rm -f "$DATA/control.pending" && sync &&
-        rm -f "$DATA/control.profile" && sync
+        gf_control_remove_partial && gf_probe_remove && control_linux_absent || return 1
+    if [ "$operation" = boot-cleanup ]; then
+        # Keep persistent ownership; the operator can explicitly retry boot.
+        layout_matches primary && control_profile_matches || return 1
+        rm -f "$DATA/control.pending" && sync
+    else
+        { layout_matches primary || layout_matches unarmed; } || return 1
+        rm -f "$DATA/control.pending" && sync &&
+            rm -f "$DATA/control.profile" && sync
+    fi
 }
 case "${1:-}" in
-    preflight) [ ! -e "$DATA/control.pending" ] && preflight;;
+    preflight) [ "$(control_intent)" = none ] && preflight;;
     control-plan) gf_control_manifest;;
     prepare-ecm) prepare_ecm;;
     verify-offload-off) offload_off && ax53_vendor_quiescent;;
     prepare-control-linux) prepare_control_linux;;
     remove-control-linux) remove_control_linux;;
     recover-control-linux) recover_control_linux;;
+    restore-control-boot) prepare_control_linux boot;;
+    cleanup-control-boot) recover_control_linux boot-cleanup;;
     control-vid) printf '%s\n' "$GF_CONTROL_VID";;
     verify-control) [ "$#" -eq 2 ] && [ "$2" = "$GF_CONTROL_VID" ] && control_matches;;
     verify-layout) [ "$#" -eq 3 ] && [ "$3" = "$GF_CONTROL_VID" ] && layout_matches "$2";;

@@ -14,7 +14,7 @@ platform() {
 case "${1:-}" in
     control-plan) platform control-plan; exit $?;;
     prepare-ecm|verify-offload-off) platform "$1"; exit $?;;
-    prepare-control-linux|remove-control-linux|recover-control-linux|verify-writers-quiescent) platform "$1"; exit $?;;
+    prepare-control-linux|remove-control-linux|recover-control-linux|restore-control-boot|cleanup-control-boot|verify-writers-quiescent) platform "$1"; exit $?;;
     plan)
         [ "$#" -eq 3 ] || exit 2
         gf_layout "$2" "$3"; exit $?;;

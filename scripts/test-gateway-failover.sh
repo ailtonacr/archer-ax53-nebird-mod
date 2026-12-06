@@ -68,7 +68,7 @@ if sh "$CLI" tick; then echo "FAIL unqualified auto" >&2; exit 1; fi
 cat > "$GF_LIB_ROOT/board-adapter" <<'EOF'
 #!/bin/sh
 case "$1" in
- preflight|takeover|verify-takeover|verify-return|verify-writers-quiescent|prepare-ecm|verify-offload-off|prepare-control-linux|remove-control-linux|recover-control-linux) exit 0;;
+ preflight|takeover|verify-takeover|verify-return|verify-writers-quiescent|prepare-ecm|verify-offload-off|prepare-control-linux|remove-control-linux|recover-control-linux|restore-control-boot|cleanup-control-boot) exit 0;;
  return) [ ! -f "$GF_DATA_ROOT/compensated-return" ] || exit 42; exit 0;;
  recover-isolated) [ ! -e "$GF_DATA_ROOT/recovery-fail" ] && : > "$GF_DATA_ROOT/isolated";;
  verify-isolated) [ -f "$GF_DATA_ROOT/isolated" ];;
@@ -90,7 +90,11 @@ if sh "$CLI" prepare-control-linux; then exit 1; fi
 sh "$CLI" prepare-control-linux --confirmed-local-lab
 sh "$CLI" remove-control-linux --confirmed-local-lab
 sh "$CLI" recover-control-linux --confirmed-local-lab
+if sh "$CLI" restore-control-boot --confirmed-local-lab; then exit 1; fi
 sh "$CLI" set-lab --confirmed-local-lab
+if sh "$CLI" restore-control-boot; then exit 1; fi
+sh "$CLI" restore-control-boot --confirmed-local-lab
+sh "$CLI" cleanup-control-boot --confirmed-local-lab
 if sh "$CLI" prepare-ecm --confirmed-local-lab; then exit 1; fi
 if sh "$CLI" prepare-control-linux --confirmed-local-lab; then exit 1; fi
 if sh "$CLI" remove-control-linux --confirmed-local-lab; then exit 1; fi
@@ -101,6 +105,8 @@ for n in 1 2 3 4 5 6 7; do tick; done
 grep -qx stable:NORMAL "$GF_DATA_ROOT/gateway-failover/journal"
 sh "$CLI" manual-takeover --confirmed-local-lab
 grep -qx stable:FAILOVER "$GF_DATA_ROOT/gateway-failover/journal"
+if sh "$CLI" restore-control-boot --confirmed-local-lab; then exit 1; fi
+if sh "$CLI" cleanup-control-boot --confirmed-local-lab; then exit 1; fi
 if sh "$CLI" set-disabled; then exit 1; fi
 echo healthy > "$GF_DATA_ROOT/probe"
 if sh "$CLI" manual-return --confirmed-local-lab; then exit 1; fi

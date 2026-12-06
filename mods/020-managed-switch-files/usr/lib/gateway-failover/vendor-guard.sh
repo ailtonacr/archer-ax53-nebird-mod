@@ -3,7 +3,8 @@
 ax53_vendor_policy_allows() {
     local data="${GF_DATA_ROOT:-/tp_data}/gateway-failover"
     local run="${GF_RUN_ROOT:-/var/run}" mode journal
-    [ ! -e "$run/gateway-failover.arm.pending" ] && [ ! -e "$data/control.pending" ] || return 1
+    [ ! -e "$run/gateway-failover.arm.pending" ] && [ ! -L "$run/gateway-failover.arm.pending" ] &&
+        [ ! -e "$data/control.pending" ] && [ ! -L "$data/control.pending" ] || return 1
     . "${GF_LIB_ROOT:-/usr/lib/gateway-failover}/process-lock.sh" || return 1
     gf_journal_normal_or_absent "$data/journal" || return 1
     if [ -f "$data/config" ]; then
