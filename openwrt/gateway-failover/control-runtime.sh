@@ -19,8 +19,14 @@ gf_owrt_control_ready() {
     printf '%s\n' "$addr" | awk '$1=="inet6" && $0!~/scope link([[:space:]]|$)/{bad=1}END{exit bad}' || return 1
     route=$(ip -4 route get "$GF_CONTROL_IP" from "$GF_PEER_IP") || return 1
     printf '%s\n' "$route" | awk -v d="$dev" -v a="$GF_CONTROL_IP" '
-        NR==1 && $1==a {for(i=1;i<NF;i++){if($i=="via")bad=1;if($i=="dev" && $(i+1)==d)ok=1}}
-        END{exit !(ok&&!bad)}'
+        NR==1 {
+            if($1!=a)bad=1
+            for(i=1;i<=NF;i++){
+                if($i=="via"||$i=="unreachable"||$i=="prohibit"||$i=="blackhole")bad=1
+                if($i=="dev"){nd++;if($(i+1)!=d)bad=1}
+            }
+        }
+        END{exit !(NR>=1&&nd==1&&!bad)}'
 }
 gf_owrt_forwarding() { cat /proc/sys/net/ipv4/ip_forward; }
 gf_owrt_firewall_present() {
@@ -91,8 +97,14 @@ gf_owrt_primary_state() {
     route=$(ip -4 route show default) || { echo not-ready; return; }
     [ -n "$route" ] || { echo ready; return; }
     printf '%s\n' "$route" | awk -v d="$dev" -v gateway="$GF_UPSTREAM" '
-        $1=="default"{n++;for(i=2;i<NF;i++){if($i=="via"&&$(i+1)==gateway)gw=1;if($i=="dev"&&$(i+1)==d)dev=1}}
-        END{exit !(n==1&&gw&&dev)}' || { echo not-ready; return; }
+        $1=="default"{
+            n++;for(i=2;i<=NF;i++){
+                if($i=="via"){ng++;if($(i+1)!=gateway)bad=1}
+                if($i=="dev"){nd++;if($(i+1)!=d)bad=1}
+            }
+        }
+        NF>0 && $1!="default"{bad=1}
+        END{exit !(n==1&&ng==1&&nd==1&&!bad)}' || { echo not-ready; return; }
     gf_owrt_route_matches "$GF_UPSTREAM" "$wan_ip" "" "" || { echo not-ready; return; }
     if ping -I "$wan_ip" -c 1 -W 1 "$GF_UPSTREAM" >/dev/null 2>&1; then :
     else rc=$?; [ "$rc" -eq 1 ] && echo upstream-down || echo not-ready; return; fi

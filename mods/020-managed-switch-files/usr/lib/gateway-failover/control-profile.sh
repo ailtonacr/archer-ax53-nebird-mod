@@ -1,7 +1,8 @@
 # Data-only board profile. A dedicated /30 must be reserved independently.
 gf_control_load() {
     local row
-    [ -f "$1" ] || return 1
+    [ -f "$1" ] && [ ! -L "$1" ] || return 1
+    [ "$(wc -c < "$1")" -le 4096 ] || return 1
     row=$(awk -F= '
         function ipv4(s,a,n,i) {
             n=split(s,a,"."); if(n!=4)return 0
