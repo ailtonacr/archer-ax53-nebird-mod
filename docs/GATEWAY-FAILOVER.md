@@ -483,7 +483,7 @@ Targeted validation after these changes: shell syntax/py_compile and `git diff -
 
 Durable per-test logs/return codes for the final targeted rerun: `~/projects/router_turbo/ax53-final-a12-a24.UnB649/`. All eight checks returned 0. `make test` was not run.
 
-Code and documentation were committed and pushed on the existing branch as `f5acf2b2fa2ff638c5b9e337baf0e6f69956f92b`. The commit adds the backend, source-known writer guards, cold-reset recovery flow and component regressions. No firmware/repack/flash, router mutation, OpenWrt/Proxmox administration, tag or Action was performed.
+Implementation was committed/pushed as `f5acf2b2fa2ff638c5b9e337baf0e6f69956f92b`; the final documentation HEAD is `0ef0b022112cd412301230b25633fc7cb42515c2`, also pushed. The implementation commit adds the backend, source-known writer guards, cold-reset recovery flow and component regressions. No firmware/repack/flash, router mutation, OpenWrt/Proxmox administration, tag or Action was performed.
 
 ### 2026-12-06 — Recovery lock preflight and evidence preservation
 
