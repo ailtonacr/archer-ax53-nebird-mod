@@ -1,4 +1,4 @@
-#!/bin/sh
+#!/bin/bash
 # Exercise live admission checks with a private tree and synthetic collector.
 # This validates process/lease/profile fencing only; it cannot qualify hardware.
 set -eu
