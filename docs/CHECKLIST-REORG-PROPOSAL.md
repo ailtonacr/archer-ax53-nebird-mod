@@ -1,6 +1,6 @@
 # Proposta exata de reorganização do CHECKLIST — Eliminação da dependência circular
 
-Atualizado: 2026-12-06. **Estado: PROPOSTA AGUARDANDO APROVAÇÃO DO OPERADOR (não aplicada em [CHECKLIST.md](../CHECKLIST.md)).**
+Atualizado: 2026-12-06. **Estado: APROVADA PELO OPERADOR EM 2026-12-06 E APLICADA EM [CHECKLIST.md](../CHECKLIST.md).**
 
 ## 1. Problema objetivo
 
@@ -44,3 +44,7 @@ Aplicando esta separação:
 - **D04**: incluir `retirada limpa de L3/DHCP e compensação real de falha no WAN trial (transferido de A19/A20)`.
 - **D05**: incluir `cold boot real com offload software-only sem ECM/SFE/nf_sc/MSCS e retorno stock (A21), recuperação física de journal/locks (A23) e cold boot pós-reset ASIC via restore-fallback-boot (A24)`.
 - **D06**: incluir `deadlines reais ARM do watchdog com peer físico (A22) e LED físico verde/laranja/stock sob switch_led e led-shim (A25)`.
+
+## Decisão e execução
+
+DECISÃO do operador (2026-12-06): aprovou reorganização A16 e A19–A26 para D01–D06 exclusivamente no escopo on-target dependente da imagem; confirmou reserva/exclusão WAN 192.168.0.250 sem conflito, ausência de estáticos no pool 172.24.0.60–89 e DNS 1.1.1.1/8.8.8.8 sem alias legado. VLAN99 e controle 192.168.250.0/30 já aprovados. WAN primária ainda não confirmada (.3 ou .21); verificar também colisões no Proxmox/OpenWrt antes de ativar. Não implica autorização de implantação. A16/A19–A26 fechados exclusivamente no escopo pré-build; D01–D07 continuam pendentes. A07/A10–A15/A17/A18/A28/B01–B06 continuam abertos.

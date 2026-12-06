@@ -554,3 +554,10 @@ Consolidated offline evidence: `make test` over clean `git archive HEAD` inside 
 - **7-VID operational readback timing**: `collect-rtl-vlan-batch.sh --scoped-observation --operational-layout ... 10 99` completed under native `switch-set.lock` (`RC=0`) in `2.22s` (`scan1=1.12s`, `scan2=1.10s`, `elapsed_s=2.38s` wall, within 1–10s budget); `VID 99` = `0 0`; offline classifier (`rtl-snapshot.awk`) returned `stock`.
 - **ARM tools**: confirmed SHA256/versions on Build 2 for `busybox` v1.19.4 (`9d2e920f...`, `ash` `pipefail`/`local` OK, `vconfig`, `arping`, `sha256sum`, `awk`, `wget`, `hexdump`), `flock` (`721ab5fc...`), `ip` (`211c8c15...`, `iproute2-ss3.3.0`), `iptables` (`d22d3926...`, v1.4.21), `dnsmasq` (`a1151c84...`, v2.83), `openssl` (`2ca6efa5...`), `uhttpd` (`26fc9b40...`); `timeout` is absent on Build 2.
 - **Concrete offload fix (`d44d304`)**: live `lsmod` showed `nf_sc` loaded by `/etc/rc.d/S90nf-shortcut` (`insmod nf_sc`), which was absent from `offload_off()`, `gf_offload_stop_plan()`, `patch-gateway-vendor-guards.py`, and `commission-profile.sh`. Added `nf_sc` detection and `S90nf-shortcut` boot/vendor guards; targeted tests (`test-offload-policy.sh`, `test-offload-boot.sh`, `test-commission-profile.sh`, `test-managed-switch.sh`) all returned RC0.
+
+
+## Decisão de fechamento pré-build — 2026-12-06
+
+DECISÃO do operador (2026-12-06): aprovou reorganização A16 e A19–A26 para D01–D06 exclusivamente no escopo on-target dependente da imagem; confirmou reserva/exclusão WAN 192.168.0.250 sem conflito, ausência de estáticos no pool 172.24.0.60–89 e DNS 1.1.1.1/8.8.8.8 sem alias legado. VLAN99 e controle 192.168.250.0/30 já aprovados. WAN primária ainda não confirmada (.3 ou .21); verificar também colisões no Proxmox/OpenWrt antes de ativar. Não implica autorização de implantação.
+
+Aplicada a reorganização aprovada no tracker: A16 e A19–A26 concluídos no escopo pré-build. D01–D06 recebem todos os critérios integrados on-target, D07 bloqueia produção. 16 gates A/B abertos: A07, A10–A15, A17–A18, A28, B01–B06. A14 bloqueado; B03/B04 aguardam bancada/recovery. Nenhum build/flash nem alteração de rede.
