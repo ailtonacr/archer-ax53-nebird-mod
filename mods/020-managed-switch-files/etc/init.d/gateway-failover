@@ -10,7 +10,7 @@ start() {
     mode=$(printf '%s\n' "$status" | sed -n 's/^mode=//p')
     case "$mode" in
         observe|auto) ;;
-        disabled|lab) "$CLI" stop-monitor; return $?;;
+        disabled|lab) stop; return $?;;
         *) return 1;;
     esac
     "$CLI" observer-running "$mode" && return 0
@@ -24,5 +24,11 @@ start() {
 }
 stop() {
     "$CLI" stop-monitor || return 1
-    "$CLI" observer-stop
+    "$CLI" observer-stop || return 1
+    run="${GF_RUN_ROOT:-/var/run}"
+    n=0
+    while [ -e "$run/gateway-failover.monitor-active" ] || [ -L "$run/gateway-failover.monitor-active" ]; do
+        [ "$n" -lt 20 ] || return 1
+        n=$((n+1)); sleep 1
+    done
 }

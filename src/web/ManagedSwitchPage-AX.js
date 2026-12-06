@@ -134,7 +134,7 @@ export function openManagedSwitch() {
     q('[data-act="mode-managed"]').disabled = busy || blocked || changed || policyBlocked;
     q('[data-act="observe"]').disabled = busy || blocked || !on || policyBlocked || (gateway.mode === "observe" && gateway.running==="yes");
     q('[data-act="mode-auto"]').disabled = busy || blocked || !on || !gateway || gateway.adapter !== "qualified" || gateway.commissioned !== "yes" || !["none","stable:NORMAL"].includes(gateway.journal) || (gateway.mode === "auto" && gateway.running === "yes");
-    q('[data-act="observe-off"]').disabled = busy || !gateway || !["observe","lab","auto"].includes(gateway.mode) || !["none","stable:NORMAL"].includes(gateway.journal);
+    q('[data-act="observe-off"]').disabled = busy || !gateway || (!["observe","lab","auto"].includes(gateway.mode) && gateway.running !== "yes") || !["none","stable:NORMAL"].includes(gateway.journal);
     q('[data-act="auto-return"]').disabled = busy || !gateway || gateway.mode !== "auto" || gateway.commissioned !== "yes" || !["stable:NORMAL","stable:FAILOVER"].includes(gateway.journal);
     q('[data-act="auto-return"]').textContent = gateway && gateway.auto_return==="1" ? "Desativar retorno automático" : "Ativar retorno automático";
     q('[data-act="manual-return"]').disabled = busy || !gateway || gateway.mode !== "auto" || gateway.phase !== "RECOVERY" || gateway.probe !== "ready" || gateway.freshness !== "recent" || gateway.adapter !== "qualified" || gateway.commissioned !== "yes" || gateway.journal !== "stable:FAILOVER";
@@ -279,7 +279,7 @@ export function openManagedSwitch() {
         toast("Retorno não concluído; contingência AX53 restaurada.",false);
       else toast("Operação confirmada; confira o estado e o journal.",true);
     }
-    catch(e){ toast(errMsg(e),false); }
+    catch(e){ toast(errMsg(e),false); await readGateway("gateway_status").catch(() => {}); }
     finally { busy=false;syncControls(); }
   }
   async function readNetwork() {

@@ -25,8 +25,8 @@ $(TARGET): $(SRCS)
 test: test-firmware
 
 test-firmware:
-	for f in apply-mods.sh mods/011-devssh.sh mods/020-managed-switch.sh scripts/stamp-switch-build.sh; do bash -n "$$f" || exit 1; done
-	python3 -m py_compile scripts/patch-managed-switch-menu.py scripts/patch-gateway-vendor-guards.py
+	for f in apply-mods.sh mods/011-devssh.sh mods/020-managed-switch.sh scripts/stamp-switch-build.sh scripts/test-stock-network-profile.sh; do bash -n "$$f" || exit 1; done
+	python3 -m py_compile scripts/patch-managed-switch-menu.py scripts/patch-gateway-vendor-guards.py scripts/build-metrics.py
 	node --input-type=module --check < src/web/ManagedSwitchPage-AX.js
 	sh -n mods/011-devssh-files/etc/init.d/devssh
 	sh -n mods/020-managed-switch-files/usr/sbin/ax53-switch
@@ -50,7 +50,7 @@ test-firmware:
 	sh scripts/test-offload-policy.sh
 	bash scripts/test-offload-boot.sh
 	bash scripts/test-wan-led-bridge.sh
-	for f in mods/020-managed-switch-files/usr/lib/gateway-failover/board-qualification mods/020-managed-switch-files/usr/lib/gateway-failover/rtl-readback mods/020-managed-switch-files/usr/lib/gateway-failover/rtl-getter-probe openwrt/gateway-failover/* scripts/test-gateway-control.sh; do sh -n "$$f" || exit 1; done
+	for f in mods/020-managed-switch-files/usr/lib/gateway-failover/board-qualification mods/020-managed-switch-files/usr/lib/gateway-failover/rtl-readback mods/020-managed-switch-files/usr/lib/gateway-failover/rtl-ownership mods/020-managed-switch-files/usr/lib/gateway-failover/rtl-getter-probe openwrt/gateway-failover/* scripts/test-gateway-control.sh; do sh -n "$$f" || exit 1; done
 	bash scripts/test-gateway-control.sh
 	bash scripts/test-gateway-health-cgi.sh
 	bash scripts/test-health-auth-failures.sh

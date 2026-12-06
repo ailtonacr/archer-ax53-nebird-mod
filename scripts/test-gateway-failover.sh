@@ -367,3 +367,30 @@ done
 [ "$(fo_led_actions green)" = "$(printf '%s\n' WAN0_OFF WAN1_ON)" ]
 [ "$(fo_led_actions orange)" = "$(printf '%s\n' WAN1_OFF WAN0_ON)" ]
 if fo_led_actions unknown; then exit 1; fi
+# Init script stop() must wait until monitor-active disappears or time out.
+(
+    . "$ROOT/mods/020-managed-switch-files/etc/init.d/gateway-failover"
+    CLI="$tmp/mock-cli"
+    cat > "$CLI" <<'MOCK'
+#!/bin/sh
+case "$1" in
+    stop-monitor|observer-stop) exit 0;;
+    *) exit 1;;
+esac
+MOCK
+    chmod +x "$CLI"
+    : > "$GF_RUN_ROOT/gateway-failover.monitor-active"
+    sleeps=0
+    sleep() {
+        sleeps=$((sleeps+1))
+        if [ "$sleeps" -eq 2 ]; then rm -f "$GF_RUN_ROOT/gateway-failover.monitor-active"; fi
+    }
+    stop
+    [ "$sleeps" -eq 2 ]
+    ln -s "$tmp/missing" "$GF_RUN_ROOT/gateway-failover.monitor-active"
+    sleeps=0
+    sleep() { sleeps=$((sleeps+1)); }
+    if stop; then exit 1; fi
+    [ "$sleeps" -eq 20 ]
+    rm "$GF_RUN_ROOT/gateway-failover.monitor-active"
+)
