@@ -45,7 +45,7 @@ function ensureStyle() {
 #${ROOT_ID} .ms-top{max-width:1080px;margin:auto;display:flex;justify-content:space-between;align-items:center;gap:12px}#${ROOT_ID} h1{font-size:22px;margin:0}#${ROOT_ID} .ms-muted{color:#6b797f;font-size:13px}
 #${ROOT_ID} main{max-width:1080px;margin:22px auto;padding:0 18px}#${ROOT_ID} .ms-grid{display:grid;grid-template-columns:1.2fr .8fr;gap:18px}#${ROOT_ID} .ms-card{background:#fff;border:1px solid #dfe5e8;border-radius:11px;padding:18px;margin-bottom:18px}
 #${ROOT_ID} .ms-warn{background:#fff8df;border-left:4px solid #d59500;padding:12px 14px;border-radius:7px;margin-bottom:18px}#${ROOT_ID} .ms-fields{display:grid;grid-template-columns:1fr 1fr;gap:14px}#${ROOT_ID} .ms-field{display:flex;flex-direction:column;gap:6px}#${ROOT_ID} .ms-full{grid-column:1/-1}
-#${ROOT_ID} label{font-size:13px;font-weight:650}#${ROOT_ID} input[type=number],#${ROOT_ID} select{padding:10px;border:1px solid #cbd5d9;border-radius:7px;background:#fff}#${ROOT_ID} .ms-ports{display:flex;gap:8px;flex-wrap:wrap}#${ROOT_ID} .ms-chip{border:1px solid #cbd5d9;border-radius:7px;padding:8px 10px;font-size:13px}
+#${ROOT_ID} label{font-size:13px;font-weight:650}#${ROOT_ID} input[type=number],#${ROOT_ID} input[type=text],#${ROOT_ID} select{padding:10px;border:1px solid #cbd5d9;border-radius:7px;background:#fff}#${ROOT_ID} .ms-ports{display:flex;gap:8px;flex-wrap:wrap}#${ROOT_ID} .ms-chip{border:1px solid #cbd5d9;border-radius:7px;padding:8px 10px;font-size:13px}
 #${ROOT_ID} .ms-actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:18px}#${ROOT_ID} button{border:0;border-radius:7px;padding:10px 13px;font-weight:650;cursor:pointer}#${ROOT_ID} button:disabled{opacity:.45;cursor:not-allowed}#${ROOT_ID} .ms-primary{background:#1598a2;color:#fff}#${ROOT_ID} .ms-secondary{background:#e8eef0}#${ROOT_ID} .ms-warning{background:#d98612;color:#fff}#${ROOT_ID} .ms-danger{background:#b83d3d;color:#fff}
 #${ROOT_ID} .ms-badge{display:inline-block;padding:5px 9px;border-radius:999px;font-size:12px;font-weight:700}#${ROOT_ID} .ms-on{background:#e3f7ed;color:#176a43}#${ROOT_ID} .ms-off{background:#edf1f3;color:#56646a}#${ROOT_ID} .ms-dirty{background:#fff1c7;color:#805900}#${ROOT_ID} .ms-toast{display:none;padding:11px 13px;border-radius:7px;margin-bottom:16px}#${ROOT_ID} .ms-toast.show{display:block}#${ROOT_ID} .ms-ok{background:#e5f7ed;color:#155f3e}#${ROOT_ID} .ms-err{background:#fdeaea;color:#8e2b2b}
 #${ROOT_ID} table{width:100%;border-collapse:collapse;font-size:13px}#${ROOT_ID} th,#${ROOT_ID} td{padding:8px;border-bottom:1px solid #e7ecee;text-align:left}#${ROOT_ID} pre{background:#172026;color:#d8e4e8;padding:11px;border-radius:7px;white-space:pre-wrap;max-height:250px;overflow:auto;font-size:12px}#${ROOT_ID} .ms-advanced{margin-top:14px;display:grid;gap:9px}#${ROOT_ID} .ms-small{font-size:12px;color:#6b797f;white-space:pre-line}#${ROOT_ID} .ms-locked{display:none;margin-top:12px;padding:9px 11px;border-radius:7px;background:#edf1f3;color:#56646a;font-size:12px}#${ROOT_ID} .ms-locked.show{display:block}
@@ -71,7 +71,7 @@ function template() {
 <div data-role="locked" class="ms-locked">O perfil está ativo. Desabilite/restaure stock antes de editar para evitar divergência entre estado persistente e tabela L2.</div>
 <div class="ms-actions"><button class="ms-primary" type="submit" data-act="save">Salvar configuração</button><button class="ms-warning" type="button" data-act="apply">Aplicar agora</button><button class="ms-danger" type="button" data-act="rollback">Rollback stock</button><button class="ms-secondary" type="button" data-act="refresh">Atualizar estado</button></div></form></div>
 <div class="ms-card"><h2 style="font-size:17px;margin-top:0">Topologia prevista pelo perfil</h2><table><thead><tr><th>Porta</th><th>Modo</th><th>Untagged/PVID</th><th>Tagged</th></tr></thead><tbody data-role="topology"></tbody></table></div>
-</section><aside><div class="ms-card"><h2 style="font-size:17px;margin-top:0">Estado persistente</h2><div data-role="summary" class="ms-small">Carregando…</div></div><div class="ms-card"><h2 style="font-size:17px;margin-top:0">Rede observada no Linux</h2><p class="ms-small">VLANs e bridges realmente presentes no kernel. Não comprova a tabela física do RTL8367S.</p><table><thead><tr><th>Interface</th><th>VID</th><th>Parent</th></tr></thead><tbody data-role="linux-vlans"></tbody></table><h3 style="font-size:14px">Bridges</h3><table><thead><tr><th>Bridge</th><th>Membro</th><th>Link</th></tr></thead><tbody data-role="linux-bridges"></tbody></table><h3 style="font-size:14px">Interfaces</h3><table><thead><tr><th>Interface</th><th>Estado</th></tr></thead><tbody data-role="linux-links"></tbody></table></div><div class="ms-card"><h2 style="font-size:17px;margin-top:0">Leitura física RTL8367S</h2><p data-role="driver-note" class="ms-small">Consulta sob demanda, amostra parcial; não é uma prova de isolamento.</p><button class="ms-secondary" type="button" data-act="physical">Consultar ASIC</button><div data-role="physical-result"></div><pre data-role="driver" hidden></pre></div></aside></div></main>`;
+<div class="ms-card"><h2 style="font-size:17px;margin-top:0">Rede de contingência</h2><p class="ms-small">Somente perfil persistente. Desative o monitor antes de editar. Confirme as reservas reais; salvar invalida a homologação anterior, não altera interfaces nem ativa DHCP.</p><div data-role="network-state" class="ms-small">Consultando perfil…</div><form data-role="network-form"><div class="ms-fields"><div class="ms-field"><label>IP WAN do AX53</label><input data-n="wan_ip" type="text" maxlength="15" placeholder="192.168.0.250" required disabled></div><div class="ms-field"><label>Prefixo WAN (CIDR)</label><input data-n="wan_prefix" type="text" maxlength="15" placeholder="24" required disabled></div><div class="ms-field"><label>Gateway upstream</label><input data-n="upstream_gateway" type="text" maxlength="15" placeholder="192.168.0.1" required disabled></div><div class="ms-field"><label>WAN primária observada (ou none)</label><input data-n="primary_wan_observed" type="text" maxlength="15" placeholder="192.168.0.21" required disabled></div><div class="ms-field"><label>DHCP principal — início</label><input data-n="primary_dhcp_start" type="text" maxlength="15" placeholder="172.24.0.100" required disabled></div><div class="ms-field"><label>DHCP principal — fim</label><input data-n="primary_dhcp_end" type="text" maxlength="15" placeholder="172.24.0.249" required disabled></div><div class="ms-field"><label>DHCP contingência — início</label><input data-n="dhcp_start" type="text" maxlength="15" placeholder="172.24.0.60" required disabled></div><div class="ms-field"><label>DHCP contingência — fim</label><input data-n="dhcp_end" type="text" maxlength="15" placeholder="172.24.0.89" required disabled></div><div class="ms-field"><label>DNS upstream 1</label><input data-n="dns1" type="text" maxlength="15" placeholder="1.1.1.1" required disabled></div><div class="ms-field"><label>DNS upstream 2</label><input data-n="dns2" type="text" maxlength="15" placeholder="8.8.8.8" required disabled></div><div class="ms-field"><label>DNS de compatibilidade</label><select data-n="legacy_dns_alias" disabled><option value="none">Desativado</option><option value="172.24.0.53">172.24.0.53 (somente após homologação)</option></select></div></div><div class="ms-actions"><button type="submit" data-act="network-save" class="ms-primary" disabled>Salvar perfil de contingência</button><button type="button" data-act="network-export" class="ms-secondary" disabled>Exibir perfil para OpenWrt</button></div></form><pre data-role="network-export" hidden></pre></div></section><aside><div class="ms-card"><h2 style="font-size:17px;margin-top:0">Estado persistente</h2><div data-role="summary" class="ms-small">Carregando…</div></div><div class="ms-card"><h2 style="font-size:17px;margin-top:0">Rede observada no Linux</h2><p class="ms-small">VLANs e bridges realmente presentes no kernel. Não comprova a tabela física do RTL8367S.</p><table><thead><tr><th>Interface</th><th>VID</th><th>Parent</th></tr></thead><tbody data-role="linux-vlans"></tbody></table><h3 style="font-size:14px">Bridges</h3><table><thead><tr><th>Bridge</th><th>Membro</th><th>Link</th></tr></thead><tbody data-role="linux-bridges"></tbody></table><h3 style="font-size:14px">Interfaces</h3><table><thead><tr><th>Interface</th><th>Estado</th></tr></thead><tbody data-role="linux-links"></tbody></table></div><div class="ms-card"><h2 style="font-size:17px;margin-top:0">Leitura física RTL8367S</h2><p data-role="driver-note" class="ms-small">Consulta sob demanda, amostra parcial; não é uma prova de isolamento.</p><button class="ms-secondary" type="button" data-act="physical">Consultar ASIC</button><div data-role="physical-result"></div><pre data-role="driver" hidden></pre></div></aside></div></main>`;
 }
 
 export function openManagedSwitch() {
@@ -89,6 +89,7 @@ export function openManagedSwitch() {
   const qa = s => Array.from(root.querySelectorAll(s));
   let state = null;
   let gateway = null;
+  let networkProfile = null;
   let busy = false;
   let draftAccess = new Set(["2", "3", "4"]);
   let currentTrunk = "1";
@@ -138,6 +139,10 @@ export function openManagedSwitch() {
     q('[data-act="manual-return"]').disabled = busy || !gateway || gateway.mode !== "auto" || gateway.phase !== "RECOVERY" || gateway.probe !== "ready" || gateway.freshness !== "recent" || gateway.adapter !== "qualified" || gateway.commissioned !== "yes" || gateway.journal !== "stable:FAILOVER";
     q('[data-act="apply"]').disabled = busy || blocked || changed || policyBlocked;
     q('[data-act="rollback"]').disabled = busy || !state || policyBlocked || gateway.mode === "observe";
+    const networkLocked = busy || !networkProfile || !gateway || gateway.mode !== "disabled" || !["none","stable:NORMAL"].includes(gateway.journal) || gateway.running !== "no" || pending();
+    qa("[data-n]").forEach(el => el.disabled=networkLocked);
+    q('[data-act="network-save"]').disabled=networkLocked;
+    q('[data-act="network-export"]').disabled=busy || !networkProfile || networkProfile.configured!=="yes";
     const badge = q('[data-role="badge"]');
     if (!state || pending()) { badge.textContent=state?"Transição pendente":"Estado não verificado"; badge.className="ms-badge ms-dirty"; }
     else if (state.transition==="deferred") { badge.textContent="Reaplicação necessária"; badge.className="ms-badge ms-dirty"; }
@@ -262,10 +267,35 @@ export function openManagedSwitch() {
     catch(e){ toast(errMsg(e),false); }
     finally { busy=false;syncControls(); }
   }
+  async function readNetwork() {
+    networkProfile=null;
+    const el=q('[data-role="network-state"]');
+    q('[data-role="network-export"]').hidden=true;
+    try {
+      const data=unwrap(await req("gateway_network"));
+      if (!data || !["yes","no"].includes(data.configured)) throw new Error("Perfil indisponível");
+      networkProfile=data;
+      qa("[data-n]").forEach(input=>{input.value=data[input.dataset.n] || (input.dataset.n==="legacy_dns_alias"?"none":"");});
+      el.textContent=data.configured==="yes"?"Perfil salvo; requer qualificação e cópia idêntica no OpenWrt.":"Sem perfil salvo. Preencha os valores reservados.";
+    } catch(e) { el.textContent="Perfil não verificado: "+errMsg(e); }
+  }
+  async function saveNetwork(e) {
+    e.preventDefault();
+    if(busy || !networkProfile || !gateway || gateway.mode!=="disabled" || gateway.running!=="no" || pending() || !["none","stable:NORMAL"].includes(gateway.journal)) return;
+    if(!confirm("Salvar somente o perfil? A homologação anterior será invalidada e o failover permanecerá desligado.")) return;
+    const payload={};qa("[data-n]").forEach(input=>{payload[input.dataset.n]=input.value.trim();});
+    busy=true;syncControls();
+    try {
+      const data=unwrap(await req("gateway_network_save",payload));
+      if(data.configured!=="yes") throw new Error("Salvamento não confirmado");
+      await readNetwork();await readGateway();toast("Perfil salvo sem alterar a rede.",true);
+    } catch(e){toast(errMsg(e),false);}
+    finally {busy=false;syncControls();}
+  }
   async function refresh() {
     if (busy) return;
     clearPhysical();busy=true;syncControls();
-    try { fill(await req("status")); await readGateway(); }
+    try { fill(await req("status")); await readGateway(); await readNetwork(); }
     catch(e){ state=null; toast(errMsg(e),false); }
     finally { busy=false;syncControls(); }
   }
@@ -277,6 +307,13 @@ export function openManagedSwitch() {
     finally { busy=false;syncControls(); }
   }
 
+  q('[data-role="network-form"]').onsubmit=saveNetwork;
+  q('[data-act="network-export"]').onclick=()=>{
+    if(!networkProfile || networkProfile.configured!=="yes") return;
+    const el=q('[data-role="network-export"]');
+    el.textContent=qa("[data-n]").map(input=>input.dataset.n+"="+networkProfile[input.dataset.n]).join("\n")+"\n";
+    el.hidden=!el.hidden;
+  };
   q('[data-act="close"]').onclick=close;
   q('[data-act="refresh"]').onclick=refresh;
   q('[data-act="physical"]').onclick=readPhysical;

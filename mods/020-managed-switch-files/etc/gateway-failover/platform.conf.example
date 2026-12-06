@@ -2,6 +2,11 @@
 # Do NOT install this example as the runtime profile. No default pool or WAN
 # address is selected; the existing OpenWrt pool/reservations must not overlap.
 wan_ip=
+wan_prefix=
+upstream_gateway=
+primary_wan_observed=none
+primary_dhcp_start=
+primary_dhcp_end=
 dhcp_start=
 dhcp_end=
 dns1=

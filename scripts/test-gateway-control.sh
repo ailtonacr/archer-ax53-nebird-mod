@@ -22,11 +22,14 @@ gf_hex_valid "$(gf_health_nonce)" 32
 umask 077
 printf '%s\n' '000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f' > "$tmp/key"
 nonce=00112233445566778899aabbccddeeff
-mac=$(gf_hmac "$tmp/key" "GF1 response $nonce healthy")
-[ "$(gf_health_reply "GF1 $nonce healthy $mac" "$nonce" "$tmp/key")" = healthy ]
-if gf_health_reply "GF1 $nonce upstream-down $mac" "$nonce" "$tmp/key"; then exit 1; fi
-if gf_health_reply "GF1 $nonce healthy $mac" 00000000000000000000000000000000 "$tmp/key"; then exit 1; fi
-if gf_health_reply "$(printf 'GF1 %s\nhealthy %s' "$nonce" "$mac")" "$nonce" "$tmp/key"; then exit 1; fi
+context=$(printf "%064d" 1)
+mac=$(gf_hmac "$tmp/key" "GF2 response $nonce healthy $context")
+[ "$(gf_health_reply "GF2 $nonce healthy $mac" "$nonce" "$tmp/key" "$context")" = healthy ]
+if gf_health_reply "GF2 $nonce healthy $mac" "$nonce" "$tmp/key" "$(printf "%064d" 2)"; then exit 1; fi
+if gf_health_reply "GF1 $nonce healthy $mac" "$nonce" "$tmp/key" "$context"; then exit 1; fi
+if gf_health_reply "GF2 $nonce upstream-down $mac" "$nonce" "$tmp/key" "$context"; then exit 1; fi
+if gf_health_reply "GF2 $nonce healthy $mac" 00000000000000000000000000000000 "$tmp/key" "$context"; then exit 1; fi
+if gf_health_reply "$(printf 'GF2 %s\nhealthy %s' "$nonce" "$mac")" "$nonce" "$tmp/key" "$context"; then exit 1; fi
 # Stock wget contract: never use -T or a proxy; bounded response file.
 (
     fixed_nonce=$nonce; reply_mac=$mac
@@ -41,18 +44,18 @@ if gf_health_reply "$(printf 'GF1 %s\nhealthy %s' "$nonce" "$mac")" "$nonce" "$t
         [ "$#" -eq 6 ] || return 92
         case "$6" in http://192.168.250.2:18765/cgi-bin/health?nonce=*) ;; *) return 93;; esac
         case "$FETCH" in
-            good) printf 'GF1 %s healthy %s\n' "$fixed_nonce" "$reply_mac" > "$5";;
-            no-newline) printf 'GF1 %s healthy %s' "$fixed_nonce" "$reply_mac" > "$5";;
-            wrong-state) printf 'GF1 %s not-ready %s\n' "$fixed_nonce" "$reply_mac" > "$5";;
+            good) printf 'GF2 %s healthy %s\n' "$fixed_nonce" "$reply_mac" > "$5";;
+            no-newline) printf 'GF2 %s healthy %s' "$fixed_nonce" "$reply_mac" > "$5";;
+            wrong-state) printf 'GF2 %s not-ready %s\n' "$fixed_nonce" "$reply_mac" > "$5";;
             too-long) printf '%0200d\n' 0 > "$5";;
             failed) return 1;;
             *) return 94;;
         esac
     }
     FETCH=good
-    [ "$(gf_health_fetch "$tmp/key" 192.168.250.2)" = healthy ]
+    [ "$(gf_health_fetch "$tmp/key" 192.168.250.2 "$context")" = healthy ]
     for FETCH in no-newline wrong-state too-long failed; do
-        if gf_health_fetch "$tmp/key" 192.168.250.2; then exit 1; fi
+        if gf_health_fetch "$tmp/key" 192.168.250.2 "$context"; then exit 1; fi
     done
 )
 chmod 644 "$tmp/key"
@@ -199,5 +202,6 @@ if check primary "$tmp/bad"; then exit 1; fi
 mkdir "$tmp/stage"
 sh "$ROOT/openwrt/gateway-failover/install-files.sh" "$tmp/stage"
 test -x "$tmp/stage/usr/lib/ax53-gateway-control/www/cgi-bin/health"
+cmp "$LIB/platform-l3.sh" "$tmp/stage/usr/lib/ax53-gateway-control/platform-l3.sh"
 test -x "$tmp/stage/etc/init.d/ax53-gateway-control"
 echo "OK: control profile, HMAC challenge, strict synthetic readback and OpenWrt staging"

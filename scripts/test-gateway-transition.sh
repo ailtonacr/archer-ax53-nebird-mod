@@ -191,6 +191,11 @@ if rtl_normalize_fence 99; then exit 1; fi
 . "$LIB/platform-l3.sh"
 cat > "$tmp/profile" <<'EOF'
 wan_ip=192.168.0.250
+wan_prefix=24
+upstream_gateway=192.168.0.1
+primary_wan_observed=192.168.0.21
+primary_dhcp_start=172.24.0.100
+primary_dhcp_end=172.24.0.249
 dhcp_start=172.24.0.60
 dhcp_end=172.24.0.89
 dns1=192.0.2.1
@@ -198,7 +203,7 @@ dns2=192.0.2.2
 EOF
 gf_l3_load "$tmp/profile"
 [ "$GF_WAN_IP" = 192.168.0.250 ] && [ "$GF_POOL_START" = 172.24.0.60 ]
-sed 's/192.168.0.250/192.168.0.3/' "$tmp/profile" > "$tmp/bad"
+sed 's/^wan_ip=.*/wan_ip=192.168.0.1/' "$tmp/profile" > "$tmp/bad"
 if gf_l3_load "$tmp/bad"; then echo "primary WAN collision accepted" >&2; exit 1; fi
 sed 's/172.24.0.60/172.24.0.52/' "$tmp/profile" > "$tmp/bad"
 if gf_l3_load "$tmp/bad"; then echo "reserved pool collision accepted" >&2; exit 1; fi

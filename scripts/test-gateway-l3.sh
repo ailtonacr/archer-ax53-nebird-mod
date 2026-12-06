@@ -3,6 +3,7 @@ set -eu
 ROOT=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
 LIB="$ROOT/mods/020-managed-switch-files/usr/lib/gateway-failover"
 . "$LIB/platform-l3.sh"
+GF_UPSTREAM=192.168.0.1 GF_WAN_PREFIX=24 GF_WAN_NET=192.168.0.0/24
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 trap 'exit 1' INT TERM HUP

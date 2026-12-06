@@ -7,6 +7,8 @@ local status = table.concat({
     "mock table", "",
 }, "\n")
 local calls, form, result, fail = {}, {}, status, false
+local network = "configured=no\n"
+local network_saved = table.concat({"configured=yes","wan_ip=192.168.0.250","wan_prefix=24","upstream_gateway=192.168.0.1","primary_wan_observed=192.168.0.21","primary_dhcp_start=172.24.0.100","primary_dhcp_end=172.24.0.249","dhcp_start=172.24.0.60","dhcp_end=172.24.0.89","dns1=1.1.1.1","dns2=8.8.8.8","legacy_dns_alias=none",""}, "\n")
 local gateway = "mode=disabled\nphase=NORMAL\nadapter=unqualified\nconsecutive=0\nprobe=unknown\naction=none\nlast_sample=0\nfirst_sample=0\nfreshness=disabled\njournal=none\nrunning=no\ncommissioned=no\nauto_return=0\n"
 package.loaded["luci.http"] = { formvalue = function(k) return form[k] end }
 package.loaded["luci.sys"] = {
@@ -14,6 +16,8 @@ package.loaded["luci.sys"] = {
         calls[#calls + 1] = cmd
         if fail then return "failed\n__AX53_RC:1\n" end
         if cmd:find("/usr/sbin/ax53-failover", 1, true) then
+            if cmd:find("'network-profile'",1,true) then return network .. "\n__AX53_RC:0\n" end
+            if cmd:find("'set-network-profile'",1,true) then network=network_saved; return network .. "\n__AX53_RC:0\n" end
             if cmd:find("'status'", 1, true) then return gateway .. "\n__AX53_RC:0\n" end
             if cmd:find("'set-observe'", 1, true) then gateway = gateway:gsub("mode=disabled", "mode=observe") end
             if cmd:find("'set-disabled'", 1, true) then gateway = gateway:gsub("mode=observe", "mode=disabled"):gsub("mode=auto", "mode=disabled") end
@@ -88,3 +92,19 @@ assert(invoke({operation="gateway_disabled"}).data.mode=="disabled")
 fail = true
 assert(not invoke({operation="apply"}).success, "CLI failure became success")
 print("OK: Lua 5.1 controller input, status and transaction contracts")
+
+fail = false
+assert(invoke({operation="gateway_network"}).data.configured=="no")
+local body={operation="gateway_network_save",wan_ip="192.168.0.250",wan_prefix="24",upstream_gateway="192.168.0.1",primary_wan_observed="192.168.0.21",primary_dhcp_start="172.24.0.100",primary_dhcp_end="172.24.0.249",dhcp_start="172.24.0.60",dhcp_end="172.24.0.89",dns1="1.1.1.1",dns2="8.8.8.8",legacy_dns_alias="none"}
+assert(invoke(body).data.wan_ip=="192.168.0.250")
+assert(#calls==1 and calls[1]:find("'set-network-profile' '192.168.0.250' '24'",1,true))
+assert(invoke({operation="gateway_network"}).data.configured=="yes")
+for _,bad in ipairs({"192.168.0.999","192.168.0.025","192.168.0.250;bad","1.2.3.4\nfoo"}) do
+    body.wan_ip=bad; reject(body)
+end
+body.wan_ip="192.168.0.250"; body.wan_prefix="31"; reject(body)
+network=network_saved.."wan_ip=192.168.0.250\n"
+assert(not invoke({operation="gateway_network"}).success)
+network=network_saved:gsub("dns1=1.1.1.1\n","")
+assert(not invoke({operation="gateway_network"}).success)
+print("OK: network profile controller validation and serialization")

@@ -6,7 +6,9 @@ start_service() {
     . /usr/lib/ax53-gateway-control/control-profile.sh
     . /usr/lib/ax53-gateway-control/health-auth.sh
     . /usr/lib/ax53-gateway-control/control-runtime.sh
+    . /usr/lib/ax53-gateway-control/platform-l3.sh
     gf_control_load /etc/ax53-gateway-control/board.conf || return 1
+    gf_l3_load /etc/ax53-gateway-control/platform.conf || return 1
     gf_health_key_ok /etc/ax53-gateway-control/control.key || return 1
     gf_owrt_control_ready || return 1
     procd_open_instance

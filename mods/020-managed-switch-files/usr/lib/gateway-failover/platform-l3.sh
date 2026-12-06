@@ -5,7 +5,10 @@ GF_LAN=br-lan
 GF_WAN=eth1.4094
 GF_GW=172.24.0.1
 GF_NET=172.24.0.0/24
-GF_UPSTREAM=192.168.0.1
+GF_UPSTREAM=
+GF_WAN_PREFIX=
+GF_WAN_NET=
+# All upstream values are required from the explicit profile before use.
 GF_TABLE=203
 GF_RULE=10303
 GF_LEGACY_DNS=
@@ -85,47 +88,90 @@ gf_addr_remove() {
 # be reserved in the actual network before qualification.
 gf_l3_load() {
     local f="$1" row
-    [ -f "$f" ] || return 1
-    row=$(awk -F= '
+    [ -f "$f" ] && [ ! -L "$f" ] || return 1
+    row=$(LC_ALL=C awk -F= -v control="${GF_CONTROL_IP:-}" '
         function oct(s) {return s ~ /^(0|[1-9][0-9]?[0-9]?)$/ && s+0<=255}
-        function ipv4(s, a,n,i) { n=split(s,a,"."); if(n!=4)return 0; for(i=1;i<=4;i++)if(!oct(a[i]))return 0; return 1 }
-        function host(s,p, a) {split(s,a,"."); return ipv4(s) && index(s,p)==1 && a[4]>0 && a[4]<255}
+        function ipv4(s,a,n,i) {n=split(s,a,".");if(n!=4)return 0;for(i=1;i<=4;i++)if(!oct(a[i]))return 0;return 1}
+        function num(s,a) {split(s,a,".");return ((a[1]*256+a[2])*256+a[3])*256+a[4]}
+        function dotted(n) {return sprintf("%d.%d.%d.%d",int(n/16777216),int(n/65536)%256,int(n/256)%256,n%256)}
+        function within(n,lo,hi) {return n>=lo && n<=hi}
+        function overlap(a,b,c,d) {return a<=d && c<=b}
+        function host(s,p,a) {split(s,a,".");return ipv4(s) && index(s,p)==1 && a[4]>0 && a[4]<255}
+        function private(lo,hi) {
+            return (lo>=num("10.0.0.0")&&hi<=num("10.255.255.255")) ||
+                   (lo>=num("172.16.0.0")&&hi<=num("172.31.255.255")) ||
+                   (lo>=num("192.168.0.0")&&hi<=num("192.168.255.255"))
+        }
         function safe_dns(s,a) {
             if(!ipv4(s))return 0
             split(s,a,".")
-            # Reject loopback, unspecified, link-local, multicast/reserved,
-            # the Homelab LAN and CGNAT/NetBird addresses. An upstream modem
-            # resolver is permitted subject to independent path validation.
-            if(a[1]==0 || a[1]==127 || a[1]>=224 ||
-               (a[1]==169 && a[2]==254) ||
-               (a[1]==100 && a[2]>=64 && a[2]<=127) ||
-               (a[1]==172 && a[2]>=24 && a[2]<=31))return 0
-            return 1
+            return !(a[1]==0||a[1]==127||a[1]>=224||(a[1]==169&&a[2]==254)||
+                (a[1]==100&&a[2]>=64&&a[2]<=127)||(a[1]==172&&a[2]>=24&&a[2]<=31))
         }
         /^#/ || /^$/ {next}
-        NF!=2 || $1 !~ /^(wan_ip|dhcp_start|dhcp_end|dns1|dns2|legacy_dns_alias)$/ || seen[$1]++ {bad=1; next}
+        NF!=2 || $1 !~ /^(wan_ip|wan_prefix|upstream_gateway|primary_wan_observed|primary_dhcp_start|primary_dhcp_end|dhcp_start|dhcp_end|dns1|dns2|legacy_dns_alias)$/ || seen[$1]++ {bad=1;next}
         {v[$1]=$2}
         END {
-            if(bad || !host(v["wan_ip"],"192.168.0.") || v["wan_ip"]=="192.168.0.1" || v["wan_ip"]=="192.168.0.3" || v["wan_ip"]=="192.168.0.21" ||
-                !host(v["dhcp_start"],"172.24.0.") || !host(v["dhcp_end"],"172.24.0.") ||
-                !safe_dns(v["dns1"]) || !safe_dns(v["dns2"]) || v["dns1"]==v["dns2"] ||
-                v["dns1"]==v["wan_ip"] || v["dns2"]==v["wan_ip"]) exit 1
+            if(bad || !ipv4(v["wan_ip"]) || !ipv4(v["upstream_gateway"]) ||
+                v["wan_prefix"]!~/^[1-9][0-9]?$/ || v["wan_prefix"]+0<8 || v["wan_prefix"]+0>30)exit 1
+            size=2^(32-v["wan_prefix"]);w=num(v["wan_ip"]);g=num(v["upstream_gateway"])
+            lo=int(w/size)*size;hi=lo+size-1
+            if(!private(lo,hi)||w<=lo||w>=hi||g<=lo||g>=hi||g==w ||
+                overlap(lo,hi,num("172.24.0.0"),num("172.31.255.255")) ||
+                overlap(lo,hi,num("192.168.10.0"),num("192.168.10.255")))exit 1
+            if(control!=""){
+                if(!ipv4(control))exit 1
+                c=int(num(control)/4)*4
+                if(overlap(lo,hi,c,c+3))exit 1
+            }
+            if(v["primary_wan_observed"]!="none"){
+                if(!ipv4(v["primary_wan_observed"]))exit 1
+                p=num(v["primary_wan_observed"])
+                if(p<=lo||p>=hi||p==w||p==g)exit 1
+            }
+            if(!host(v["primary_dhcp_start"],"172.24.0.") || !host(v["primary_dhcp_end"],"172.24.0.") ||
+               !host(v["dhcp_start"],"172.24.0.") || !host(v["dhcp_end"],"172.24.0.") ||
+               !safe_dns(v["dns1"]) || !safe_dns(v["dns2"]) || v["dns1"]==v["dns2"] ||
+               v["dns1"]==v["wan_ip"] || v["dns2"]==v["wan_ip"])exit 1
             if(v["legacy_dns_alias"]!="" && v["legacy_dns_alias"]!="none" && v["legacy_dns_alias"]!="172.24.0.53")exit 1
             if(v["legacy_dns_alias"]=="")v["legacy_dns_alias"]="none"
-            split(v["dhcp_start"],a,"."); split(v["dhcp_end"],b,".")
-            # Operator-reported primary DHCP pool .100-.249 (2026-12-06).
-            # Disjointness is mandatory; a separate reservation is still needed.
-            if(a[4]<3 || a[4]>b[4] || (a[4]<=249 && b[4]>=100) || (a[4]<=53 && b[4]>=53) ||
-                (a[4]<=113 && b[4]>=113) || (a[4]<=200 && b[4]>=200))exit 1
-            print v["wan_ip"],v["dhcp_start"],v["dhcp_end"],v["dns1"],v["dns2"],v["legacy_dns_alias"]
+            a=num(v["dhcp_start"]);b=num(v["dhcp_end"]);ps=num(v["primary_dhcp_start"]);pe=num(v["primary_dhcp_end"])
+            if(a>b||ps>pe||overlap(a,b,ps,pe)||a<num("172.24.0.3")||
+                within(num("172.24.0.53"),a,b)||within(num("172.24.0.113"),a,b)||within(num("172.24.0.200"),a,b))exit 1
+            if(control!="" && (within(num(v["dns1"]),c,c+3)||within(num(v["dns2"]),c,c+3)))exit 1
+            print v["wan_ip"],v["wan_prefix"],dotted(lo) "/" v["wan_prefix"],v["upstream_gateway"],v["primary_wan_observed"],v["primary_dhcp_start"],v["primary_dhcp_end"],v["dhcp_start"],v["dhcp_end"],v["dns1"],v["dns2"],v["legacy_dns_alias"]
         }' "$f") || return 1
     set -- $row
-    [ "$#" -eq 6 ] || return 1
-    GF_WAN_IP=$1 GF_POOL_START=$2 GF_POOL_END=$3 GF_DNS1=$4 GF_DNS2=$5
-    GF_LEGACY_DNS=$6
+    [ "$#" -eq 12 ] || return 1
+    GF_WAN_IP=$1 GF_WAN_PREFIX=$2 GF_WAN_NET=$3 GF_UPSTREAM=$4
+    GF_PRIMARY_WAN_OBSERVED=$5 GF_PRIMARY_POOL_START=$6 GF_PRIMARY_POOL_END=$7
+    GF_POOL_START=$8 GF_POOL_END=$9 GF_DNS1=${10} GF_DNS2=${11} GF_LEGACY_DNS=${12}
     [ "$GF_LEGACY_DNS" != none ] || GF_LEGACY_DNS=
-    return 0
 }
+# Strict WAN lease validation against the configured upstream network.
+gf_upstream_address_valid() {
+    LC_ALL=C awk -v ip="$1" -v network="$GF_WAN_NET" -v gateway="$GF_UPSTREAM" -v fallback="$GF_WAN_IP" '
+        function ipv4(s,a,i){if(split(s,a,".")!=4)return 0;for(i=1;i<=4;i++)if(a[i]!~/^(0|[1-9][0-9]?[0-9]?)$/||a[i]+0>255)return 0;return 1}
+        function num(s,a){split(s,a,".");return ((a[1]*256+a[2])*256+a[3])*256+a[4]}
+        BEGIN{split(network,n,"/");lo=num(n[1]);hi=lo+2^(32-n[2])-1;
+            exit !(ipv4(ip)&&num(ip)>lo&&num(ip)<hi&&ip!=gateway&&ip!=fallback)}' </dev/null
+}
+gf_l3_profile_print() {
+    printf '%s\n' "wan_ip=$GF_WAN_IP" "wan_prefix=$GF_WAN_PREFIX" "upstream_gateway=$GF_UPSTREAM" \
+        "primary_wan_observed=$GF_PRIMARY_WAN_OBSERVED" "primary_dhcp_start=$GF_PRIMARY_POOL_START" \
+        "primary_dhcp_end=$GF_PRIMARY_POOL_END" "dhcp_start=$GF_POOL_START" "dhcp_end=$GF_POOL_END" \
+        "dns1=$GF_DNS1" "dns2=$GF_DNS2" "legacy_dns_alias=${GF_LEGACY_DNS:-none}"
+}
+gf_network_context() (
+    set -o pipefail || return 1
+    local digest
+    digest=$(gf_l3_profile_print | sha256sum) || return 1
+    digest=${digest%% *}
+    case "$digest" in ''|*[!0-9a-f]*) return 1;; esac
+    [ "${#digest}" -eq 64 ] || return 1
+    printf '%s\n' "$digest"
+)
+
 gf_has_addr() {
     local output
     output=$(gf_ip -4 addr show dev "$1") || return 1
@@ -212,11 +258,11 @@ gf_legacy_firewall() {
 }
 gf_l3_claim() {
     gf_no_addr "$GF_LAN" "$GF_GW/24" || return 1
-    gf_no_addr "$GF_WAN" "$GF_WAN_IP/24" && gf_legacy_off || return 1
+    gf_no_addr "$GF_WAN" "$GF_WAN_IP/$GF_WAN_PREFIX" && gf_legacy_off || return 1
     gf_ip link set "$GF_WAN" up &&
-    gf_ip addr add "$GF_WAN_IP/24" dev "$GF_WAN" &&
+    gf_ip addr add "$GF_WAN_IP/$GF_WAN_PREFIX" dev "$GF_WAN" &&
     gf_ip addr add "$GF_GW/24" dev "$GF_LAN" &&
-    gf_has_addr "$GF_LAN" "$GF_GW/24" && gf_has_addr "$GF_WAN" "$GF_WAN_IP/24" && gf_legacy_claim
+    gf_has_addr "$GF_LAN" "$GF_GW/24" && gf_has_addr "$GF_WAN" "$GF_WAN_IP/$GF_WAN_PREFIX" && gf_legacy_claim
 }
 gf_l3_start_routing() {
     # A dedicated table gives forwarded clients and locally sourced DNS a
@@ -225,7 +271,7 @@ gf_l3_start_routing() {
     rules=$(gf_rules_read) || return 1
     gf_routing_off && gf_policy_precedence "$rules" || return 1
     gf_ip route add "$GF_NET" dev "$GF_LAN" scope link table "$GF_TABLE" &&
-    gf_ip route add 192.168.0.0/24 dev "$GF_WAN" scope link table "$GF_TABLE" &&
+    gf_ip route add "$GF_WAN_NET" dev "$GF_WAN" scope link table "$GF_TABLE" &&
     gf_ip route add default via "$GF_UPSTREAM" dev "$GF_WAN" table "$GF_TABLE" &&
     gf_ip rule add priority "$GF_RULE" from "$GF_NET" lookup "$GF_TABLE" &&
     gf_ip rule add priority "$((GF_RULE+1))" from "$GF_WAN_IP/32" lookup "$GF_TABLE" &&
@@ -326,7 +372,7 @@ gf_l3_stop_routing() {
     gf_rule_remove "$GF_RULE" "$GF_NET" &&
     gf_rule_remove "$((GF_RULE+1))" "$GF_WAN_IP/32" &&
     gf_route_remove default via "$GF_UPSTREAM" dev "$GF_WAN" &&
-    gf_route_remove 192.168.0.0/24 dev "$GF_WAN" scope link &&
+    gf_route_remove "$GF_WAN_NET" dev "$GF_WAN" scope link &&
     gf_route_remove "$GF_NET" dev "$GF_LAN" scope link &&
     gf_routing_off
 }
@@ -359,7 +405,7 @@ gf_l3_release() {
     [ ! -e "$GF_RUN/dnsmasq.pid" ] && [ ! -e "$GF_RUN/dnsmasq.identity" ] || return 1
     [ "$(gf_forwarding_get)" = 0 ] || return 1
     gf_legacy_release && gf_addr_remove "$GF_LAN" "$GF_GW/24" &&
-    gf_addr_remove "$GF_WAN" "$GF_WAN_IP/24" &&
+    gf_addr_remove "$GF_WAN" "$GF_WAN_IP/$GF_WAN_PREFIX" &&
     gf_remove_chain nat POSTROUTING AX53GF_NAT &&
     gf_remove_chain filter FORWARD AX53GF_FWD &&
     gf_remove_chain filter INPUT AX53GF_IN
@@ -451,10 +497,10 @@ gf_routing_verify() {
     gf_policy_precedence "$rules" &&
     gf_rule_matches "$(gf_rule_at "$rules" "$GF_RULE")" "$GF_RULE" "$GF_NET" &&
     gf_rule_matches "$(gf_rule_at "$rules" "$((GF_RULE+1))")" "$((GF_RULE+1))" "$GF_WAN_IP/32" &&
-    printf '%s\n' "$routes" | awk -v lan="$GF_LAN" -v wan="$GF_WAN" -v gw="$GF_UPSTREAM" -v net="$GF_NET" '
+    printf '%s\n' "$routes" | awk -v lan="$GF_LAN" -v wan="$GF_WAN" -v gw="$GF_UPSTREAM" -v net="$GF_NET" -v upstream_net="$GF_WAN_NET" '
         NF==0 {next}
         $0=="default via " gw " dev " wan {seen["default"]++;next}
-        $0=="192.168.0.0/24 dev " wan " scope link" {seen["wan"]++;next}
+        $0==upstream_net " dev " wan " scope link" {seen["wan"]++;next}
         $0==net " dev " lan " scope link" {seen["lan"]++;next}
         {bad=1}
         END{exit !(seen["default"]==1&&seen["wan"]==1&&seen["lan"]==1&&!bad)}'
@@ -486,7 +532,7 @@ gf_routing_paths_verify() {
 }
 gf_l3_verify() {
     gf_has_addr "$GF_LAN" "$GF_GW/24" &&
-    gf_has_addr "$GF_WAN" "$GF_WAN_IP/24" && gf_legacy_verify &&
+    gf_has_addr "$GF_WAN" "$GF_WAN_IP/$GF_WAN_PREFIX" && gf_legacy_verify &&
     [ "$(gf_forwarding_get)" = 1 ] &&
     gf_firewall_verify &&
     gf_routing_verify && gf_routing_paths_verify &&
@@ -494,7 +540,7 @@ gf_l3_verify() {
 }
 gf_l3_addresses_services_off() {
     gf_no_addr "$GF_LAN" "$GF_GW/24" &&
-    gf_no_addr "$GF_WAN" "$GF_WAN_IP/24" && gf_legacy_off &&
+    gf_no_addr "$GF_WAN" "$GF_WAN_IP/$GF_WAN_PREFIX" && gf_legacy_off &&
     [ "$(gf_forwarding_get)" = 0 ] &&
     [ ! -e "$GF_RUN/dnsmasq.pid" ] && [ ! -e "$GF_RUN/dnsmasq.identity" ] &&
     gf_routing_off

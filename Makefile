@@ -46,6 +46,7 @@ test-firmware:
 	bash scripts/test-gateway-control.sh
 	bash scripts/test-health-auth-failures.sh
 	sh scripts/test-openwrt-control-runtime.sh
+	bash scripts/test-network-profile.sh
 	sh scripts/test-primary-probe.sh
 	sh scripts/test-rtl-getters.sh
 	sh -n scripts/collect-rtl-vlan-inventory.sh

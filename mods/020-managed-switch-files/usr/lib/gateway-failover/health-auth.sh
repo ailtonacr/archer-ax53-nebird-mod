@@ -61,21 +61,23 @@ gf_health_nonce() {
     printf '%s\n' "$nonce"
 }
 gf_health_reply() (
-    local line="$1" nonce="$2" key="$3" expected
+    local line="$1" nonce="$2" key="$3" context="$4" expected
+    gf_hex_valid "$context" 64 || return 1
     set -f
     set -- $line
-    [ "$#" -eq 4 ] && [ "$1" = GF1 ] && [ "$2" = "$nonce" ] || return 1
+    [ "$#" -eq 4 ] && [ "$1" = GF2 ] && [ "$2" = "$nonce" ] || return 1
     case "$3" in ready|healthy|upstream-down|not-ready) ;; *) return 1;; esac
-    [ "$line" = "GF1 $2 $3 $4" ] || return 1
+    [ "$line" = "GF2 $2 $3 $4" ] || return 1
     gf_hex_valid "$4" 64 || return 1
-    expected=$(gf_hmac "$key" "GF1 response $2 $3") || return 1
+    expected=$(gf_hmac "$key" "GF2 response $2 $3 $context") || return 1
     [ "$4" = "$expected" ] || return 1
     printf '%s\n' "$3"
 )
 gf_health_fetch() (
-    local nonce mac body tmp size canonical
+    local nonce mac body tmp size canonical context="$3"
+    gf_hex_valid "$context" 64 || return 1
     nonce=$(gf_health_nonce) || return 1
-    mac=$(gf_hmac "$1" "GF1 request $nonce") || return 1
+    mac=$(gf_hmac "$1" "GF2 request $nonce $context") || return 1
     umask 077
     tmp=$(mktemp -d) || return 1
     trap 'rm -f "$tmp/response"; rmdir "$tmp"' EXIT
@@ -91,7 +93,7 @@ gf_health_fetch() (
     body=$(cat "$tmp/response") || return 1
     canonical=$(printf '%s\n' "$body" | wc -c) || return 1
     [ "$size" -eq "$canonical" ] || return 1
-    gf_health_reply "$body" "$nonce" "$1"
+    gf_health_reply "$body" "$nonce" "$1" "$context"
 )
 
 gf_hmac_selftest() (

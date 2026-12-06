@@ -51,23 +51,32 @@ gf_owrt_route_matches() {
         }
         END{exit !(NR>=1&&nd==1&&ng==(gateway==""?0:1)&&!bad)}'
 }
-# The primary WAN is DHCP, not a fixed .3. Accept exactly one host
-# address in the documented upstream /24. Empty is distinct from malformed.
+# Accept exactly one usable host address in the configured upstream.
+# Empty is distinct from malformed.
 gf_owrt_wan_address() {
-    local addr
+    local addr host
     addr=$(ip -4 addr show dev eth0) || return 1
-    printf '%s\n' "$addr" | awk '
-        $1=="inet" {
-            n++; if(split($2,a,"/")!=2 || a[2]!="24" ||
-                split(a[1],b,".")!=4 || b[1]!="192" || b[2]!="168" || b[3]!="0" ||
-                b[4]!~/^[1-9][0-9]?[0-9]?$/ || b[4]+0<2 || b[4]+0>254)bad=1
-            host=a[1]
-        }
-        END{if(bad||n>1)exit 1;if(n==1)print host}'
+    host=$(printf '%s\n' "$addr" | awk -v prefix="$GF_WAN_PREFIX" '
+        $1=="inet"{n++;if(split($2,a,"/")!=2||a[2]!=prefix)bad=1;host=a[1]}
+        END{if(bad||n>1)exit 1;if(n==1)print host}') || return 1
+    [ -n "$host" ] || return 0
+    gf_upstream_address_valid "$host" || return 1
+    printf '%s\n' "$host"
+}
+
+# Refuse to report readiness when the configured primary pool no longer
+# matches UCI. No modification of DHCP or any other OpenWrt service.
+gf_owrt_pool_matches() {
+    local start limit
+    start=$(uci -q get dhcp.lan.start) || return 1
+    limit=$(uci -q get dhcp.lan.limit) || return 1
+    LC_ALL=C awk -v s="$start" -v n="$limit" -v first="$GF_PRIMARY_POOL_START" -v last="$GF_PRIMARY_POOL_END" '
+        BEGIN{exit !(s~/^[1-9][0-9]?[0-9]?$/&&n~/^[1-9][0-9]?[0-9]?$/&&
+            s+n-1<=254&&first==sprintf("172.24.0.%d",s)&&last==sprintf("172.24.0.%d",s+n-1))}' </dev/null
 }
 gf_owrt_primary_state() {
     local dev proto addr route target rc wan_ip
-    [ "$(gf_owrt_forwarding)" = 1 ] && gf_owrt_firewall_present || { echo not-ready; return; }
+    [ "$(gf_owrt_forwarding)" = 1 ] && gf_owrt_firewall_present && gf_owrt_pool_matches || { echo not-ready; return; }
     # Documented VM103 topology: eth0 is the hypervisor-tagged WAN.
     dev=$(uci -q get network.wan.device) || dev=$(uci -q get network.wan.ifname) || { echo not-ready; return; }
     [ "$dev" = eth0 ] || { echo not-ready; return; }
@@ -81,15 +90,15 @@ gf_owrt_primary_state() {
     [ -n "$wan_ip" ] || { echo ready; return; }
     route=$(ip -4 route show default) || { echo not-ready; return; }
     [ -n "$route" ] || { echo ready; return; }
-    printf '%s\n' "$route" | awk -v d="$dev" '
-        $1=="default"{n++;for(i=2;i<NF;i++){if($i=="via"&&$(i+1)=="192.168.0.1")gw=1;if($i=="dev"&&$(i+1)==d)dev=1}}
+    printf '%s\n' "$route" | awk -v d="$dev" -v gateway="$GF_UPSTREAM" '
+        $1=="default"{n++;for(i=2;i<NF;i++){if($i=="via"&&$(i+1)==gateway)gw=1;if($i=="dev"&&$(i+1)==d)dev=1}}
         END{exit !(n==1&&gw&&dev)}' || { echo not-ready; return; }
-    gf_owrt_route_matches 192.168.0.1 "$wan_ip" "" "" || { echo not-ready; return; }
-    if ping -I "$wan_ip" -c 1 -W 1 192.168.0.1 >/dev/null 2>&1; then :
+    gf_owrt_route_matches "$GF_UPSTREAM" "$wan_ip" "" "" || { echo not-ready; return; }
+    if ping -I "$wan_ip" -c 1 -W 1 "$GF_UPSTREAM" >/dev/null 2>&1; then :
     else rc=$?; [ "$rc" -eq 1 ] && echo upstream-down || echo not-ready; return; fi
     for target in 1.1.1.1 8.8.8.8; do
-        gf_owrt_route_matches "$target" "$wan_ip" "" 192.168.0.1 &&
-            gf_owrt_route_matches "$target" 172.24.0.2 br-lan 192.168.0.1 || { echo not-ready; return; }
+        gf_owrt_route_matches "$target" "$wan_ip" "" "$GF_UPSTREAM" &&
+            gf_owrt_route_matches "$target" 172.24.0.2 br-lan "$GF_UPSTREAM" || { echo not-ready; return; }
         if ping -I "$wan_ip" -c 1 -W 1 "$target" >/dev/null 2>&1; then
             [ "$(gf_owrt_wan_address)" = "$wan_ip" ] || { echo not-ready; return; }
             echo healthy; return

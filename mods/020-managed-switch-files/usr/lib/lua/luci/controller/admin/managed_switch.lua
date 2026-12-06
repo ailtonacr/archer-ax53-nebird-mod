@@ -234,6 +234,57 @@ local function op_gateway_policy(command)
     return reply(data)
 end
 
+local network_keys = {"wan_ip", "wan_prefix", "upstream_gateway", "primary_wan_observed",
+    "primary_dhcp_start", "primary_dhcp_end", "dhcp_start", "dhcp_end", "dns1", "dns2", "legacy_dns_alias"}
+
+local function network_value(key, value)
+    if type(value) ~= "string" or #value > 15 then return false end
+    if key == "wan_prefix" then
+        return value:match("^[1-9]%d?$") and tonumber(value)>=8 and tonumber(value)<=30
+    end
+    if key == "primary_wan_observed" and value == "none" then return true end
+    if key == "legacy_dns_alias" then return value == "none" or value == "172.24.0.53" end
+    local a,b,c,d=value:match("^(%d+)%.(%d+)%.(%d+)%.(%d+)$")
+    if not a then return false end
+    for _,part in ipairs({a,b,c,d}) do
+        if #part>3 or (#part>1 and part:sub(1,1)=="0") or tonumber(part)>255 then return false end
+    end
+    return true
+end
+
+local function network_response(output)
+    local allowed, data = {configured=true}, {}
+    for _,k in ipairs(network_keys) do allowed[k]=true end
+    for line in output:gmatch("[^\r\n]+") do
+        local k,v=line:match("^([%w_]+)=(.*)$")
+        if not k or not allowed[k] or data[k]~=nil then return nil end
+        if k~="configured" and not network_value(k,v) then return nil end
+        data[k]=v
+    end
+    if data.configured=="no" then
+        for _,k in ipairs(network_keys) do if data[k]~=nil then return nil end end
+    elseif data.configured=="yes" then
+        for _,k in ipairs(network_keys) do if data[k]==nil then return nil end end
+    else return nil end
+    return data
+end
+
+local function op_network_profile(body, save)
+    local args = {save and "set-network-profile" or "network-profile"}
+    if save then
+        for _,k in ipairs(network_keys) do
+            local value=request_value(body,k)
+            if not network_value(k,value) then return error_reply("bad_request","invalid "..k) end
+            args[#args+1]=value
+        end
+    end
+    local rc,output=run_cli(args,FAILOVER_CLI)
+    if rc~=0 then return error_reply("network_profile_failed",output) end
+    local data=network_response(output)
+    if not data or (save and data.configured~="yes") then return error_reply("network_profile_failed","invalid profile response") end
+    return reply(data)
+end
+
 local function op_gateway_auto_return(value)
     local rc, output = run_cli({"set-auto-return", value}, FAILOVER_CLI)
     if rc ~= 0 then return error_reply("gateway_policy_failed", output) end
@@ -337,6 +388,8 @@ function dispatch(body)
         if operation == "status" then return op_status()
         elseif operation == "physical" then return op_physical()
         elseif operation == "gateway_status" then return op_gateway_status()
+        elseif operation == "gateway_network" then return op_network_profile(body,false)
+        elseif operation == "gateway_network_save" then return op_network_profile(body,true)
         elseif operation == "gateway_auto" then return op_gateway_policy("set-auto")
         elseif operation == "gateway_auto_return_on" then return op_gateway_auto_return("1")
         elseif operation == "gateway_auto_return_off" then return op_gateway_auto_return("0")

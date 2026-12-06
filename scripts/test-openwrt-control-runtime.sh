@@ -3,16 +3,23 @@
 set -eu
 ROOT=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
 . "$ROOT/openwrt/gateway-failover/control-runtime.sh"
+. "$ROOT/mods/020-managed-switch-files/usr/lib/gateway-failover/platform-l3.sh"
+GF_UPSTREAM=192.168.0.1 GF_WAN_PREFIX=24 GF_WAN_NET=192.168.0.0/24
+GF_WAN_IP=192.168.0.250
 GF_CONTROL_IP=192.168.250.1 GF_PEER_IP=192.168.250.2 GF_CONTROL_VID=99
 DEV=eth3 CONTROL_ROUTE=direct CONTROL_ADDR=good CONTROL_LINK=good V6=link
 WAN_ADDR=good WAN_ROUTE=good PING=good FORWARD=1 FW=1 WAN_DEV=eth0
 MODEM_FIB=good WAN_FIB=good FORWARD_FIB=good
 WAN_IP=192.168.0.21
+GF_PRIMARY_POOL_START=172.24.0.100 GF_PRIMARY_POOL_END=172.24.0.249
+DHCP_START=100 DHCP_LIMIT=150
 uci() {
     case "$*" in
         '-q get network.ax53_control.device') echo "$DEV";;
         '-q get network.wan.device') echo "$WAN_DEV";;
         '-q get network.wan.proto') echo dhcp;;
+        '-q get dhcp.lan.start') echo "$DHCP_START";;
+        '-q get dhcp.lan.limit') echo "$DHCP_LIMIT";;
         *) return 1;;
     esac
 }
@@ -32,7 +39,7 @@ ip() {
         'link show dev eth0') echo 'eth0: UP';;
         '-4 addr show dev eth0')
             case "$WAN_ADDR" in
-                good) echo "inet $WAN_IP/24 scope global eth0";;
+                good) echo "inet $WAN_IP/$GF_WAN_PREFIX scope global eth0";;
                 wrong) echo 'inet 192.168.1.6/24 scope global eth0';;
                 modem) echo 'inet 192.168.0.1/24 scope global eth0';;
                 prefix) echo 'inet 192.168.0.21/16 scope global eth0';;
@@ -42,13 +49,13 @@ ip() {
                 error) return 2;;
             esac;;
         '-4 route show default')
-            case "$WAN_ROUTE" in good) echo 'default via 192.168.0.1 dev eth0';; wrong) echo 'default via 192.168.0.2 dev eth0';; empty) :;; esac;;
-        "-4 route get 192.168.0.1 from $WAN_IP")
-            case "$MODEM_FIB" in good) echo '192.168.0.1 dev eth0';; via) echo '192.168.0.1 via 192.168.0.2 dev eth0';; error) return 2;; esac;;
+            case "$WAN_ROUTE" in good) echo "default via $GF_UPSTREAM dev eth0";; wrong) echo 'default via 192.168.0.2 dev eth0';; empty) :;; esac;;
+        "-4 route get $GF_UPSTREAM from $WAN_IP")
+            case "$MODEM_FIB" in good) echo "$GF_UPSTREAM dev eth0";; via) echo '192.168.0.1 via 192.168.0.2 dev eth0';; error) return 2;; esac;;
         "-4 route get 1.1.1.1 from $WAN_IP"|"-4 route get 8.8.8.8 from $WAN_IP")
-            case "$WAN_FIB" in good) echo "$4 via 192.168.0.1 dev eth0";; wrong) echo "$4 via 172.24.0.1 dev br-lan";; duplicate) echo "$4 via 192.168.0.1 dev eth0 dev eth0";; error) return 2;; esac;;
+            case "$WAN_FIB" in good) echo "$4 via $GF_UPSTREAM dev eth0";; wrong) echo "$4 via 172.24.0.1 dev br-lan";; duplicate) echo "$4 via 192.168.0.1 dev eth0 dev eth0";; error) return 2;; esac;;
         '-4 route get 1.1.1.1 from 172.24.0.2 iif br-lan'|'-4 route get 8.8.8.8 from 172.24.0.2 iif br-lan')
-            case "$FORWARD_FIB" in good) echo "$4 from 172.24.0.2 via 192.168.0.1 dev eth0 iif br-lan";; wrong) echo "$4 via 192.168.0.2 dev eth0";; error) return 2;; esac;;
+            case "$FORWARD_FIB" in good) echo "$4 from 172.24.0.2 via $GF_UPSTREAM dev eth0 iif br-lan";; wrong) echo "$4 via 192.168.0.2 dev eth0";; error) return 2;; esac;;
         *) return 99;;
     esac
 }
@@ -65,6 +72,8 @@ CONTROL_LINK=master; if gf_owrt_control_ready; then exit 1; fi
 CONTROL_LINK=doubletag; if gf_owrt_control_ready; then exit 1; fi; CONTROL_LINK=good
 V6=global; if gf_owrt_control_ready; then exit 1; fi; V6=link
 [ "$(gf_owrt_primary_state)" = healthy ]
+DHCP_LIMIT=149; [ "$(gf_owrt_primary_state)" = not-ready ]; DHCP_LIMIT=150
+DHCP_START=90; [ "$(gf_owrt_primary_state)" = not-ready ]; DHCP_START=100
 WAN_ADDR=empty; [ "$(gf_owrt_primary_state)" = ready ]
 for WAN_ADDR in wrong modem prefix broadcast duplicate error; do
     [ "$(gf_owrt_primary_state)" = not-ready ]
@@ -87,5 +96,13 @@ WAN_FIB=good
 for FORWARD_FIB in wrong error; do [ "$(gf_owrt_primary_state)" = not-ready ]; done
 FORWARD_FIB=good
 [ "$(gf_owrt_primary_state)" = healthy ]
+# A different modem network and prefix must use its actual route/source.
+GF_UPSTREAM=10.10.4.1 GF_WAN_NET=10.10.4.0/23 GF_WAN_PREFIX=23 GF_WAN_IP=10.10.5.250
+WAN_IP=10.10.5.21
+[ "$(gf_owrt_primary_state)" = healthy ]
+WAN_IP=$GF_WAN_IP; [ "$(gf_owrt_primary_state)" = not-ready ]
+WAN_IP=10.10.4.0; [ "$(gf_owrt_primary_state)" = not-ready ]
+WAN_IP=10.10.5.255; [ "$(gf_owrt_primary_state)" = not-ready ]
+WAN_IP=10.10.5.21
 WAN_DEV=eth1; [ "$(gf_owrt_primary_state)" = not-ready ]
 echo 'OK: OpenWrt access/trunk control link and fenced DHCP readiness, strict WAN health'

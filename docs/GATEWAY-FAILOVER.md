@@ -296,3 +296,31 @@ OpenWrt 25.12.6: eth0 DHCP 192.168.0.21/24, default via 192.168.0.1; br-lan 172.
 Decision: operator prefers fixed fallback WAN above .100; select 192.168.0.250 as candidate, and .60–89 LAN fallback candidate outside primary DHCP range. Operator states machine IPs are fixed. Confirm .250 is excluded/reserved on modem and static LAN addresses do not overlap before commissioning; merely selecting a high address does not reserve it. No runtime profile or modem change. Control VID/subnet and independent DNS path remain to be qualified.
 
 Code: OpenWrt health uses the current unique valid eth0 IPv4 host in 192.168.0.0/24 and rechecks it before healthy; fallback profile refuses primary DHCP pool overlap and historical/current WAN IP .3/.21. Tests include dynamic WAN addresses, malformed/duplicate/invalid IP, boundary overlaps. Full make test RC0 in isolated Docker, log ax53-wan-dhcp-validation.5smty8/test.log, exit-code 0; no firmware build or live deployment.
+
+### 2026-12-06 — Configurable contingency network profile (A15/A17/A18/A20/A26)
+
+**Decision:** keep the validated Homelab LAN 172.24.0.0/24, gateway .1, AX53 management .2 and VLAN layout unchanged; parameterize upstream and both DHCP pools and DNS. WAN supports a private IPv4 upstream subnet with prefix 8–30, disjoint from LAN expansion 172.24/13, legacy recovery 192.168.10/24 and the configured control /30. No compiled-in upstream address or prefix at runtime. Validate usable host addresses, subnet boundaries, duplicate/missing fields, primary observed address, disjoint pools and known static LAN addresses. Static modem DHCP exclusion and LAN reservations remain independent commissioning evidence.
+
+New platform.conf fields are explicit and required (old profiles without them fail closed). Example file is blank, never installed as active configuration. Current candidate values (not live reservations):
+
+```
+wan_ip=192.168.0.250
+wan_prefix=24
+upstream_gateway=192.168.0.1
+primary_wan_observed=192.168.0.21
+primary_dhcp_start=172.24.0.100
+primary_dhcp_end=172.24.0.249
+dhcp_start=172.24.0.60
+dhcp_end=172.24.0.89
+dns1=1.1.1.1
+dns2=8.8.8.8
+legacy_dns_alias=none
+```
+
+The observed primary WAN is a collision guard, not a fixed primary lease. Actual primary DHCP WAN is checked dynamically against subnet/prefix/gateway/fallback. The two proposed external DNS servers are illustrative until verified; clients with fixed DNS still require a separately qualified compatibility alias or other DNS continuity. IPv6 continuity is not implied.
+
+**Editing:** SPA "Rede de contingência" uses authenticated stock LuCI dispatcher -> CLI network-profile/set-network-profile. Saving requires disabled policy, no monitor request/legacy runner, normal or absent durable journal, no switch/control/arming pending. It only writes canonical /tp_data/gateway-failover/platform.conf atomically, mode 0600, and invalidates prior qualification receipts/state; no ASIC, IP, DHCP, service or modem mutation. An invalid existing profile must be corrected through explicit CLI maintenance; no automatic conversion. Export in SPA or CLI network-profile (omit first configured=yes line). The operator must manually provision the same canonical profile on OpenWrt at /etc/ax53-gateway-control/platform.conf when deploying the staged control service. No agent SSH to OpenWrt or Proxmox authorized. Do not enable failover until both sides match and all hardware gates close.
+
+**Health protocol:** GF2 request and response MACs bind the canonical network profile SHA256, in addition to nonce and state. Old GF1 peers cannot authenticate; deploy both components in the planned lab, not in a staggered live failover. Primary state also checks actual UCI DHCP start/limit against the shared profile. Unknown/mismatch never counts as a confirmed outage on its own. Profile digest does not prove real upstream DHCP reservation or all static clients.
+
+**Evidence:** host tests of alternative 10.10.4.0/23 with gateway 10.10.4.1, prefix/host boundaries, overlapping control/LAN/recovery, pool drift, collision, canonical digest, stale GF1/context, routing verification, CLI persistence/invalidation and Lua validation passed. Full make test RC0 on Docker ax53-recovery-toolchain:562548a (2 CPUs, 2 GiB, network none), ax53-configurable-network.b96NaZ/test-retry.log and exit-code-retry=0. Initial Lua fixture failure (mock fail flag carried over) fixed before rerun. No live deployment or firmware build; ARM ABI, reader, physical fencing, offload/LED, independent recovery and actual reservations remain blockers.

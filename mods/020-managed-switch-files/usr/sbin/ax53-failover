@@ -382,7 +382,53 @@ status_snapshot() {
         journal=$(gf_journal_read "$JOURNAL") || die "invalid durable journal"
         printf 'journal=%s\n' "$journal"
 }
+load_network_validators() {
+    . "$LIB/control-profile.sh"
+    . "$LIB/platform-l3.sh"
+    GF_CONTROL_IP=
+    if [ -e "$DATA/gateway-failover/board.conf" ] || [ -L "$DATA/gateway-failover/board.conf" ]; then
+        [ ! -L "$DATA/gateway-failover/board.conf" ] &&
+            gf_control_load "$DATA/gateway-failover/board.conf" || die "invalid control profile"
+    fi
+}
 case "${1:-}" in
+    network-profile)
+        acquire
+        load_network_validators
+        profile="$DATA/gateway-failover/platform.conf"
+        if [ ! -e "$profile" ] && [ ! -L "$profile" ]; then echo configured=no; exit 0; fi
+        gf_l3_load "$profile" || die "invalid network profile"
+        echo configured=yes
+        gf_l3_profile_print
+        ;;
+    set-network-profile)
+        [ "$#" -eq 12 ] || die "eleven network profile values required"
+        shift
+        for value in "$@"; do
+            case "$value" in ""|*[!0-9.a-z]*) die "invalid network profile parameter";; esac
+            [ "${#value}" -le 15 ] || die "network profile parameter too long"
+        done
+        acquire; read_conf
+        [ "$mode" = disabled ] || die "disable monitoring and gateway ownership before editing"
+        gf_journal_normal_or_absent "$JOURNAL" || die "gateway journal pending or invalid"
+        [ "$(gf_lock_state "$RUNNER")" = absent ] || die "monitor runner not stopped"
+        for pending_file in "$SWITCH_PENDING" "$DATA/gateway-failover/control.pending" "$ARM" "$MONITOR_REQUEST"; do
+            [ ! -e "$pending_file" ] && [ ! -L "$pending_file" ] || die "network operation pending"
+        done
+        load_network_validators
+        profile="$DATA/gateway-failover/platform.conf"
+        [ ! -L "$profile" ] && { [ ! -e "$profile" ] || [ -f "$profile" ]; } || die "unsafe profile path"
+        tmp_profile=$(mktemp "$profile.tmp.XXXXXX") || die "cannot stage profile"
+        trap 'rm -f "$tmp_profile"; gf_lock_release "$LOCK" || :' EXIT
+        printf 'wan_ip=%s\nwan_prefix=%s\nupstream_gateway=%s\nprimary_wan_observed=%s\nprimary_dhcp_start=%s\nprimary_dhcp_end=%s\ndhcp_start=%s\ndhcp_end=%s\ndns1=%s\ndns2=%s\nlegacy_dns_alias=%s\n' "$@" > "$tmp_profile"
+        gf_l3_load "$tmp_profile" || die "invalid or overlapping network profile"
+        gf_l3_profile_print > "$tmp_profile" || die "cannot canonicalize profile"
+        # Invalidate receipts BEFORE publishing new input. No network mutation.
+        rm -f "$LAB_RECEIPT" "$RECEIPT" "$STATE" || die "cannot invalidate old qualification"
+        sync && mv "$tmp_profile" "$profile" && sync || die "cannot persist profile"
+        echo configured=yes
+        gf_l3_profile_print
+        ;;
     init) acquire; read_conf ;;
     prepare-control-linux|remove-control-linux|recover-control-linux)
         [ "$#" -eq 2 ] && [ "$2" = --confirmed-local-lab ] || die "local recovery access required"
@@ -721,5 +767,5 @@ case "${1:-}" in
         load_state; reconcile
         ;;
     runner-policy) acquire; read_conf; printf '%s %s\n' "$mode" "$interval" ;;
-    *) die "usage: ax53-failover init|status|tick|run|run-auto|prepare-control-linux --confirmed-local-lab|remove-control-linux --confirmed-local-lab|recover-control-linux --confirmed-local-lab|restore-control-boot --confirmed-local-lab|cleanup-control-boot --confirmed-local-lab|restore-fallback-boot --confirmed-local-lab|prepare-ecm --confirmed-local-lab|wan-indicator|wan-led-plan|set-lab --confirmed-local-lab|authorize-auto --validated-local-lab|set-auto|set-auto-return 0|1|manual-takeover --confirmed-local-lab|manual-return|set-observe|set-disabled|reconcile-normal|reconcile-fallback|recover-isolated|recover-primary|diagnose-rtl --confirmed-local-lab ABI CONTROL_VID|diagnostics|lock-status|recover-locks --confirmed-quiescent" ;;
+    *) die "usage: ax53-failover network-profile|set-network-profile WAN_IP PREFIX UPSTREAM PRIMARY_WAN_OR_NONE PRIMARY_START PRIMARY_END FALLBACK_START FALLBACK_END DNS1 DNS2 ALIAS_OR_NONE|init|status|tick|run|run-auto|prepare-control-linux --confirmed-local-lab|remove-control-linux --confirmed-local-lab|recover-control-linux --confirmed-local-lab|restore-control-boot --confirmed-local-lab|cleanup-control-boot --confirmed-local-lab|restore-fallback-boot --confirmed-local-lab|prepare-ecm --confirmed-local-lab|wan-indicator|wan-led-plan|set-lab --confirmed-local-lab|authorize-auto --validated-local-lab|set-auto|set-auto-return 0|1|manual-takeover --confirmed-local-lab|manual-return|set-observe|set-disabled|reconcile-normal|reconcile-fallback|recover-isolated|recover-primary|diagnose-rtl --confirmed-local-lab ABI CONTROL_VID|diagnostics|lock-status|recover-locks --confirmed-quiescent" ;;
 esac
