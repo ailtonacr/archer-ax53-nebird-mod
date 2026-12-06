@@ -7,6 +7,7 @@ GF_CONTROL_IP=192.168.250.1 GF_PEER_IP=192.168.250.2 GF_CONTROL_VID=99
 DEV=eth3 CONTROL_ROUTE=direct CONTROL_ADDR=good CONTROL_LINK=good V6=link
 WAN_ADDR=good WAN_ROUTE=good PING=good FORWARD=1 FW=1 WAN_DEV=eth0
 MODEM_FIB=good WAN_FIB=good FORWARD_FIB=good
+WAN_IP=192.168.0.21
 uci() {
     case "$*" in
         '-q get network.ax53_control.device') echo "$DEV";;
@@ -30,12 +31,21 @@ ip() {
         '-4 addr show dev br-lan') echo 'inet 172.24.0.1/24 scope global br-lan';;
         'link show dev eth0') echo 'eth0: UP';;
         '-4 addr show dev eth0')
-            case "$WAN_ADDR" in good) echo 'inet 192.168.0.3/24 scope global eth0';; wrong) echo 'inet 192.168.0.6/24 scope global eth0';; empty) :;; esac;;
+            case "$WAN_ADDR" in
+                good) echo "inet $WAN_IP/24 scope global eth0";;
+                wrong) echo 'inet 192.168.1.6/24 scope global eth0';;
+                modem) echo 'inet 192.168.0.1/24 scope global eth0';;
+                prefix) echo 'inet 192.168.0.21/16 scope global eth0';;
+                broadcast) echo 'inet 192.168.0.255/24 scope global eth0';;
+                duplicate) printf 'inet %s/24 scope global eth0\ninet 192.168.0.22/24 scope global eth0\n' "$WAN_IP";;
+                empty) :;;
+                error) return 2;;
+            esac;;
         '-4 route show default')
             case "$WAN_ROUTE" in good) echo 'default via 192.168.0.1 dev eth0';; wrong) echo 'default via 192.168.0.2 dev eth0';; empty) :;; esac;;
-        '-4 route get 192.168.0.1 from 192.168.0.3')
+        "-4 route get 192.168.0.1 from $WAN_IP")
             case "$MODEM_FIB" in good) echo '192.168.0.1 dev eth0';; via) echo '192.168.0.1 via 192.168.0.2 dev eth0';; error) return 2;; esac;;
-        '-4 route get 1.1.1.1 from 192.168.0.3'|'-4 route get 8.8.8.8 from 192.168.0.3')
+        "-4 route get 1.1.1.1 from $WAN_IP"|"-4 route get 8.8.8.8 from $WAN_IP")
             case "$WAN_FIB" in good) echo "$4 via 192.168.0.1 dev eth0";; wrong) echo "$4 via 172.24.0.1 dev br-lan";; duplicate) echo "$4 via 192.168.0.1 dev eth0 dev eth0";; error) return 2;; esac;;
         '-4 route get 1.1.1.1 from 172.24.0.2 iif br-lan'|'-4 route get 8.8.8.8 from 172.24.0.2 iif br-lan')
             case "$FORWARD_FIB" in good) echo "$4 from 172.24.0.2 via 192.168.0.1 dev eth0 iif br-lan";; wrong) echo "$4 via 192.168.0.2 dev eth0";; error) return 2;; esac;;
@@ -44,7 +54,7 @@ ip() {
 }
 gf_owrt_forwarding() { echo "$FORWARD"; }
 gf_owrt_firewall_present() { [ "$FW" = 1 ]; }
-ping() { case "$PING" in good) return 0;; down) return 1;; error) return 2;; esac; }
+ping() { [ "$1" = -I ] && [ "$2" = "$WAN_IP" ] || return 2; case "$PING" in good) return 0;; down) return 1;; error) return 2;; esac; }
 gf_owrt_control_ready
 DEV=ax53ctrl; gf_owrt_control_ready
 DEV=eth0; if gf_owrt_control_ready; then exit 1; fi
@@ -56,7 +66,14 @@ CONTROL_LINK=doubletag; if gf_owrt_control_ready; then exit 1; fi; CONTROL_LINK=
 V6=global; if gf_owrt_control_ready; then exit 1; fi; V6=link
 [ "$(gf_owrt_primary_state)" = healthy ]
 WAN_ADDR=empty; [ "$(gf_owrt_primary_state)" = ready ]
-WAN_ADDR=wrong; [ "$(gf_owrt_primary_state)" = not-ready ]; WAN_ADDR=good
+for WAN_ADDR in wrong modem prefix broadcast duplicate error; do
+    [ "$(gf_owrt_primary_state)" = not-ready ]
+done
+WAN_ADDR=good
+for WAN_IP in 192.168.0.3 192.168.0.21 192.168.0.87 192.168.0.254; do
+    [ "$(gf_owrt_primary_state)" = healthy ]
+done
+WAN_IP=192.168.0.21
 WAN_ROUTE=empty; [ "$(gf_owrt_primary_state)" = ready ]
 WAN_ROUTE=wrong; [ "$(gf_owrt_primary_state)" = not-ready ]; WAN_ROUTE=good
 PING=down; [ "$(gf_owrt_primary_state)" = upstream-down ]

@@ -106,14 +106,16 @@ gf_l3_load() {
         NF!=2 || $1 !~ /^(wan_ip|dhcp_start|dhcp_end|dns1|dns2|legacy_dns_alias)$/ || seen[$1]++ {bad=1; next}
         {v[$1]=$2}
         END {
-            if(bad || !host(v["wan_ip"],"192.168.0.") || v["wan_ip"]=="192.168.0.1" || v["wan_ip"]=="192.168.0.3" ||
+            if(bad || !host(v["wan_ip"],"192.168.0.") || v["wan_ip"]=="192.168.0.1" || v["wan_ip"]=="192.168.0.3" || v["wan_ip"]=="192.168.0.21" ||
                 !host(v["dhcp_start"],"172.24.0.") || !host(v["dhcp_end"],"172.24.0.") ||
                 !safe_dns(v["dns1"]) || !safe_dns(v["dns2"]) || v["dns1"]==v["dns2"] ||
                 v["dns1"]==v["wan_ip"] || v["dns2"]==v["wan_ip"]) exit 1
             if(v["legacy_dns_alias"]!="" && v["legacy_dns_alias"]!="none" && v["legacy_dns_alias"]!="172.24.0.53")exit 1
             if(v["legacy_dns_alias"]=="")v["legacy_dns_alias"]="none"
             split(v["dhcp_start"],a,"."); split(v["dhcp_end"],b,".")
-            if(a[4]<3 || a[4]>b[4] || (a[4]<=53 && b[4]>=53) ||
+            # Operator-reported primary DHCP pool .100-.249 (2026-12-06).
+            # Disjointness is mandatory; a separate reservation is still needed.
+            if(a[4]<3 || a[4]>b[4] || (a[4]<=249 && b[4]>=100) || (a[4]<=53 && b[4]>=53) ||
                 (a[4]<=113 && b[4]>=113) || (a[4]<=200 && b[4]>=200))exit 1
             print v["wan_ip"],v["dhcp_start"],v["dhcp_end"],v["dns1"],v["dns2"],v["legacy_dns_alias"]
         }' "$f") || return 1

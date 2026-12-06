@@ -191,18 +191,25 @@ if rtl_normalize_fence 99; then exit 1; fi
 . "$LIB/platform-l3.sh"
 cat > "$tmp/profile" <<'EOF'
 wan_ip=192.168.0.250
-dhcp_start=172.24.0.210
-dhcp_end=172.24.0.220
+dhcp_start=172.24.0.60
+dhcp_end=172.24.0.89
 dns1=192.0.2.1
 dns2=192.0.2.2
 EOF
 gf_l3_load "$tmp/profile"
-[ "$GF_WAN_IP" = 192.168.0.250 ] && [ "$GF_POOL_START" = 172.24.0.210 ]
+[ "$GF_WAN_IP" = 192.168.0.250 ] && [ "$GF_POOL_START" = 172.24.0.60 ]
 sed 's/192.168.0.250/192.168.0.3/' "$tmp/profile" > "$tmp/bad"
 if gf_l3_load "$tmp/bad"; then echo "primary WAN collision accepted" >&2; exit 1; fi
-sed 's/172.24.0.210/172.24.0.52/' "$tmp/profile" > "$tmp/bad"
+sed 's/172.24.0.60/172.24.0.52/' "$tmp/profile" > "$tmp/bad"
 if gf_l3_load "$tmp/bad"; then echo "reserved pool collision accepted" >&2; exit 1; fi
-sed 's/172.24.0.210/172.24.0.113/' "$tmp/profile" > "$tmp/bad"
+sed 's/192.168.0.250/192.168.0.21/' "$tmp/profile" > "$tmp/bad"
+if gf_l3_load "$tmp/bad"; then echo "observed primary WAN collision accepted" >&2; exit 1; fi
+for range in '99 100' '100 149' '180 189' '249 250' '90 250'; do
+    set -- $range
+    sed -e "s/^dhcp_start=.*/dhcp_start=172.24.0.$1/" -e "s/^dhcp_end=.*/dhcp_end=172.24.0.$2/" "$tmp/profile" > "$tmp/bad"
+    if gf_l3_load "$tmp/bad"; then echo "primary DHCP overlap accepted: $range" >&2; exit 1; fi
+done
+sed -e 's/^dhcp_start=.*/dhcp_start=172.24.0.113/' -e 's/^dhcp_end=.*/dhcp_end=172.24.0.119/' "$tmp/profile" > "$tmp/bad"
 if gf_l3_load "$tmp/bad"; then echo "observed VM address collision accepted" >&2; exit 1; fi
 sed 's/192.0.2.1$/172.31.0.53/' "$tmp/profile" > "$tmp/bad"
 if gf_l3_load "$tmp/bad"; then echo "future LAN DNS dependency accepted" >&2; exit 1; fi

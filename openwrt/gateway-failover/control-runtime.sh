@@ -51,8 +51,22 @@ gf_owrt_route_matches() {
         }
         END{exit !(NR>=1&&nd==1&&ng==(gateway==""?0:1)&&!bad)}'
 }
+# The primary WAN is DHCP, not a fixed .3. Accept exactly one host
+# address in the documented upstream /24. Empty is distinct from malformed.
+gf_owrt_wan_address() {
+    local addr
+    addr=$(ip -4 addr show dev eth0) || return 1
+    printf '%s\n' "$addr" | awk '
+        $1=="inet" {
+            n++; if(split($2,a,"/")!=2 || a[2]!="24" ||
+                split(a[1],b,".")!=4 || b[1]!="192" || b[2]!="168" || b[3]!="0" ||
+                b[4]!~/^[1-9][0-9]?[0-9]?$/ || b[4]+0<2 || b[4]+0>254)bad=1
+            host=a[1]
+        }
+        END{if(bad||n>1)exit 1;if(n==1)print host}'
+}
 gf_owrt_primary_state() {
-    local dev proto addr route target rc
+    local dev proto addr route target rc wan_ip
     [ "$(gf_owrt_forwarding)" = 1 ] && gf_owrt_firewall_present || { echo not-ready; return; }
     # Documented VM103 topology: eth0 is the hypervisor-tagged WAN.
     dev=$(uci -q get network.wan.device) || dev=$(uci -q get network.wan.ifname) || { echo not-ready; return; }
@@ -62,23 +76,23 @@ gf_owrt_primary_state() {
     addr=$(ip -4 addr show dev br-lan) || { echo not-ready; return; }
     printf '%s\n' "$addr" | awk '$1=="inet"{n++;if($2!="172.24.0.1/24")bad=1}END{exit !(n==1&&!bad)}' || { echo not-ready; return; }
     ip link show dev "$dev" >/dev/null || { echo not-ready; return; }
-    addr=$(ip -4 addr show dev "$dev") || { echo not-ready; return; }
-    # During fencing, DHCP may have expired. "ready" permits a WAN-only
-    # trial; it does NOT authorize reconnecting LAN1 or claim Internet.
-    if ! printf '%s\n' "$addr" | grep -Eq '^[[:space:]]*inet[[:space:]]'; then echo ready; return; fi
-    printf '%s\n' "$addr" | awk '$1=="inet"{n++;if($2!="192.168.0.3/24")bad=1}END{exit !(n==1&&!bad)}' || { echo not-ready; return; }
+    wan_ip=$(gf_owrt_wan_address) || { echo not-ready; return; }
+    # No lease permits a WAN-only trial, not reconnecting LAN1.
+    [ -n "$wan_ip" ] || { echo ready; return; }
     route=$(ip -4 route show default) || { echo not-ready; return; }
     [ -n "$route" ] || { echo ready; return; }
     printf '%s\n' "$route" | awk -v d="$dev" '
         $1=="default"{n++;for(i=2;i<NF;i++){if($i=="via"&&$(i+1)=="192.168.0.1")gw=1;if($i=="dev"&&$(i+1)==d)dev=1}}
         END{exit !(n==1&&gw&&dev)}' || { echo not-ready; return; }
-    gf_owrt_route_matches 192.168.0.1 192.168.0.3 "" "" || { echo not-ready; return; }
-    if ping -I 192.168.0.3 -c 1 -W 1 192.168.0.1 >/dev/null 2>&1; then :
+    gf_owrt_route_matches 192.168.0.1 "$wan_ip" "" "" || { echo not-ready; return; }
+    if ping -I "$wan_ip" -c 1 -W 1 192.168.0.1 >/dev/null 2>&1; then :
     else rc=$?; [ "$rc" -eq 1 ] && echo upstream-down || echo not-ready; return; fi
     for target in 1.1.1.1 8.8.8.8; do
-        gf_owrt_route_matches "$target" 192.168.0.3 "" 192.168.0.1 &&
+        gf_owrt_route_matches "$target" "$wan_ip" "" 192.168.0.1 &&
             gf_owrt_route_matches "$target" 172.24.0.2 br-lan 192.168.0.1 || { echo not-ready; return; }
-        if ping -I 192.168.0.3 -c 1 -W 1 "$target" >/dev/null 2>&1; then echo healthy; return
+        if ping -I "$wan_ip" -c 1 -W 1 "$target" >/dev/null 2>&1; then
+            [ "$(gf_owrt_wan_address)" = "$wan_ip" ] || { echo not-ready; return; }
+            echo healthy; return
         else rc=$?; [ "$rc" -eq 1 ] || { echo not-ready; return; }; fi
     done
     echo upstream-down
