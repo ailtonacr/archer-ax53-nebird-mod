@@ -22,14 +22,14 @@ Fonte canônica da infraestrutura: Obsidian `Infraestrutura/Homelab/`; este chec
 | A04 | Concluído | Mapear portas e registradores no SDK | Lógicos 0–4→físicos 0–4, 16→6,17→7; 0x07a9 ingress, 0x07aa accept, 0x0700 PVID index, 0x0851 priority; valores ptype 0/1/2. |
 | A05 | Concluído | Inventário completo de VLANs no hardware | 4094/4094 VIDs, 4091 vazios; VID1 0x3001f/0x3001f, VID2 0x1001e/0x1c, VID4094 0x3/0x1; RC0, TSV e JSON preservados. |
 | A06 | Concluído | Getters stock de VLAN/PVID/ptype e ingress bruto | Driver hash confirmado, lock nativo, comandos get sem newline, dmesg; ingress 0xdf observado repetidamente. |
-| A07 | Parcial | Confirmar mapa efetivo do driver Linux e registrador accept-frame | SDK conhecido; leitura cruzada 0x07aa e inspeção do módulo bloqueadas. Concluir com evidência correlacionada real, sem supor mapeamento. |
+| A07 | Parcial | Confirmar mapa efetivo do driver Linux e registrador accept-frame | Coletor read-only e verificador publicados; duas amostras sob lock, sete portas, 0x07a9/0x07aa e comparação SDK. Parser e fixtures passaram; captura real e confirmação independente Linux ainda pendentes. |
 | A08 | Concluído | Automatizar inventário físico completo | Coletor final executado no AX53 real; RC0, 4094 VIDs, TSV byte a byte idêntico à captura anterior; evidência ax53-vlan-revalidation.CpNbtk. Varredura temporal, não autoridade para transição. |
 | A09 | Concluído | Diagnóstico ASIC na CLI, Lua e SPA | Port17, ingress raw, validação de respostas, hash/trava/amostras; parser/Lua/UI testes offline e empacotamento Build4/5 verificados. Este item cobre implementação diagnóstica, não homologação do firmware. |
 | A10 | Parcial | Leitura de produção rápida e autoritativa | Contrato sintético exige porta17, sem membership, control VID3–4093; swconfig real é QCA MP interno, não RTL8367S. Gate runtime fail-closed: falta leitura autoritativa dentro do deadline e exclusão de writers. |
 | A11 | Parcial | Isolamento VLAN1 e política de tagged/untagged | Associação WAN/access comprovada, vazamento não comprovado. Definir política segura, comprovar dependências stock e teste de tráfego em bancada, implementar correção com rollback. |
 | A12 | Parcial | Exclusão de escritores stock e concorrência | Guards para shortcut-fe, 08-switch_lut, 99-set_vlanid e iptv_arch; writes qualificados exigem ancestral com lock e flock nativo. Fixtures passaram; falta excluir filhos assíncronos e binários e provar comportamento em hotplug/reboot. |
 | A13 | Parcial | Compatibilidade runtime de ferramentas | QEMU confirmou BusyBox 1.19.4, wget sem -T, head -c, pipefail, arping -U/-I/-c, iproute2 3.3.0 e dnsmasq 2.83. Corrigidos hexdump e wget; falta timeout, testes reais dos demais contratos. |
-| A14 | Pendente | Dependência timeout ARM | Tentativa de cross-build GNU bloqueada. Fornecer binário/solução robusta compatível com TERM/KILL, grupo de processos, limites e descendentes; testar ARM, empacotar e documentar origem/licença/hash. Não remover deadlines. |
+| A14 | Parcial | Dependência timeout ARM | Contrato timeout TERM/KILL/filhos validado com GNU 9.7 x86_64; BusyBox 1.37 rejeitado (rc143). Verificador ELF ARM EABI5 estático, recibo de origem/licença/hash/relatório ARM e staging integrados ao Makefile; 6 testes sintéticos e dry-run passaram. Falta binário GNU ARM e teste ARM real; sandbox sem QEMU/toolchain/sysroot ARM e DNS externo. |
 | A15 | Parcial | HMAC e health check autenticado | Fetch limitado, HMAC usa snapshot único validado e pipefail; testes de vetor e falhas intermediárias host aprovados, blobs publicados. HMAC integral ARM e health peer real pendentes. |
 | A16 | Parcial | Canal de controle AX53 | Perfil, firewall, journal e lifecycle Linux implementados, incluindo tabela 204 de probes estritamente próprios. Falta controle físico, FIB real e readback autoritativo. |
 | A17 | Parcial | Canal de controle OpenWrt | UCI access/trunk sem dupla tag; runtime verifica NIC, rota direta, /30, WAN isolada sem lease e saúde WAN. Testes mock passaram; falta NIC/serviço/health reais. |
@@ -43,17 +43,17 @@ Fonte canônica da infraestrutura: Obsidian `Infraestrutura/Homelab/`; este chec
 | A25 | Parcial | LED WAN / estado de saúde | Comandos LED stock testados manualmente; integrar sinal real de gateway/Internet, sem falsos positivos e sem interferir no fluxo stock. |
 | A26 | Parcial | UI de controle e integração stock | CLI/Lua/SPA existentes e testes offline; revisar estados, transporte/auth/CSRF, mensagens de falha e concorrência, manter autorização de lab/auto restrita. |
 | A27 | Concluído | Telemetria reutilizável de build | build-metrics.py, build.log, metrics.csv 1s e summary.json comprovados nos builds 4/5; CPU, RAM/cache, swap, I/O, PIDs e OOM. |
-| A28 | Parcial | Reprodutibilidade da toolchain | Manifesto, contexto congelado, validação de fonte extraída/hash da chave pública, integração Makefile e stamp Git implementados; 8+11 testes Python, stamp e dry-run aprovados em sandbox. Falta conferir inputs/toolchain reais, garantir workspace privado e execução com ID Docker registrado; recibo não é assinatura. |
+| A28 | Parcial | Reprodutibilidade da toolchain | Manifesto/contexto congelado, hash de chave pública, validação tar, stamp e Makefile integrados; 8+11 testes, stamp/dry-run passaram. Timeout agora exige recibo próprio e staging conferido. Falta verificar inputs/toolchain reais, execução com ID Docker registrado, ligar recibo de timeout ao contexto final e conferir imagem final. |
 
 ## B — Gates antes do build final
 
 | ID | Status | Trabalho | Evidência atual / critério para concluir |
 | --- | --- | --- | --- |
-| B01 | Parcial | Cobertura de testes | Suite completa anterior RC0; 8+11 testes Python de proveniência, stamp, dry-run Makefile e regressões HMAC passaram isoladamente. Suite integral pós-commits ainda não executada. |
+| B01 | Parcial | Cobertura de testes | Suite completa histórica RC0; testes isolados de proveniência (8+11), stamp, HMAC, timeout GNU x86_64, seis testes de pacote e crosscheck ASIC sintético passaram; dry-run Makefile pós-timeout passou. Suite integral e ARM reais pendentes. |
 | B02 | Parcial | Revisão técnica ponta a ponta | Auditoria corrigiu wget stock, NIC access Proxmox, writers, VID1/porta17, colisão .113 e DNS, readiness sem lease, rotas de probe e gate de build. Faltam bloqueios físicos/dependências. |
 | B03 | Pendente | Plano e acesso de recovery independente | Confirmar operador/estação diretamente em LAN2–4, IP estático, backups e recuperação AX53/Proxmox, sem depender da VM100. |
 | B04 | Pendente | Validar bancada pré-build | Usar hardware/firmware já disponível ou testes isolados de componentes (sem novo build de firmware) para fechar evidências de A; não tocar trunk ativo sem recovery. |
-| B05 | Parcial | Documentação e rastreabilidade final | Tracker e docs atualizados progressivamente; registrar commits e evidências remotas, consolidar fechamento A/B. |
+| B05 | Parcial | Documentação e rastreabilidade final | Checklist, docs e Obsidian atualizados com evidências remotas, incluindo fontes, hashes e limites. Fechamento depende dos critérios A/B restantes. |
 | B06 | Pendente | Congelar candidato final | Gate executável scripts/check-build-gate.py integrado ao Makefile; rejeita itens A/B abertos, ausentes, duplicados e status inválidos. Congelamento só após A/B concluídos. |
 
 ## C — Build final (somente após A/B concluídos)
