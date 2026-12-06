@@ -118,7 +118,7 @@ gf_journal_read() {
     [ "$size" -le 32 ] || return 1
     IFS= read -r value < "$file" || return 1
     case "$value" in stable:NORMAL|stable:FAILOVER|pending:takeover|pending:return) ;; *) return 1;; esac
-    [ "$size" -eq $(("${#value}"+1)) ] || return 1
+    [ "$size" -eq $((${#value}+1)) ] || return 1
     printf '%s\n' "$value"
 }
 gf_journal_is() {
