@@ -33,6 +33,31 @@ class Plan(unittest.TestCase):
             with self.subTest(raw=raw[-50:]):
                 with self.assertRaises(ValueError):
                     p.plan(raw,99)
+    def target(self):
+        return (self.raw.replace(b"1\t3001f\t3001f\n", b"1\t0\t0\n")
+                .replace(b"\n99\t0\t0\n", b"\n99\t10002\t0\n")
+                .replace(b"port\t1\t2\t0\t0\n", b"port\t1\t2\t0\t1\n")
+                .replace(b"accept\t4096\n", b"accept\t4100\n"))
+    def test_exact_round_trip_is_evidence_not_qualification(self):
+        target = self.target()
+        result = p.verify_round_trip(self.raw,99,target,self.raw)
+        self.assertEqual(result["qualification"],"INCOMPLETE")
+        self.assertEqual(result["target_sha256"],hashlib.sha256(target).hexdigest())
+        self.assertEqual(result["rollback_sha256"],hashlib.sha256(self.raw).hexdigest())
+        self.assertEqual(result["checked_each_capture"],{"vlans":4094,"ports":7,"registers":2})
+    def test_unplanned_target_and_rollback_drift_rejected(self):
+        target = self.target()
+        for drift in (target.replace(b"100\t0\t0\n", b"100\t1\t1\n"),
+                      target.replace(b"port\t17\t1\t0\t0", b"port\t17\t2\t0\t0"),
+                      target.replace(b"ingress\t223", b"ingress\t222"),
+                      target.replace(b"99\t10002\t0",b"99\t10002\t2")):
+            with self.subTest(drift=drift[-60:]):
+                with self.assertRaisesRegex(ValueError,"target snapshot mismatch"):
+                    p.verify_round_trip(self.raw,99,drift,self.raw)
+        with self.assertRaisesRegex(ValueError,"rollback snapshot mismatch"):
+            p.verify_round_trip(self.raw,99,target,target)
+        with self.assertRaises(ValueError):
+            p.verify_round_trip(self.raw,99,target[:-20],self.raw)
     def test_invalid_control(self):
         for vid in (1,2,4094,4095):
             with self.assertRaises(ValueError):
