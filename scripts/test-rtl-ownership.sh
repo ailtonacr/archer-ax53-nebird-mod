@@ -28,12 +28,21 @@ case "$1" in
         case "${RTL_TEST_ACTION:-ok}" in
             fail) printf 'partial-output\n'; exit 1;;
             mutate) printf 'partial-output\n'; printf 'changed\n' >> "$GF_DATA_ROOT/gateway-failover/platform.conf";;
+            mode-drift) printf 'mode=auto\n' > "$GF_DATA_ROOT/gateway-failover/config";;
+            journal-drift) printf 'stable:FAILOVER\n' > "$GF_DATA_ROOT/gateway-failover/journal";;
+            freeze-drift) cp "$GF_RUN_ROOT/ax53-network.lock/owner" "$GF_RUN_ROOT/gateway-failover.arm.pending";;
             ok) :;;
             *) exit 2;;
         esac
         printf 'raw-scoped-capture\n';;
     --confirmed-local-lab)
         [ "$#" -eq 6 ] && [ "$3" = --full-layout ] && [ "$6" = 300 ] || exit 2
+        case "${RTL_TEST_ACTION:-ok}" in
+            journal-drift) printf 'pending:return\n' > "$GF_DATA_ROOT/gateway-failover/journal";;
+            boot-drift) printf '00000000-0000-0000-0000-000000000002\n' > "$GF_DATA_ROOT/gateway-failover/transaction.boot";;
+            ok) :;;
+            *) exit 2;;
+        esac
         cat "$GF_LIB_ROOT/full-capture";;
     *) exit 2;;
 esac
@@ -113,6 +122,15 @@ if RTL_TEST_ACTION=fail invoke > "$tmp/out" 2>"$tmp/err"; then exit 1; fi
 if RTL_TEST_ACTION=mutate invoke > "$tmp/out" 2>"$tmp/err"; then exit 1; fi
 [ ! -s "$tmp/out" ]
 
+# Individually admissible states must not be interchangeable mid-read.
+for action in mode-drift journal-drift freeze-drift; do
+    if RTL_TEST_ACTION="$action" invoke > "$tmp/out" 2>"$tmp/err"; then exit 1; fi
+    [ ! -s "$tmp/out" ]
+    printf 'mode=lab\n' > "$data/gateway-failover/config"
+    printf 'stable:NORMAL\n' > "$data/gateway-failover/journal"
+    rm -f "$run/gateway-failover.arm.pending"
+done
+
 # Full-table reset audit is a separate explicit path. The private collector
 # supplies a synthetic stock table; this tests exact classification/context,
 # not hardware access or physical ownership.
@@ -157,8 +175,14 @@ audit_state=$("$lib/rtl-ownership" audit-reset-state 99 2>"$tmp/audit.err") || {
     exit 1
 }
 [ "$audit_state" = stock ]
+for action in journal-drift boot-drift; do
+    if RTL_TEST_ACTION="$action" "$lib/rtl-ownership" audit-reset-state 99 > "$tmp/out" 2>"$tmp/err"; then exit 1; fi
+    [ ! -s "$tmp/out" ]
+    printf 'stable:FAILOVER\n' > "$source_profile/journal"
+    printf '%s\n' "$old_boot" > "$source_profile/transaction.boot"
+done
 sed 's/^100\t0\t0$/100\t1\t1/' "$lib/full-capture" > "$tmp/bad-capture"
 cp "$tmp/bad-capture" "$lib/full-capture"
 if "$lib/rtl-ownership" audit-reset-state 99 > "$tmp/out" 2>"$tmp/err"; then exit 1; fi
 [ ! -s "$tmp/out" ]
-echo 'OK: rtl-ownership live context, writer lease, buffered scoped read, profile drift and exact full-table reset classification (synthetic collector only)'
+echo 'OK: rtl-ownership live context, writer lease, buffered scoped read, profile/policy/journal/freeze drift, prior boot drift and exact full-table reset classification (synthetic collector only)'

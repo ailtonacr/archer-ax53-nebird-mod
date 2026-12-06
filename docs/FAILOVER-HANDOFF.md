@@ -64,3 +64,7 @@ A/B são pré-condições do build final C; D é homologação da imagem. Não e
 ## Decisão posterior — 2026-12-06: revisão de A10
 
 O operador substituiu a exigência de inventário completo a cada verificação por readback operacional de sete VIDs (1–5, controle, 4094), sete portas/PVID/prioridades/ptype e registradores ingress/accept. Inventário full apenas para homologação, auditoria de boot e sob demanda. Coletor e classificador dos dois escopos implementados; diagnose-vid1-state usa o caminho limitado (1–10 s). A decisão anterior de inviabilidade da leitura full no hot path permanece como evidência histórica, mas não impede o novo contrato. Não reintroduzir a exigência de 4094 VIDs por transição. A10 depende agora da prova de exclusividade A12/invariância dos VIDs omitidos desde auditoria, isolamento físico e benchmark real. Não confundir leitura de escopo reduzido com prova de autoridade; manter fail-closed até critérios satisfeitos.
+
+## Continuidade — estabilidade do contexto de aquisição
+
+Partindo de cd1960e, `rtl-ownership` compara modo, journal, identidade do lock ancestral e freeze pré/pós coleta scoped/full, além dos hashes/boot atuais. Full reset audit exige também UUID anterior idêntico. Cinco novos casos sintéticos; baseline RC1 (mode-drift), correção RC0 em fixture privada Bash host. Evidência `/workspace/router_turbo/ax53-context-drift.NVJLZu/`. Não prova ABA, exclusividade física ou ARM. Nenhum gate promovido; continuam 25 A/B abertos e o bloqueio A14. Sem build/flash.

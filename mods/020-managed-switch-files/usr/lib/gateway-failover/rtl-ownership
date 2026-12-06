@@ -65,7 +65,7 @@ mode_read() {
 }
 
 context_valid() {
-    local control="$1" mode journal
+    local control="$1" mode journal freeze=absent owner
     gf_lock_owned_by_ancestor "$NET_LOCK" || return 1
     [ -f "$NATIVE_LOCK" ] && [ ! -L "$NATIVE_LOCK" ] || return 1
     gf_control_load "$DATA/board.conf" || return 1
@@ -75,6 +75,7 @@ context_valid() {
     journal=$(gf_journal_read "$DATA/journal") || return 1
     if [ -e "$ARM" ] || [ -L "$ARM" ]; then
         freeze_valid || return 1
+        freeze=$(cat "$ARM") || return 1
     fi
     case "$mode:$journal" in
         lab:stable:NORMAL|lab:stable:FAILOVER|lab:pending:takeover|lab:pending:return|\
@@ -87,10 +88,14 @@ context_valid() {
     # Every known synchronous guarded writer owns a live PID/start lease.
     # The frozen maintenance path or owned lab/auto policy prevents new ones.
     ax53_vendor_quiescent || return 1
+    if [ "${2:-}" = capture ]; then
+        owner=$(cat "$NET_LOCK/owner") || return 1
+        printf '%s\n%s\n%s\n%s\n' "$mode" "$journal" "$owner" "$freeze"
+    fi
 }
 
 run_scoped_read() {
-    local control="$1" collector="$2" arg before_boot after_boot before_profile after_profile rc
+    local control="$1" collector="$2" before_boot after_boot before_profile after_profile before_context after_context rc
     shift 2
     valid_vid "$control" || return 1
     [ "$collector" = "$COLLECTOR" ] || return 1
@@ -104,7 +109,7 @@ run_scoped_read() {
     [ -x "$COLLECTOR" ] && [ -f "$VLAN_PARSER" ] &&
         [ -f "$SNAPSHOT_PARSER" ] || return 1
 
-    context_valid "$control" || return 1
+    before_context=$(context_valid "$control" capture) || return 1
     before_boot=$(gf_boot_id_current) || return 1
     before_profile=$(profile_fingerprint) || return 1
     tmp=$(mktemp /tmp/ax53-rtl-owned.XXXXXX) || return 1
@@ -113,11 +118,12 @@ run_scoped_read() {
     rc=0
     "$collector" "$@" > "$tmp" || rc=$?
     [ "$rc" -eq 0 ] || return "$rc"
-    context_valid "$control" || return 1
+    after_context=$(context_valid "$control" capture) || return 1
     after_boot=$(gf_boot_id_current) || return 1
     after_profile=$(profile_fingerprint) || return 1
     [ "$before_boot" = "$after_boot" ] &&
-        [ "$before_profile" = "$after_profile" ] || return 1
+        [ "$before_profile" = "$after_profile" ] &&
+        [ "$before_context" = "$after_context" ] || return 1
     cat "$tmp"
 }
 
@@ -160,11 +166,12 @@ case "${1:-}" in
         [ "$#" -eq 2 ] || fail "control VID required"
         control=$2
         valid_vid "$control" || fail "invalid control VID"
-        context_valid "$control" || fail "live ownership context unavailable"
+        before_context=$(context_valid "$control" capture) || fail "live ownership context unavailable"
         gf_transaction_matches "$DATA" &&
             gf_boot_id_changed "$DATA/transaction.boot" || fail "no sealed prior-boot fallback"
         [ -x "$COLLECTOR" ] && [ -f "$VLAN_PARSER" ] &&
             [ -f "$SNAPSHOT_PARSER" ] || fail "full audit inputs unavailable"
+        before_transaction_boot=$(gf_boot_id_read "$DATA/transaction.boot") || fail "prior boot unavailable"
         before_boot=$(gf_boot_id_current) || fail "boot identity unavailable"
         before_profile=$(profile_fingerprint) || fail "profile fingerprint unavailable"
         tmp=$(mktemp /tmp/ax53-rtl-audit.XXXXXX) || fail "cannot stage audit"
@@ -180,13 +187,16 @@ case "${1:-}" in
                 ;;
             *) fail "audit classified a state outside the reset-recovery plan: $state";;
         esac
-        context_valid "$control" || fail "ownership changed during full audit"
+        after_context=$(context_valid "$control" capture) || fail "ownership changed during full audit"
         after_boot=$(gf_boot_id_current) || fail "boot identity unavailable after audit"
         after_profile=$(profile_fingerprint) || fail "profile fingerprint unavailable after audit"
         [ "$before_boot" = "$after_boot" ] &&
-            [ "$before_profile" = "$after_profile" ] || fail "boot/profile changed during audit"
+            [ "$before_profile" = "$after_profile" ] &&
+            [ "$before_context" = "$after_context" ] || fail "boot/profile/ownership context changed during audit"
         gf_transaction_matches "$DATA" &&
             gf_boot_id_changed "$DATA/transaction.boot" || fail "prior-boot snapshot changed during audit"
+        after_transaction_boot=$(gf_boot_id_read "$DATA/transaction.boot") || fail "prior boot unavailable after audit"
+        [ "$before_transaction_boot" = "$after_transaction_boot" ] || fail "prior boot changed during audit"
         printf '%s\n' "$state"
         ;;
     *)
