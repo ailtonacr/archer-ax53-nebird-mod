@@ -7,7 +7,7 @@ Atualizado: 2026-12-06. Este documento é o ponto de entrada da retomada; o trac
 - Repositório: ailtonacr/archer-ax53-nebird-mod.
 - Branch: feat/managed-switch-router-on-a-stick.
 - Diretório Ubuntu: ~/projects/router_turbo/archer-ax53-nebird-mod.
-- Commit desta retomada: `bd0b802ea2cf0f4d6719afb137a4eabbf2b0d8dc` (integração scoped reader preservada/revisada, regressão Python corrigida e limites A10/A12/A14/A24 registrados); confirmar push/status antes de continuar.
+- Commit desta retomada: `cbfec7f89711910e5f3110f72e6c9a9b4ac2f71f` (integração scoped reader preservada/revisada, regressão Python corrigida e limites A10/A12/A14/A24 registrados); commit enviado ao origin.
 - Conferir branch, HEAD, status, upstream e alterações existentes; não descartar trabalho de terceiros.
 - Ler AGENTS.md, CHECKLIST.md, docs/GATEWAY-FAILOVER.md, docs/MANAGED-SWITCH.md e o checkpoint canônico no Obsidian: Infraestrutura/Homelab/Redes/01-visao-geral.md → Checkpoint consolidado de retomada — 2026-12-06. Consultar também Redes/02-topologia.md, Redes/03-inventario.md, Redes/validacoes.md e Runbooks/recuperacao.md.
 - Não atualizar Notion. Não gravar segredos. Continuidade documental exclusivamente no Obsidian, além dos artefatos de engenharia do Git.

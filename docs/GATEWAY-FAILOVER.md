@@ -461,7 +461,7 @@ A14: read-only inspection found only the previously extracted Debian GNU coreuti
 
 **Targeted validation only** (the prior checkpoint explicitly forbade repeating the full suite through an indirect route): `python3 -m py_compile scripts/test-rtl-snapshot.py`; `python3 scripts/test-rtl-snapshot.py` (7 tests); `python3 scripts/test-rtl-vlan-batch.py`; `sh scripts/test-gateway-boot-identity.sh`; `sh scripts/test-gateway-failover.sh` (including 164 transition injections); `sh scripts/test-vid1-transition.sh`; `sh scripts/test-vid1-platform.sh`; `bash scripts/test-commission-profile.sh`; `sh scripts/test-vendor-guard.sh`; modified shell syntax and `git diff --check` all passed. Logs and per-test return codes: `~/projects/router_turbo/ax53-scoped-reader-review.UVJqy0/`. Commission-profile was initially invoked under `sh` and correctly rejected Bash process substitution; rerun using its declared `#!/bin/bash` contract passed. Host fixtures are not hardware or writer-exclusion evidence. `graphify update .` was unavailable (`graphify: command not found`); no generated graph was present.
 
-Implementation and evidence updates from this review were committed on the existing feature branch as `bd0b802ea2cf0f4d6719afb137a4eabbf2b0d8dc`; the commit contains the previously local scoped-reader work plus the syntax correction and documentation. No firmware command was run.
+Implementation and evidence updates from this review were committed and pushed on the existing feature branch as `cbfec7f89711910e5f3110f72e6c9a9b4ac2f71f`; the commit contains the previously local scoped-reader work plus the syntax correction and documentation. No firmware command was run.
 
 ### 2026-12-06 — Recovery lock preflight and evidence preservation
 
