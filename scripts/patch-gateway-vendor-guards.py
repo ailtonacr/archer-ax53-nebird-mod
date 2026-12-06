@@ -95,13 +95,13 @@ for hook in ("20-firewall", "20-nat", "01-ipv6", "03-lanv6", "08-switch_lut", "9
 # lease for the synchronous wifi command. Its internal descendants still
 # require separate qualification.
 patch("etc/hotplug.d/iface/99-set_vlanid", [
-    ("/sbin/wifi vlan &", "if ax53_vendor_managed_active; then\n\t\t\t/sbin/wifi vlan || exit 1\n\t\telse\n\t\t\t/sbin/wifi vlan &\n\t\tfi # AX53_SYNC_MANAGED_WIFI")
+    ("/sbin/wifi vlan &", "ax53_vendor_callback vlan /sbin/wifi vlan || exit 1 # AX53_SYNC_MANAGED_WIFI")
 ])
 for path, anchor in (
     ("etc/hotplug.d/iface/20-firewall", 'fw_configure_interface "$INTERFACE" add "$DEVICE" &'),
     ("etc/hotplug.d/iface/20-nat", 'nat_event network "$INTERFACE" ifup "$DEVICE" &'),
 ):
-    patch(path, [(anchor, anchor[:-2] + " # AX53_SYNC_VENDOR_CALLBACK")])
+    patch(path, [(anchor, "ax53_vendor_callback l3 " + anchor[:-2] + " || exit 1 # AX53_SYNC_VENDOR_CALLBACK")])
 # MSCS is a real ECM holder on AX53. The stock Wi-Fi setup directly
 # changes its classifier and loads/unloads qca-nss-mscs. Guard just these
 # optional QoS blocks, not the remaining AP configuration or radio setup.

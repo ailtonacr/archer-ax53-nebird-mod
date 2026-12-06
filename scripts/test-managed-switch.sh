@@ -116,6 +116,8 @@ if grep -q 'stat -c' "$fake_root/etc/init.d/devssh"; then fail "stock BusyBox ha
 )
 for f in 20-firewall 20-nat; do
     grep -Fq AX53_SYNC_VENDOR_CALLBACK "$fake_root/etc/hotplug.d/iface/$f" || fail "native callback escaped lease"
+    grep -Fq "ax53_vendor_callback l3" "$fake_root/etc/hotplug.d/iface/$f" || fail "native callback must preserve inactive stock async path"
+    sh -n "$fake_root/etc/hotplug.d/iface/$f" || fail "native callback syntax changed"
 done
 [ -x "$fake_root/usr/sbin/ax53-switch" ] || fail "ax53-switch not packaged"
 [ -x "$fake_root/etc/init.d/managed-switch" ] || fail "managed-switch init not packaged"

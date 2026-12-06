@@ -45,6 +45,27 @@ if ax53_vendor_quiescent; then exit 1; fi
 rmdir "$r/123"
 ax53_vendor_allowed
 if ax53_vendor_quiescent; then exit 1; fi
+# Exact foreground/async callback contracts without executing vendor commands.
+mock_callback() { printf '%s\n' "$1" > "$tmp/callback"; return 7; }
+rc=0
+ax53_vendor_callback l3 mock_callback managed || rc=$?
+[ "$rc" -eq 7 ] && grep -qx managed "$tmp/callback"
+printf 'enabled=0\n' > "$m"
+rm "$tmp/callback"
+ax53_vendor_callback l3 mock_callback stock
+rc=0; wait "$!" || rc=$?
+[ "$rc" -eq 7 ] && grep -qx stock "$tmp/callback"
+printf 'enabled=1\nenabled=0\n' > "$m"
+if ax53_vendor_callback l3 mock_callback invalid; then exit 1; fi
+grep -qx stock "$tmp/callback"
+printf 'enabled=1\n' > "$m"
+touch "$d/control.profile"
+if ax53_vendor_callback vlan mock_callback invalid; then exit 1; fi
+rm "$d/control.profile"
+touch "$GF_RUN_ROOT/gateway-failover.arm.pending"
+if ax53_vendor_callback l3 mock_callback invalid; then exit 1; fi
+rm "$GF_RUN_ROOT/gateway-failover.arm.pending"
+grep -qx stock "$tmp/callback"
 # Broken maintenance locks and malformed ownership records remain blocked.
 lock="$GF_RUN_ROOT/test.lock"
 maint="$GF_RUN_ROOT/maintenance.lock"

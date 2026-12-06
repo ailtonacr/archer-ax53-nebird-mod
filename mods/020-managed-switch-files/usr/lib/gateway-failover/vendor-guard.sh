@@ -29,8 +29,27 @@ ax53_vendor_managed_state() {
         END{if(n!=1||bad)exit 1;gsub(/"/,"",v);print v}' "$managed") || return 1
     case "$value" in 0) echo inactive;; 1) echo active;; *) return 1;; esac
 }
-ax53_vendor_managed_active() {
-    [ "$(ax53_vendor_managed_state)" = active ]
+# Preserve asynchronous stock ifup behavior only for an explicitly inactive
+# managed-switch profile. In managed mode, keep the calling shell and its
+# lease alive until the callback returns. Internal detached descendants are
+# not proven quiescent by this contract.
+ax53_vendor_callback() {
+    local kind="$1" before after
+    shift
+    [ "$#" -gt 0 ] || return 1
+    before=$(ax53_vendor_managed_state) || return 1
+    case "$kind" in
+        l3) ax53_vendor_allowed || return 1;;
+        vlan) ax53_vendor_vlan_allowed || return 1;;
+        *) return 1;;
+    esac
+    after=$(ax53_vendor_managed_state) || return 1
+    [ "$before" = "$after" ] || return 1
+    case "$after" in
+        active) "$@";;
+        inactive) "$@" & ;;
+        *) return 1;;
+    esac
 }
 ax53_vendor_allowed() {
     local lib="${GF_LIB_ROOT:-/usr/lib/gateway-failover}" run="${GF_RUN_ROOT:-/var/run}"
