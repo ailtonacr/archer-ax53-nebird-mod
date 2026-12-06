@@ -58,6 +58,7 @@ test-firmware:
 	$(PYTHON) scripts/test-prepare-final-build.py
 	$(PYTHON) scripts/test-package-timeout.py
 	sh scripts/test-timeout-contract.sh timeout
+	bash -n scripts/prepare-arm-timeout.sh
 
 test-md5-fix: $(TARGET)
 	$(PYTHON) scripts/test-md5-fix.py $(TARGET)
