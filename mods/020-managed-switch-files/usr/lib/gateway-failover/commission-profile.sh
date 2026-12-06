@@ -1,0 +1,67 @@
+# Bind lab and automatic authorization to the exact implementation and
+# qualified runtime, not only the operator's network configuration.
+# No key material is read or emitted. Caller holds the network lock.
+gf_commission_paths() {
+    local data="$1" lib="$2" root="$3" name
+    printf '%s\n' "$data/board.conf" "$data/platform.conf" "$data/../managed-switch/config"
+    for name in board-adapter qualified-platform board-qualification rtl-readback rtl-readback.awk rtl-getter-probe rtl-getter.awk rtl-log-delta.awk control-profile.sh control-contract.sh health-auth.sh core.sh layout.sh rtl8367s.sh transition.sh vendor-guard.sh platform-l3.sh primary-probe.sh process-lock.sh transaction-profile.sh offload-policy.sh managed-profile.sh commission-profile.sh; do
+        printf '%s\n' "$lib/$name"
+    done
+    for name in etc/partition_config/soft-version etc/managed-switch-build \
+        usr/lib/managed-switch/rtl-readback usr/lib/managed-switch/rtl-log.awk \
+        usr/sbin/ax53-failover usr/sbin/ax53-switch \
+        usr/bin/timeout usr/share/licenses/ax53-timeout/receipt.json \
+        usr/share/licenses/ax53-timeout/COPYING \
+        lib/modules/4.4.60/qca-ssdk.ko bin/busybox usr/bin/flock \
+        usr/sbin/ip usr/sbin/dnsmasq usr/sbin/xtables-multi \
+        etc/init.d/gateway-failover etc/init.d/managed-switch etc/inittab \
+        etc/init.d/switch etc/init.d/firewall etc/init.d/nat etc/init.d/network \
+        etc/init.d/networkx etc/init.d/dnsmasq etc/init.d/radvd etc/init.d/dhcp6s \
+        etc/init.d/qca-nss-ecm etc/init.d/shortcut-fe lib/iptv/iptv_core.sh lib/iptv/iptv_arch.sh \
+        etc/hotplug.d/switch/65-iptv etc/hotplug.d/switch/99-managed-switch \
+        etc/hotplug.d/iface/20-firewall etc/hotplug.d/iface/20-nat \
+        etc/hotplug.d/iface/01-ipv6 etc/hotplug.d/iface/03-lanv6 \
+        etc/hotplug.d/iface/08-switch_lut etc/hotplug.d/iface/99-set_vlanid; do
+        printf '%s\n' "$root/$name"
+    done
+}
+gf_commission_digest() (
+    set -o pipefail || return 1
+    local list digest
+    list=$(gf_commission_paths "$1" "$2" "$3") || return 1
+    digest=$(
+        { printf '%s\n' AX53-COMMISSION-V2 &&
+            printf '%s\n' "$list" | while IFS= read -r path; do
+                [ -f "$path" ] && [ ! -L "$path" ] && [ -s "$path" ] || exit 1
+                sha256sum "$path" || exit 1
+            done
+        } | sha256sum
+    ) || return 1
+    digest=${digest%% *}
+    case "$digest" in ''|*[!0-9a-f]*) return 1;; esac
+    [ "${#digest}" -eq 64 ] || return 1
+    printf '%s\n' "$digest"
+)
+gf_commission_receipt_read() {
+    local f="$1" v size
+    [ -f "$f" ] && [ ! -L "$f" ] || return 1
+    size=$(wc -c < "$f") || return 1
+    [ "$size" -eq 65 ] || return 1
+    IFS= read -r v < "$f" || return 1
+    case "$v" in ''|*[!0-9a-f]*) return 1;; esac
+    [ "${#v}" -eq 64 ] || return 1
+    printf '%s\n' "$v"
+}
+gf_commission_receipt_write() (
+    umask 077
+    local file="$1" token="$2" tmp
+    case "$token" in ''|*[!0-9a-f]*) return 1;; esac
+    [ "${#token}" -eq 64 ] || return 1
+    [ ! -L "$file" ] && { [ ! -e "$file" ] || [ -f "$file" ]; } || return 1
+    tmp=$(mktemp "$file.tmp.XXXXXX") || return 1
+    trap 'rm -f "$tmp"' EXIT
+    trap 'exit 1' HUP INT TERM
+    printf '%s\n' "$token" > "$tmp" &&
+        sync && mv "$tmp" "$file" && sync &&
+        [ "$(gf_commission_receipt_read "$file")" = "$token" ]
+)

@@ -42,6 +42,7 @@ test-firmware:
 	sh scripts/test-gateway-transition.sh
 	sh scripts/test-gateway-boot-identity.sh
 	bash scripts/test-transaction-profile.sh
+	bash scripts/test-commission-profile.sh
 	sh scripts/test-gateway-journal.sh
 	sh scripts/test-vendor-guard.sh
 	sh scripts/test-offload-policy.sh

@@ -16,6 +16,7 @@ DATA="${GF_DATA_ROOT:-/tp_data}/gateway-failover"
 . "$LIB/managed-profile.sh"
 . "$LIB/vendor-guard.sh"
 . "$LIB/offload-policy.sh"
+. "$LIB/commission-profile.sh"
 KEY="$DATA/control.key"
 fail() { echo "board qualification: $*" >&2; exit 1; }
 gf_control_load "$DATA/board.conf" || fail "missing/invalid board.conf"
@@ -433,9 +434,7 @@ case "${1:-}" in
     verify-primary-forwarding) layout_matches primary && primary_forwarding;;
     verify-writers-quiescent) ax53_vendor_quiescent;;
     commission-token)
-        # Bind explicit operator commissioning to the exact profile and code.
-        digest=$(sha256sum "$DATA/board.conf" "$DATA/platform.conf"             "$DATA/../managed-switch/config" /etc/partition_config/soft-version             "$LIB/rtl-readback.awk" "$LIB/rtl-getter.awk" "$LIB/rtl-log-delta.awk" "$LIB/rtl-getter-probe" "$LIB/board-qualification"             "$LIB/qualified-platform" "$LIB/rtl8367s.sh" "$LIB/platform-l3.sh" "$LIB/primary-probe.sh"             "$LIB/transition.sh" "$LIB/control-contract.sh" "$LIB/control-profile.sh" "$LIB/health-auth.sh"             "$LIB/rtl-readback" /usr/lib/managed-switch/rtl-readback /usr/lib/managed-switch/rtl-log.awk "$LIB/board-adapter" "$LIB/layout.sh" "$LIB/managed-profile.sh" "$LIB/core.sh" "$LIB/vendor-guard.sh" "$LIB/process-lock.sh" /usr/sbin/ax53-failover /usr/sbin/ax53-switch /etc/init.d/gateway-failover /etc/init.d/managed-switch /etc/inittab) || exit 1
-        printf '%s\n' "$digest" | sha256sum | awk '{print $1}';;
+        gf_commission_digest "$DATA" "$LIB" "";;
     diagnostics)
         if [ -e "$DATA/control.pending" ]; then echo control_transaction=pending; fi
         for m in primary fenced fallback wan-test wan-fenced lan-fenced wan-test-pvid; do

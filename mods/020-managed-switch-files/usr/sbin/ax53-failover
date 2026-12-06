@@ -17,6 +17,7 @@ CLOCK="${GF_CLOCK_FILE:-/proc/uptime}"
 ADAPTER="$LIB/board-adapter"
 . "$LIB/core.sh"
 . "$LIB/process-lock.sh"
+. "$LIB/commission-profile.sh"
 MAINTENANCE="$RUN/ax53-lock-recovery.lock"
 RUNNER="$RUN/gateway-failover.runner"
 MONITOR_REQUEST="$RUN/gateway-failover.monitor-request"
@@ -95,7 +96,7 @@ auto_allowed() {
     local token
     [ -r "$RECEIPT" ] || return 1
     token=$(commission_token) || return 1
-    [ "$(cat "$RECEIPT")" = "$token" ]
+    [ "$(gf_commission_receipt_read "$RECEIPT")" = "$token" ]
 }
 save_policy() {
     atomic "$CONF" "$(printf 'mode=%s\ninterval=%s\nfail_samples=%s\nrecovery_samples=%s\nauto_return=%s' "$mode" "$interval" "$fail_samples" "$recovery_samples" "$auto_return")"
@@ -211,7 +212,7 @@ transition() {
         phase=$next; reset_samples; save_state
         if [ "$mode" = lab ] && [ "$direction" = return ]; then
             token=$(commission_token) || die "lab completed but token unavailable"
-            atomic "$LAB_RECEIPT" "$token"; sync
+            gf_commission_receipt_write "$LAB_RECEIPT" "$token" || die "cannot persist lab receipt"
         fi
         say "transition verified: $next"
     else
@@ -523,12 +524,13 @@ case "${1:-}" in
         acquire; read_conf
         [ "$mode" = lab ] || die "complete manual lab before commissioning"
         token=$(commission_token) || die "lab token unavailable"
-        [ -f "$LAB_RECEIPT" ] && [ "$(cat "$LAB_RECEIPT")" = "$token" ] || die "verified manual takeover/return cycle required"
+        [ "$(gf_commission_receipt_read "$LAB_RECEIPT")" = "$token" ] || die "verified manual takeover/return cycle required"
         verified_normal || die "normal layout not qualified"
         freeze_writers
         verified_normal && [ "$(probe_primary)" = healthy ] || die "primary health not qualified"
         token=$(commission_token) || die "commissioning token unavailable"
-        atomic "$RECEIPT" "$token"; sync
+        [ "$(gf_commission_receipt_read "$LAB_RECEIPT")" = "$token" ] || die "lab inputs changed during verification"
+        gf_commission_receipt_write "$RECEIPT" "$token" || die "cannot persist commissioning receipt"
         say "commissioning receipt recorded; auto remains disabled"
         ;;
     set-auto)
