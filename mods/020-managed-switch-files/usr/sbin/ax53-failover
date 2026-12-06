@@ -160,14 +160,17 @@ load_state() {
         done
         if [ "$previous_policy" != "$policy" ]; then reset_samples; fi
         [ "$since" -le "$last" ] || die "invalid sample chronology"
-        case "$probe" in unknown|healthy|down|upstream-down|local-reachable|local-unreachable) ;; *) die "invalid probe state";; esac
+        case "$probe" in unknown|healthy|ready|down|upstream-down|local-reachable|local-unreachable) ;; *) die "invalid probe state";; esac
         case "$action" in none|takeover|return|blocked) ;; *) die "invalid action state";; esac
+        # Pre-upgrade recovery samples used healthy for readiness. Never carry
+        # that counter into the new contract or permit a stale manual return.
+        if [ "$phase" = RECOVERY ] && [ "$probe" != ready ]; then phase=FAILOVER; reset_samples; fi
     fi
 }
 probe_primary() {
     if adapter_ok; then
         result=$(bounded_adapter 10 probe-primary 2>/dev/null) || result=unknown
-        case "$result" in healthy|down|unknown|upstream-down) echo "$result";; *) echo unknown;; esac
+        case "$result" in healthy|ready|down|unknown|upstream-down) echo "$result";; *) echo unknown;; esac
     else
         # ICMP alone is not a qualified health check. No takeover on this.
         # BusyBox ping has its own reply deadline; do not confuse an absent
@@ -623,7 +626,7 @@ case "${1:-}" in
             [ "$#" -eq 2 ] && [ "$2" = --confirmed-local-lab ] || die "local lab access required"
             load_state; reconcile
             [ -f "$JOURNAL" ] && grep -qx stable:FAILOVER "$JOURNAL" || die "fallback not verified"
-            [ "$(probe_primary)" = healthy ] || die "primary not ready"
+            [ "$(probe_primary)" = ready ] || die "primary not ready for isolated WAN trial"
             transition return
             exit $?
         fi
@@ -633,9 +636,9 @@ case "${1:-}" in
         [ -f "$JOURNAL" ] && grep -qx "stable:FAILOVER" "$JOURNAL" || die "fallback journal not stable"
         now=$(monotonic_now)
         [ "$now" -ge "$last" ] && [ $((now-last)) -le $((interval*3)) ] && [ $((now-since)) -ge $((interval*recovery_samples)) ] || die "recovery samples stale or insufficient"
-        if [ "$(probe_primary)" != healthy ]; then
+        if [ "$(probe_primary)" != ready ]; then
             phase=FAILOVER; reset_samples; save_state
-            die "primary no longer healthy"
+            die "primary no longer ready for isolated WAN trial"
         fi
         transition return ;;
     run|run-auto)

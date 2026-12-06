@@ -5,6 +5,7 @@ export PATH=$PATH:/usr/sbin:/sbin:/usr/bin:/bin
 umask 077
 LIB="${GF_LIB_ROOT:-/usr/lib/gateway-failover}"
 DATA="${GF_DATA_ROOT:-/tp_data}/gateway-failover"
+. "$LIB/core.sh"
 . "$LIB/control-profile.sh"
 . "$LIB/control-contract.sh"
 . "$LIB/health-auth.sh"
@@ -271,27 +272,31 @@ case "${1:-}" in
     verify-recovery-ownership)
         [ "$#" -eq 2 ] && cmp -s "$2" "$DATA/platform.conf" && native_off && owned_rules && gf_probe_partial_owned;;
     probe-primary)
+        if layout_matches primary; then layout=primary
+        elif layout_matches fallback; then layout=fallback
+        elif layout_matches fenced; then layout=fenced
+        else echo unknown; exit 0; fi
+        control_matches || { echo unknown; exit 0; }
         if result=$(health); then
-            case "$result" in
-                healthy)
-                    if layout_matches primary; then
-                        if primary_forwarding; then echo healthy
-                        else rc=$?; if [ "$rc" -eq 1 ]; then echo down; else echo unknown; fi; fi
-                    else echo healthy; fi;;
-                ready|upstream-down)
-                    if layout_matches fallback || layout_matches fenced; then echo healthy; else echo upstream-down; fi;;
-                not-ready) echo down;;
-                *) echo unknown;;
-            esac
-        elif layout_matches primary; then
+            rc=2
+            if [ "$layout" = primary ] && [ "$result" = healthy ]; then
+                rc=0; primary_forwarding || rc=$?
+            fi
+            layout_matches "$layout" && control_matches || { echo unknown; exit 0; }
+            fo_signed_probe "$layout" "$result" "$rc"
+        elif [ "$layout" = primary ]; then
+            gf_probe_verify || { echo unknown; exit 0; }
             if ping -I "$GF_CONTROL_IP" -c 1 -W 1 "$GF_PEER_IP" >/dev/null 2>&1; then echo unknown; exit 0
             else rc=$?; [ "$rc" -eq 1 ] || { echo unknown; exit 0; }; fi
             if ping -I "$GF_LAN" -c 1 -W 1 "$GF_GW" >/dev/null 2>&1; then echo unknown
-            else rc=$?; if [ "$rc" -eq 1 ]; then echo down; else echo unknown; fi
+            else rc=$?
+                if [ "$rc" -eq 1 ] && layout_matches primary && control_matches; then echo down
+                else echo unknown; fi
             fi
         else echo unknown
         fi;;
     verify-primary-ready-isolated)
+        { layout_matches fallback || layout_matches fenced; } || exit 1
         result=$(health) || exit 1
         case "$result" in ready|healthy|upstream-down) exit 0;; *) exit 1;; esac;;
     verify-primary-wan) [ "$(health)" = healthy ];;

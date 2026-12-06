@@ -191,7 +191,7 @@ local function gateway_status()
         return nil, "invalid gateway status"
     end
     local freshness = {disabled=true, never=true, recent=true, stale=true}
-    local probes = {unknown=true, healthy=true, down=true, ["upstream-down"]=true,
+    local probes = {unknown=true, healthy=true, ready=true, down=true, ["upstream-down"]=true,
         ["local-reachable"]=true, ["local-unreachable"]=true}
     local actions = {none=true, takeover=true, ["return"]=true, blocked=true}
     local journals = {none=true, ["stable:NORMAL"]=true, ["stable:FAILOVER"]=true,

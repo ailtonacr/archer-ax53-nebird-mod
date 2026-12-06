@@ -17,9 +17,15 @@ assert 'SUSPECT 6 takeover' SUSPECT 5 down 6 24 0
 assert 'SUSPECT 0 none' SUSPECT 5 upstream-down 6 24 0
 assert 'SUSPECT 0 none' SUSPECT 5 local-unreachable 6 24 0
 assert 'NORMAL 0 none' SUSPECT 5 healthy 6 24 0
-assert 'RECOVERY 24 none' RECOVERY 23 healthy 6 24 0
-assert 'RECOVERY 24 return' RECOVERY 23 healthy 6 24 1
+assert 'RECOVERY 24 none' RECOVERY 23 ready 6 24 0
+assert 'RECOVERY 24 return' RECOVERY 23 ready 6 24 1
 assert 'FAILOVER 0 none' RECOVERY 23 down 6 24 1
+assert 'FAILOVER 0 none' RECOVERY 23 healthy 6 24 1
+assert 'SUSPECT 0 none' SUSPECT 5 ready 6 24 1
+for tuple in 'primary healthy 0 healthy' 'primary healthy 1 down' 'primary healthy 2 unknown' 'primary ready 0 unknown' 'primary upstream-down 0 upstream-down' 'primary not-ready 0 down' 'fallback healthy 0 ready' 'fallback ready 0 ready' 'fallback upstream-down 0 ready' 'fallback not-ready 0 unknown' 'fenced healthy 0 ready' 'unknown healthy 0 unknown' 'wan-test healthy 0 unknown'; do
+    set -- $tuple
+    [ "$(fo_signed_probe "$1" "$2" "$3")" = "$4" ] || exit 1
+done
 assert 'ERROR 0 none' ERROR 0 healthy 6 24 1
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT INT TERM
@@ -97,8 +103,11 @@ sh "$CLI" manual-takeover --confirmed-local-lab
 grep -qx stable:FAILOVER "$GF_DATA_ROOT/gateway-failover/journal"
 if sh "$CLI" set-disabled; then exit 1; fi
 echo healthy > "$GF_DATA_ROOT/probe"
+if sh "$CLI" manual-return --confirmed-local-lab; then exit 1; fi
+echo ready > "$GF_DATA_ROOT/probe"
 if sh "$CLI" manual-return; then exit 1; fi
 sh "$CLI" manual-return --confirmed-local-lab
+echo healthy > "$GF_DATA_ROOT/probe"
 grep -qx stable:NORMAL "$GF_DATA_ROOT/gateway-failover/journal"
 sh "$CLI" authorize-auto --validated-local-lab
 sh "$CLI" set-auto
@@ -114,14 +123,14 @@ for n in 1 2 3 4 5; do tick; done
 grep -qx stable:NORMAL "$GF_DATA_ROOT/gateway-failover/journal"
 tick
 grep -qx 'stable:FAILOVER' "$GF_DATA_ROOT/gateway-failover/journal"
-echo healthy > "$GF_DATA_ROOT/probe"
+echo ready > "$GF_DATA_ROOT/probe"
 for n in $(seq 1 25); do tick; done
 grep -qx 'stable:FAILOVER' "$GF_DATA_ROOT/gateway-failover/journal"
 sh "$CLI" manual-return
 grep -qx 'stable:NORMAL' "$GF_DATA_ROOT/gateway-failover/journal"
 echo down > "$GF_DATA_ROOT/probe"
 for n in 1 2 3 4 5 6 7; do tick; done
-echo healthy > "$GF_DATA_ROOT/probe"
+echo ready > "$GF_DATA_ROOT/probe"
 for n in $(seq 1 25); do tick; done
 sh "$CLI" set-auto-return 1
 for n in $(seq 1 25); do tick; done
@@ -136,6 +145,7 @@ grep -q '^FAILOVER 0 ' "$GF_RUN_ROOT/gateway-failover.state"
 rm "$GF_DATA_ROOT/compensated-return"
 for n in $(seq 1 25); do tick; done
 grep -qx 'stable:NORMAL' "$GF_DATA_ROOT/gateway-failover/journal"
+echo healthy > "$GF_DATA_ROOT/probe"
 # An old runtime phase must not win over a verified durable journal.
 printf 'FAILOVER 0 unknown none 0 0 auto:5:6:24:1\n' > "$GF_RUN_ROOT/gateway-failover.state"
 tick

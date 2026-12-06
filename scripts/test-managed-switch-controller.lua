@@ -74,6 +74,10 @@ form = {}
 assert(invoke({operation="apply"}).success)
 assert(#calls == 2 and calls[1]:find("'activate'",1,true), "apply must be single mutation")
 assert(invoke({operation="gateway_status"}).data.mode == "disabled")
+local saved_gateway = gateway
+gateway = gateway:gsub("probe=unknown", "probe=ready")
+assert(invoke({operation="gateway_status"}).data.probe == "ready")
+gateway = saved_gateway
 assert(invoke({operation="gateway_observe"}).data.mode == "observe")
 assert(#calls == 3 and calls[2]:find("/etc/init.d/gateway-failover",1,true) and calls[2]:find("'start'",1,true))
 assert(invoke({operation="gateway_disabled"}).data.mode == "disabled")

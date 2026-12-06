@@ -13,7 +13,7 @@ fo_step() {
                 echo "SUSPECT $count none"
             fi ;;
         NORMAL:*|SUSPECT:*) echo "SUSPECT 0 none" ;;
-        FAILOVER:healthy|RECOVERY:healthy)
+        FAILOVER:ready|RECOVERY:ready)
             count=$((count + 1))
             if [ "$count" -ge "$recovery_limit" ]; then
                 if [ "$auto_return" = 1 ]; then
@@ -26,5 +26,16 @@ fo_step() {
             fi ;;
         FAILOVER:*|RECOVERY:*) echo "FAILOVER 0 none" ;;
         *) echo "ERROR 0 none" ;;
+    esac
+}
+
+# A signed response is not proof of Internet or a qualified physical layout.
+fo_signed_probe() {
+    case "$1:$2" in
+        primary:healthy) case "$3" in 0) echo healthy;; 1) echo down;; *) echo unknown;; esac;;
+        primary:upstream-down) echo upstream-down;;
+        primary:not-ready) echo down;;
+        fallback:healthy|fallback:ready|fallback:upstream-down|fenced:healthy|fenced:ready|fenced:upstream-down) echo ready;;
+        *) echo unknown;;
     esac
 }
