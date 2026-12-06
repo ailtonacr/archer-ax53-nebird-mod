@@ -1,0 +1,154 @@
+#!/usr/bin/env python3
+"""Prepare a private, frozen firmware workspace. Does not execute a build.
+
+The caller supplies an already installed Docker image and externally qualified
+ARM timeout artifacts. No image pull, package installation, firmware mutation,
+GitHub Actions or tags. The prepared command runs only when explicitly invoked.
+"""
+import argparse
+import hashlib
+import importlib.util
+import json
+from pathlib import Path
+import re
+import shlex
+import shutil
+import stat
+import subprocess
+import sys
+import tarfile
+
+HERE = Path(__file__).resolve().parent
+def load(name):
+    spec = importlib.util.spec_from_file_location(name.replace("-", "_"), HERE / (name + ".py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+gate = load("check-build-gate")
+context = load("build-context")
+package = load("package-timeout")
+
+
+def command(*args):
+    return subprocess.check_output(list(map(str, args)), text=True).strip()
+
+
+def regular(path):
+    if not stat.S_ISREG(path.lstat().st_mode):
+        raise ValueError("input must be a regular non-symlink file: " + str(path))
+    return path.resolve(strict=True)
+
+
+def write_new(path, content):
+    with path.open("x", encoding="utf-8") as out:
+        out.write(content)
+
+
+def prepare(args):
+    repo = args.repo.resolve(strict=True)
+    # Gate is evaluated on the exact clean checkout, BEFORE any output dir
+    # is created or Docker is inspected. Never bypass an open A/B item.
+    pending = gate.blockers((repo / "CHECKLIST.md").read_text(encoding="utf-8"))
+    if pending:
+        raise ValueError("build gate closed: " + ", ".join(i for i, _ in pending))
+    commit = command("git", "-C", repo, "rev-parse", "HEAD")
+    if commit != args.commit or command("git", "-C", repo, "branch", "--show-current") != context.manifest.BRANCH:
+        raise ValueError("source commit/branch changed")
+    if command("git", "-C", repo, "status", "--porcelain", "--untracked-files=all"):
+        raise ValueError("source checkout is not clean")
+    if HERE.parent != repo:
+        raise ValueError("run the preparer from the selected clean checkout")
+    paths = {name: regular(getattr(args, name)) for name in
+             ("stock", "public_key", "timeout_receipt", "timeout_binary", "timeout_source",
+              "timeout_license", "timeout_report")}
+    if context.manifest.digest(paths["stock"]) != args.stock_sha256:
+        raise ValueError("stock does not match trusted hash")
+    package.verify(paths["timeout_receipt"], paths["timeout_binary"], paths["timeout_source"],
+                   paths["timeout_license"], paths["timeout_report"])
+    image_id = command("docker", "image", "inspect", "--format", "{{.Id}}", args.image)
+    if not re.fullmatch(r"sha256:[0-9a-f]{64}", image_id):
+        raise ValueError("invalid installed image ID")
+    root = args.output.absolute()
+    # Receipts/workspace must be outside the source checkout.
+    if root.resolve().is_relative_to(repo):
+        raise ValueError("output must be outside source checkout")
+    root.mkdir(mode=0o700, parents=False, exist_ok=False)
+    inputs, workspace, results = root / "inputs", root / "source", root / "output"
+    for directory in (inputs, workspace, results):
+        directory.mkdir(mode=0o700)
+    for name, path in paths.items():
+        shutil.copyfile(path, inputs / name)
+    # Verify the copied bytes, not merely the original files.
+    if context.manifest.digest(inputs / "stock") != args.stock_sha256:
+        raise ValueError("copied stock hash changed")
+    package.verify(inputs / "timeout_receipt", inputs / "timeout_binary",
+                   inputs / "timeout_source", inputs / "timeout_license", inputs / "timeout_report")
+    archive = inputs / "source.tar"
+    with archive.open("xb") as out:
+        subprocess.run(["git", "-C", str(repo), "archive", "--format=tar", commit],
+                       stdout=out, check=True)
+    receipt = context.manifest.record(repo, commit, archive, inputs / "stock",
+                                      image_id, args.build_number)
+    frozen = context.freeze(receipt, archive, inputs / "stock", inputs / "public_key",
+                            image_id, args.build_number, inputs / "timeout_receipt")
+    write_new(inputs / "manifest.json", json.dumps(receipt, indent=2, sort_keys=True) + "\n")
+    write_new(inputs / "context.json", json.dumps(frozen, indent=2, sort_keys=True) + "\n")
+    # git archive is from the exact local commit. Python's data filter
+    # rejects archive links escaping the extraction directory.
+    with tarfile.open(archive, "r:") as tar:
+        tar.extractall(workspace, filter="data")
+    (workspace / "BUILD").write_text(str(args.build_number) + "\n", encoding="ascii")
+    context.verify_source(archive, workspace, args.build_number)
+    # Exact immutable Docker image, isolated cgroup, no network. All
+    # external inputs are mounted read-only. No secrets in arguments.
+    env = {"DEVSSH_AUTHORIZED_KEY_FILE": "/inputs/public_key",
+           "BUILD_CONTEXT_FILE": "/inputs/context.json",
+           "BUILD_SOURCE_ARCHIVE": "/inputs/source.tar",
+           "BUILD_TOOLCHAIN_IMAGE_ID": image_id,
+           **{"BUILD_" + name.upper(): "/inputs/" + name for name in paths if name.startswith("timeout_")}}
+    argv = ["docker", "run", "--rm", "--network", "none", "--cpus", str(args.cpus),
+            "--memory", args.memory, "--memory-swap", args.memory,
+            "--mount", f"type=bind,src={workspace},dst=/build",
+            "--mount", f"type=bind,src={inputs},dst=/inputs,readonly",
+            "--mount", f"type=bind,src={results},dst=/results",
+            "-w", "/build"]
+    for name, value in env.items():
+        argv += ["-e", name + "=" + value]
+    argv += [image_id, "python3", "scripts/build-metrics.py", "/results/telemetry", "--",
+             "bash", "-euc",
+             "make tools && make firmware BUILD_WORKSPACE_CONFIRMED=1 STOCK=/inputs/stock "
+             "FIRMWARE_OUTPUT=/results/Archer-AX53-Failover-final.bin"]
+    write_new(root / "build-command.sh", "#!/bin/sh\nset -eu\nexec " + shlex.join(argv) + "\n")
+    # Not executable by default. Operator explicitly runs it when ready.
+    print("Prepared:", root, "commit:", commit, "image:", image_id)
+    print("No firmware build executed. Review and run build-command.sh only after qualification.")
+    return root
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    for name in ("repo", "output", "stock", "public-key", "timeout-receipt", "timeout-binary",
+                 "timeout-source", "timeout-license", "timeout-report"):
+        p.add_argument("--" + name, required=True, type=Path)
+    p.add_argument("--stock-sha256", required=True)
+    p.add_argument("--commit", required=True)
+    p.add_argument("--image", required=True)
+    p.add_argument("--build-number", required=True, type=int)
+    p.add_argument("--cpus", type=int, default=4)
+    p.add_argument("--memory", default="6g")
+    a = p.parse_args()
+    if not re.fullmatch(r"[0-9a-f]{64}", a.stock_sha256) or not re.fullmatch(r"[0-9a-f]{40}", a.commit):
+        p.error("exact trusted hashes required")
+    if a.build_number < 1 or not 1 <= a.cpus <= 32 or not re.fullmatch(r"[1-9][0-9]*[mg]", a.memory):
+        p.error("invalid build number or resource limit")
+    try:
+        prepare(a)
+        return 0
+    except (OSError, ValueError, tarfile.TarError, subprocess.CalledProcessError) as exc:
+        print("PREPARATION FAILED:", exc, file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
