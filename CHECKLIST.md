@@ -1,6 +1,6 @@
 # AX53 — Checklist de implementação e homologação do failover
 
-Atualizado: 2026-12-05. Branch: `feat/managed-switch-router-on-a-stick`. Base: `1e7eba1706c1fbeffe901719fed996749b2251fb`, com alterações locais ainda não commitadas. Produção: Build 2. Último candidato histórico: Build 5, não instalado.
+Atualizado: 2026-12-05. Branch: `feat/managed-switch-router-on-a-stick`. Checkpoint de implementação publicado: `337a17ccb35d394ac2495eb4a9ed5f8e2e298073`. Produção: Build 2. Último candidato histórico: Build 5, não instalado.
 
 ## Regras obrigatórias
 
@@ -9,6 +9,8 @@ Somente três status: **Pendente**, **Parcial**, **Concluído**. Parcial signifi
 **PROIBIDO gerar novo firmware enquanto houver qualquer item da seção A ou B em Pendente ou Parcial.** Testes unitários, sintaxe, análise estática, emulação e preparação isolada de dependências são permitidos; não executar `make firmware`, repack ou build intermediário de firmware. A seção C é o build final, e D é a homologação que depende da imagem final: não criar dependência circular nem tratar a imagem como pronta para produção antes de D. Se D revelar defeito de implementação, reabrir o item correspondente em A/B, corrigir e revalidar todos os gates antes de outro build. Não fazer flash sem recuperação local independente comprovada. Não criar tags nem GitHub Actions. Não registrar segredos.
 
 Fonte canônica da infraestrutura: Obsidian `Infraestrutura/Homelab/`; este checklist é o tracker de engenharia do repositório, não substitui as notas de arquitetura/recuperação.
+
+**Modo de trabalho remoto (05/12/2026):** operador autorizou continuidade diretamente no GitHub enquanto o computador local estiver desligado. Manter esta branch, commits pequenos e rastreáveis, sem Actions, tags ou firmware intermediário. Revisões e implementações independentes do hardware podem avançar; validações físicas, artefatos exclusivamente locais e testes ARM que dependam do Ubuntu permanecem pendentes/parciais até haver ambiente autorizado e evidência. Não marcar testes não executados como aprovados. Ao retomar o computador, sincronizar a branch sem descartar alterações locais.
 
 ## A — Implementação e evidências técnicas antes do build
 
