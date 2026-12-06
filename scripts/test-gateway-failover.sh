@@ -22,10 +22,12 @@ assert 'RECOVERY 24 return' RECOVERY 23 ready 6 24 1
 assert 'FAILOVER 0 none' RECOVERY 23 down 6 24 1
 assert 'FAILOVER 0 none' RECOVERY 23 healthy 6 24 1
 assert 'SUSPECT 0 none' SUSPECT 5 ready 6 24 1
-for tuple in 'primary healthy 0 healthy' 'primary healthy 1 down' 'primary healthy 2 unknown' 'primary ready 0 unknown' 'primary upstream-down 0 upstream-down' 'primary not-ready 0 down' 'fallback healthy 0 ready' 'fallback ready 0 ready' 'fallback upstream-down 0 ready' 'fallback not-ready 0 unknown' 'fenced healthy 0 ready' 'unknown healthy 0 unknown' 'wan-test healthy 0 unknown'; do
+for tuple in 'primary healthy 0 healthy' 'primary healthy 1 down' 'primary healthy 2 unknown' 'primary ready 0 unknown' 'primary upstream-down 0 upstream-down' 'primary not-ready 0 unknown' 'fallback healthy 0 ready' 'fallback ready 0 ready' 'fallback upstream-down 0 ready' 'fallback not-ready 0 unknown' 'fenced healthy 0 ready' 'unknown healthy 0 unknown' 'wan-test healthy 0 unknown'; do
     set -- $tuple
     [ "$(fo_signed_probe "$1" "$2" "$3")" = "$4" ] || exit 1
 done
+assert 'SUSPECT 0 none' SUSPECT 5 "$(fo_signed_probe primary not-ready 0)" 6 24 1
+assert 'SUSPECT 0 none' SUSPECT 5 "$(fo_signed_probe primary healthy 2)" 6 24 1
 assert 'ERROR 0 none' ERROR 0 healthy 6 24 1
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT INT TERM

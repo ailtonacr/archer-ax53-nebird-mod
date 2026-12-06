@@ -264,3 +264,7 @@ Abertura de WAN trial, health trial e reconexão podem falhar após mutação pa
 ### OpenWrt FIB qualification (A17)
 
 Before reporting healthy, require actual route lookups to modem (direct eth0), Internet from WAN .3 and from documented AX53 .2 entering br-lan (eth0 via modem). Reject incorrect gateway/device, duplicate route fields and query failures; no inference from default route list alone. A missing DHCP address/default route still yields ready for isolated WAN trial. This only verifies the selected FIB paths; actual firewall/NAT forwarding still requires independent LAN tests. Mock cases expanded, no live configuration touched.
+
+### Fail-closed signed readiness classification (A22)
+
+Signed not-ready includes configuration mismatch, unsupported FIB query or tool errors. It is now unknown, not down, and resets the failure streak. HMAC authenticates the report but cannot distinguish those causes. A verified primary forwarding failure (signed healthy plus both qualified forwarding probes failing) or verified dual loss of primary control and gateway reachability remains eligible for takeover. Regression assertions added. Separately, 164 ordinal transition/failure-compensation scenarios passed in the isolated host sandbox using transition.sh blob db24283be7c443cd69ea6d988e15d73c1c92e83d, checked against GitHub. This was the extracted pure transition matrix, not the whole repository test suite or actual ASIC.

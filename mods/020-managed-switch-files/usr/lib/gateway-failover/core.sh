@@ -34,7 +34,9 @@ fo_signed_probe() {
     case "$1:$2" in
         primary:healthy) case "$3" in 0) echo healthy;; 1) echo down;; *) echo unknown;; esac;;
         primary:upstream-down) echo upstream-down;;
-        primary:not-ready) echo down;;
+        # not-ready includes unsupported tools, FIB or configuration
+        # ambiguity. A valid HMAC authenticates that report, not a failure.
+        primary:not-ready) echo unknown;;
         fallback:healthy|fallback:ready|fallback:upstream-down|fenced:healthy|fenced:ready|fenced:upstream-down) echo ready;;
         *) echo unknown;;
     esac
