@@ -23,4 +23,10 @@ for variable in ("BUILD_CONTEXT_FILE", "BUILD_SOURCE_ARCHIVE", "BUILD_TOOLCHAIN_
 assert body.index('scripts/build-context.py verify') < body.index('rm -rf rootfs tmp-ubi')
 assert body.index('scripts/build-context.py verify') < body.index(
     'scripts/stamp-switch-build.sh stamp rootfs "$BUILD_NO" "$BUILD_METADATA"')
-print("OK: firmware recipe dry-run preserves shell variables and pre-mutation provenance gate")
+for variable in ("BUILD_TIMEOUT_RECEIPT", "BUILD_TIMEOUT_BINARY", "BUILD_TIMEOUT_SOURCE",
+                 "BUILD_TIMEOUT_LICENSE", "BUILD_TIMEOUT_REPORT"):
+    assert f'"${variable}"' in body, variable
+assert 'scripts/package-timeout.py "$@"' in body
+assert body.index('timeout_artifact verify;') < body.index('rm -rf rootfs tmp-ubi')
+assert body.index('timeout_artifact stage --rootfs rootfs;') < body.index('scripts/stamp-switch-build.sh stamp')
+print("OK: firmware recipe dry-run preserves provenance and runtime artifact gates")
