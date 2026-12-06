@@ -21,7 +21,7 @@ mkdir -p "$fake_root/etc/rc.d" "$fake_root/etc/dropbear" "$fake_root/www/webpage
 # Exact stock files are copied as inert fixtures; no vendor code is executed.
 for f in etc/inittab etc/init.d/boot etc/init.d/switch_led etc/init.d/switch etc/hotplug.d/switch/65-iptv lib/iptv/iptv_core.sh lib/iptv/iptv_arch.sh \
     etc/init.d/firewall etc/init.d/nat etc/init.d/network etc/init.d/networkx \
-    etc/init.d/dnsmasq etc/init.d/radvd etc/init.d/dhcp6s etc/init.d/qca-nss-ecm etc/init.d/shortcut-fe etc/init.d/phyport \
+    etc/init.d/dnsmasq etc/init.d/radvd etc/init.d/dhcp6s etc/init.d/qca-nss-ecm etc/init.d/shortcut-fe etc/rc.d/S90nf-shortcut etc/init.d/phyport \
     etc/hotplug.d/iface/08-switch_lut etc/hotplug.d/iface/99-set_vlanid \
     etc/hotplug.d/iface/20-firewall etc/hotplug.d/iface/20-nat \
     etc/hotplug.d/iface/01-ipv6 etc/hotplug.d/iface/03-lanv6 \
@@ -86,10 +86,11 @@ for f in sbin/giga_lite sbin/jumbo_frame sbin/switch_link_up sbin/switch_link_do
     grep -Fq AX53_GATEWAY_VENDOR_GUARD_V1 "$fake_root/$f" || fail "direct RTL8367S helper guard missing: $f"
     sh -n "$fake_root/$f" || fail "direct RTL8367S helper syntax changed: $f"
 done
-for f in boot qca-nss-ecm shortcut-fe; do
-    grep -Fq AX53_OFFLOAD_BOOT_POLICY "$fake_root/etc/init.d/$f" || fail "offload boot gate missing: $f"
-    sh -n "$fake_root/etc/init.d/$f" || fail "stock init syntax changed: $f"
+for f in etc/init.d/boot etc/init.d/qca-nss-ecm etc/init.d/shortcut-fe etc/rc.d/S90nf-shortcut; do
+    grep -Fq AX53_OFFLOAD_BOOT_POLICY "$fake_root/$f" || fail "offload boot gate missing: $f"
+    sh -n "$fake_root/$f" || fail "stock init syntax changed: $f"
 done
+grep -Fq AX53_GATEWAY_VENDOR_GUARD_V1 "$fake_root/etc/rc.d/S90nf-shortcut" || fail "nf_sc shortcut guard missing"
 grep -Fq '^/etc/modules.d/53-shortcut-fe$' "$fake_root/etc/init.d/boot" || fail "exact SFE autoload exclusion missing"
 for f in tplink.sh qcawificfg80211.sh; do
     [ "$(grep -Fc AX53_MSCS_WRITER_GUARD "$fake_root/lib/wifi/$f")" -eq 1 ] || fail "MSCS writer guard missing/duplicated: $f"

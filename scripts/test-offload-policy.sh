@@ -42,4 +42,11 @@ ln -s "$sys/ecm" "$sys/ecm_ovs/holders/ecm"
 reject
 rm "$sys/ecm_ovs/holders/ecm"
 [ "$(gf_offload_stop_plan "$modules" "$sys")" = "$(printf '%s\n' stop-shortcut-fe stop-qca-nss-ecm)" ]
+module nf_sc 0
+reject
+sed -i '/^nf_sc /d' "$modules"
+rmdir "$sys/nf_sc/holders"
+rm "$sys/nf_sc/refcnt"
+rmdir "$sys/nf_sc"
+[ "$(gf_offload_stop_plan "$modules" "$sys")" = "$(printf '%s\n' stop-shortcut-fe stop-qca-nss-ecm)" ]
 echo 'OK: offload planner rejects residual/built-in modules, external holders, wrong dependency order and extra references before service stop'

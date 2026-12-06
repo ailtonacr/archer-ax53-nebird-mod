@@ -35,6 +35,7 @@ for path in "$lib/rtl-ownership" "$lib/offload-policy.sh" "$lib/transaction-prof
     "$stock/sbin/switch_link_up" "$stock/sbin/switch_link_down" "$stock/sbin/portset" \
     "$stock/usr/sbin/port_flow_control" \
     "$stock/usr/bin/timeout" "$stock/etc/hotplug.d/iface/99-set_vlanid" \
+    "$stock/etc/rc.d/S90nf-shortcut" \
     "$stock/usr/share/licenses/ax53-timeout/receipt.json"; do
     cp "$path" "$tmp/saved"
     printf 'changed\n' >> "$path"

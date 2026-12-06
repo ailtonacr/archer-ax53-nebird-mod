@@ -89,6 +89,9 @@ for service, helpers in (("qca-nss-ecm", ("load_sfe", "load_ecm")), ("shortcut-f
         ("\n" + name + "() {\n", "\n" + name + "() {\n    " + offload_start_guard + "\n")
         for name in helpers
     ])
+patch("etc/rc.d/S90nf-shortcut", [
+    ("\nstart() {\n", "\nstart() {\n\t" + marker + "\n\t" + offload_start_guard + "\n\t" + source + "\n\t" + guard + "\n"),
+])
 iface_guard = 'ax53_vendor_allowed || { logger -t ax53-switch "vendor L3 callback blocked"; exit 1; }'
 for hook in ("20-firewall", "20-nat", "01-ipv6", "03-lanv6", "08-switch_lut", "99-set_vlanid"):
     path = "etc/hotplug.d/iface/" + hook
