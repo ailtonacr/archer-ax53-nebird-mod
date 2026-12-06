@@ -4,44 +4,56 @@ gf_hex_valid() {
     [ "${#1}" -eq "$2" ] || return 1
     case "$1" in *[!0-9a-f]*|'') return 1;; esac
 }
-gf_health_key_ok() {
-    local key owner
+gf_health_key_read() (
+    # Return the validated hex snapshot only to the caller's private shell.
+    # Suppress shell tracing even when a caller enables it for diagnostics.
+    set +x
+    local owner attrs size
     [ -f "$1" ] && [ ! -L "$1" ] || return 1
-    # Runtime service runs as root; unprivileged offline self-test uses
-    # its own private fixture. Always require actual effective ownership.
     owner=$(id -u) || return 1
     case "$owner" in ''|*[!0-9]*) return 1;; esac
-    LC_ALL=C ls -nd "$1" 2>/dev/null | awk -v owner="$owner" 'NR==1{ok=($1=="-rw-------"&&$3==owner)} END{exit !(NR==1&&ok)}' || return 1
-    key=$(cat "$1") || return 1
-    gf_hex_valid "$key" 64 || return 1
-    [ "$(awk 'END {print NR}' "$1")" = 1 ]
-}
+    attrs=$(LC_ALL=C ls -nd "$1" 2>/dev/null) || return 1
+    printf '%s\n' "$attrs" | LC_ALL=C awk -v owner="$owner" 'NR==1{ok=($1=="-rw-------"&&$3==owner)} END{exit !(NR==1&&ok)}' || return 1
+    size=$(wc -c < "$1") || return 1
+    [ "$size" -eq 64 ] || [ "$size" -eq 65 ] || return 1
+    LC_ALL=C awk 'NR==1 && length($0)==64 && $0~/^[0-9a-f]+$/ {key=$0;ok=1}
+        END{if(NR!=1||!ok)exit 1; print key}' "$1"
+)
+gf_health_key_ok() { gf_health_key_read "$1" >/dev/null; }
 gf_hex_bytes() {
     LC_ALL=C awk 'function nib(c){return index("0123456789abcdef",c)-1}
-        {for(i=1;i<=length($0);i+=2)printf "%c",16*nib(substr($0,i,1))+nib(substr($0,i+1,1))}'
+        NR==1 && length($0)==64 && $0~/^[0-9a-f]+$/ {hex=$0;ok=1}
+        END{if(NR!=1||!ok)exit 1;for(i=1;i<=64;i+=2)printf "%c",16*nib(substr(hex,i,1))+nib(substr(hex,i+1,1))}'
 }
 gf_hmac_pad() {
     LC_ALL=C awk -v pad="$1" '
         function nib(c){return index("0123456789abcdef",c)-1}
         function bxor(a,b,r,m){r=0;m=1;while(a||b){if(a%2!=b%2)r+=m;a=int(a/2);b=int(b/2);m*=2};return r}
-        {for(i=1;i<=64;i++){v=0;if(i<=32)v=16*nib(substr($0,i*2-1,1))+nib(substr($0,i*2,1));printf "%c",bxor(v,pad)}}' "$2"
+        NR==1 && length($0)==64 && $0~/^[0-9a-f]+$/ {hex=$0;ok=1}
+        END{if(NR!=1||!ok)exit 1;for(i=1;i<=64;i++){v=0;if(i<=32)v=16*nib(substr(hex,i*2-1,1))+nib(substr(hex,i*2,1));printf "%c",bxor(v,pad)}}'
 }
-gf_hmac() {
-    local inner outer
-    gf_health_key_ok "$1" || return 1
-    inner=$({ gf_hmac_pad 54 "$1" && printf '%s' "$2"; } | sha256sum) || return 1
+gf_hmac() (
+    # The stock BusyBox ash supports pipefail. Without it, a broken pad
+    # producer could be mistaken for a valid digest of incomplete bytes.
+    set +x
+    set -o pipefail || return 1
+    local key inner outer
+    key=$(gf_health_key_read "$1") || return 1
+    gf_hex_valid "$key" 64 || return 1
+    inner=$({ printf '%s\n' "$key" | gf_hmac_pad 54 && printf '%s' "$2"; } | sha256sum) || return 1
     inner=${inner%% *}; gf_hex_valid "$inner" 64 || return 1
-    outer=$({ gf_hmac_pad 92 "$1" && printf '%s\n' "$inner" | gf_hex_bytes; } | sha256sum) || return 1
+    outer=$({ printf '%s\n' "$key" | gf_hmac_pad 92 && printf '%s\n' "$inner" | gf_hex_bytes; } | sha256sum) || return 1
     outer=${outer%% *}; gf_hex_valid "$outer" 64 || return 1
     printf '%s\n' "$outer"
-}
+)
 gf_health_nonce() {
     local nonce
     # Stock AX53 BusyBox has hexdump, not od. Require exactly 16 bytes.
     if command -v hexdump >/dev/null 2>&1; then
         nonce=$(hexdump -v -n 16 -e '16/1 "%02x"' /dev/urandom) || return 1
     elif command -v od >/dev/null 2>&1; then
-        nonce=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n') || return 1
+        nonce=$(od -An -N16 -tx1 /dev/urandom) || return 1
+        nonce=$(printf '%s' "$nonce" | tr -d ' \n') || return 1
     else
         return 1
     fi
