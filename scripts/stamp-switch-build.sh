@@ -4,7 +4,7 @@ set -euo pipefail
 usage() {
   cat >&2 <<'EOF'
 Usage:
-  scripts/stamp-switch-build.sh stamp <rootfs-dir> <build-number>
+  scripts/stamp-switch-build.sh stamp <rootfs-dir> <build-number> <verified-metadata>
   scripts/stamp-switch-build.sh advance <expected-build-number>
 EOF
   exit 2
@@ -24,11 +24,31 @@ read_build() {
 
 case "${1:-}" in
   stamp)
-    [ "$#" -eq 3 ] || usage
+    [ "$#" -eq 4 ] || usage
     rootfs="$2"
     build_no="$3"
     case "$build_no" in ''|*[!0-9]*) echo "Error: invalid build number" >&2; exit 1;; esac
     [ "$build_no" -ge 1 ] || exit 1
+    [ "$(read_build)" = "$build_no" ] || { echo "Error: BUILD mismatch" >&2; exit 1; }
+    [ -f "$4" ] && [ ! -L "$4" ] || { echo "Error: verified metadata file required" >&2; exit 1; }
+    # The build-context verifier writes only these six non-secret fields.
+    # Parse as data, never as shell syntax; reject missing/duplicate fields.
+    identity="$(LC_ALL=C awk -F= '
+      {lines[NR]=$0}
+      NF!=2 || seen[$1]++ {bad=1; next}
+      $1=="git_commit" || $1=="git_tree" {
+        if(length($2)!=40 || $2!~/^[0-9a-f]+$/)bad=1; next
+      }
+      $1=="git_branch" {if($2!="feat/managed-switch-router-on-a-stick")bad=1; next}
+      $1=="source_archive_sha256" || $1=="stock_sha256" {
+        if(length($2)!=64 || $2!~/^[0-9a-f]+$/)bad=1; next
+      }
+      $1=="toolchain_image_id" {
+        if(length($2)!=71 || $2!~/^sha256:[0-9a-f]+$/)bad=1; next
+      }
+      {bad=1}
+      END {if(bad || NR!=6)exit 1; for(i=1;i<=NR;i++)print lines[i]}
+    ' "$4")" || { echo "Error: invalid verified metadata" >&2; exit 1; }
 
     soft_file="$rootfs/etc/partition_config/soft-version"
     test -f "$soft_file" || { echo "Error: missing $soft_file" >&2; exit 1; }
@@ -50,8 +70,6 @@ case "${1:-}" in
     ' "$soft_file" > "$tmp" || { rm -f "$tmp"; exit 1; }
     mv "$tmp" "$soft_file"
 
-    commit="$(git -C "$PROJECT_ROOT" rev-parse HEAD 2>/dev/null || echo unknown)"
-    branch="$(git -C "$PROJECT_ROOT" rev-parse --abbrev-ref HEAD 2>/dev/null || echo unknown)"
     built_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
     meta="$rootfs/etc/managed-switch-build"
@@ -59,8 +77,7 @@ case "${1:-}" in
 build=$build_no
 base_version=$base_version
 display_version=$display_version
-git_commit=$commit
-git_branch=$branch
+$identity
 built_at_utc=$built_at
 EOF
     chmod 0644 "$meta"
