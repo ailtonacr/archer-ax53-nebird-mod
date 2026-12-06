@@ -62,10 +62,11 @@ gf_finish_return() {
         gf_restore_fallback || return 1
         return 42
     fi
-    platform reconnect-primary || return 1
-    gf_verify_return || return 1
-    if ! platform verify-primary-forwarding; then
-        platform refence-primary || return 1
+    # The reconnect write or its postcondition may fail halfway through.
+    # Compensate only from a freshly recognized, fenced/no-L3 layout.
+    # An ambiguous result retains pending:return for explicit recovery.
+    if ! platform reconnect-primary || ! gf_verify_return || ! platform verify-primary-forwarding; then
+        platform recover-return-fence || return 1
         gf_restore_fallback || return 1
         return 42
     fi

@@ -169,6 +169,18 @@ case "$1" in
             gf_l3_routing_dns_off && rtl_disable_local_wan "$control";;
     refence-primary)
         require_intent return "$1" && gf_l3_off && "$QUAL" verify-l3-off && rtl_fence "$control";;
+    recover-return-fence)
+        # A failed reconnect is not evidence that LAN1 is still isolated.
+        # Accept only an independently recognized intermediate state and
+        # prove local L3 is off before changing any membership.
+        gf_journal_is "$DATA/journal" pending:return && profile_matches &&
+            gf_l3_off && "$QUAL" verify-native-services-off &&
+            "$QUAL" verify-l3-off && record_step recover-return-fence || exit 1
+        if rtl_verify fenced "$control"; then exit 0
+        elif rtl_verify primary "$control"; then rtl_fence "$control"
+        elif rtl_verify wan-test "$control"; then rtl_close_wan_test "$control"
+        else rtl_normalize_fence "$control"; fi || exit 1
+        rtl_verify fenced "$control";;
     restore-local-wan)
         require_intent return "$1" && gf_l3_addresses_services_off && gf_firewall_verify &&
             rtl_enable_local_wan "$control";;

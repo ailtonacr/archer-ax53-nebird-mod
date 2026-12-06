@@ -65,8 +65,14 @@ restore-routing
 restore-dns-dhcp
 verify-fenced
 verify-local-gateway"; fi
-        if [ "$step" = verify-primary-forwarding ]; then expected_prefix="$expected_prefix
-refence-primary
+        # After a failed reconnect, post-reconnect layout/service check
+        # or forwarding check, try to recover fencing. A persistent failure
+        # in the same named step may still prevent restoration.
+        if [ "$direction" = return ] || [ "$direction" = recover_primary ]; then
+            case "$step" in
+                reconnect-primary|primary-layout|verify-primary-forwarding)
+                    expected_prefix="$expected_prefix
+recover-return-fence
 verify-isolated-layout
 local-services-off
 restore-firewall
@@ -75,7 +81,9 @@ restore-gateway
 restore-routing
 restore-dns-dhcp
 verify-fenced
-verify-local-gateway"; fi
+verify-local-gateway";;
+            esac
+        fi
         expect "$expected_prefix"
     done
 done
@@ -115,8 +123,14 @@ restore-routing
 restore-dns-dhcp
 verify-fenced
 verify-local-gateway"; fi
-        if [ "$step" = verify-primary-forwarding ]; then expected_prefix="$expected_prefix
-refence-primary
+        # After a failed reconnect, post-reconnect layout/service check
+        # or forwarding check, try to recover fencing. A persistent failure
+        # in the same named step may still prevent restoration.
+        if [ "$direction" = return ] || [ "$direction" = recover_primary ]; then
+            case "$step" in
+                reconnect-primary|primary-layout|verify-primary-forwarding)
+                    expected_prefix="$expected_prefix
+recover-return-fence
 verify-isolated-layout
 local-services-off
 restore-firewall
@@ -125,11 +139,41 @@ restore-gateway
 restore-routing
 restore-dns-dhcp
 verify-fenced
-verify-local-gateway"; fi
+verify-local-gateway";;
+            esac
+        fi
         expect "$expected_prefix"
     done
 done
 unset FAIL_STEP
+# Inject a one-shot failure AFTER reconnection and assert compensation.
+platform() {
+    echo "$1" >> "$tmp/log"
+    if [ "$1" = local-services-off ] &&
+        grep -qx reconnect-primary "$tmp/log" && [ ! -e "$tmp/injected" ]; then
+        : > "$tmp/injected"
+        return 1
+    fi
+    return 0
+}
+: > "$tmp/log"
+rc=0; gf_return || rc=$?
+[ "$rc" -eq 42 ]
+grep -qx recover-return-fence "$tmp/log"
+[ "$(tail -1 "$tmp/log")" = verify-local-gateway ]
+rm -f "$tmp/injected"
+# Unknown/failed fencing never reaches fallback restore.
+platform() {
+    echo "$1" >> "$tmp/log"
+    case "$1" in reconnect-primary|recover-return-fence) return 1;; esac
+}
+: > "$tmp/log"; rc=0; gf_return || rc=$?
+[ "$rc" -eq 1 ]
+! grep -qx restore-firewall "$tmp/log"
+platform() {
+    echo "$1" >> "$tmp/log"
+    [ "$1" != "${FAIL_STEP:-}" ]
+}
 # Failed WAN trial is a recoverable outcome only after every fallback step.
 : > "$tmp/log"
 FAIL_STEP=verify-primary-wan
