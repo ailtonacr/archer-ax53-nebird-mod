@@ -483,6 +483,8 @@ Targeted validation after these changes: shell syntax/py_compile and `git diff -
 
 Durable per-test logs/return codes for the final targeted rerun: `~/projects/router_turbo/ax53-final-a12-a24.UnB649/`. All eight checks returned 0. `make test` was not run.
 
+Code and documentation were committed and pushed on the existing branch as `f5acf2b2fa2ff638c5b9e337baf0e6f69956f92b`. The commit adds the backend, source-known writer guards, cold-reset recovery flow and component regressions. No firmware/repack/flash, router mutation, OpenWrt/Proxmox administration, tag or Action was performed.
+
 ### 2026-12-06 — Recovery lock preflight and evidence preservation
 
 Independent software defect found after the measured readback checkpoint (88fbc8a): recover-locks removed stale network/runner locks before validating the arming freeze; a dangling symlink could be missed and a FIFO or malformed record could block or produce partial recovery. Directory locks with extra objects could lose their owner record before rmdir failed. Shared canonical owner parser now checks regular non-symlink file, bounded exact byte count, PID/start identity and canonical record; directory locks reject unexpected entries including hidden objects. Recovery preflights every record before removal and rechecks the freeze, and lock-status reports freeze state. This is not proof of proprietary descendant quiescence; the explicit independent maintenance precondition still applies.
