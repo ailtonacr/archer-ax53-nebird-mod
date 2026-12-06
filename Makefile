@@ -62,6 +62,7 @@ test-firmware:
 	$(PYTHON) scripts/test-rtl-vlan-batch.py
 	$(PYTHON) scripts/test-rtl-snapshot.py
 	$(PYTHON) scripts/test-plan-rtl-vid1.py
+	sh scripts/test-vid1-transition.sh
 	$(PYTHON) scripts/test-build-gate.py
 	$(PYTHON) scripts/test-build-input-manifest.py
 	$(PYTHON) scripts/test-build-context.py

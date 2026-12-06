@@ -76,6 +76,13 @@ acquire() {
     }
     trap 'gf_lock_release "$LOCK" || :' EXIT
     trap 'exit 1' HUP INT TERM PIPE
+    # An unresolved physical migration blocks configuration and ownership
+    # changes, but not inspection or stopping a monitor.
+    case "${requested_command:-}" in
+        status|diagnostics|lock-status|diagnose-full-layout|diagnose-vid1-state|diagnose-rtl|stop-monitor|observer-stop) ;;
+        *) [ ! -e "$DATA/gateway-failover/vid1.pending" ] && [ ! -L "$DATA/gateway-failover/vid1.pending" ] ||
+            die "VID1 migration pending; preserve local recovery state";;
+    esac
 }
 bounded_adapter() {
     limit=$1; shift
@@ -450,6 +457,7 @@ network_revision() {
     [ "${#digest}" -eq 64 ] || return 1
     printf '%s\n' "$digest"
 }
+requested_command=${1:-}
 case "${1:-}" in
     wan-led-policy)
         acquire
@@ -754,8 +762,17 @@ case "${1:-}" in
             say "verified primary recovered"
         fi
         ;;
-    diagnose-full-layout)
-        [ "$#" -eq 3 ] && [ "$2" = --confirmed-local-lab ] || die "independent local diagnostic access required"
+    diagnose-full-layout|diagnose-vid1-state)
+        diagnostic_verb=$1
+        if [ "$diagnostic_verb" = diagnose-vid1-state ]; then
+            [ "$#" -eq 4 ] || die "control VID required"
+            control=$4
+            case "$control" in ''|0*|*[!0-9]*) die "invalid control VID";; esac
+            [ "${#control}" -le 4 ] && [ "$control" -ge 6 ] && [ "$control" -le 4093 ] || die "invalid control VID"
+        else
+            [ "$#" -eq 3 ] || die "unexpected diagnostic arguments"
+        fi
+        [ "$2" = --confirmed-local-lab ] || die "independent local diagnostic access required"
         budget=$3
         case "$budget" in ''|0*|*[!0-9]*) die "invalid diagnostic budget";; esac
         [ "${#budget}" -le 3 ] && [ "$budget" -ge 1 ] && [ "$budget" -le 300 ] || die "diagnostic budget must be 1..300 seconds"
@@ -773,7 +790,16 @@ case "${1:-}" in
         # Raw complete capture only. No layout/commissioning receipt or
         # permission to activate production. Outer bound kills the process
         # group; collector also checks its own monotonic budget.
-        /usr/bin/timeout -k 2 "$budget" "$LIB/rtl-full-diagnostic" --confirmed-local-lab "$LIB/rtl-vlan-batch.awk" --full-layout /usr/lib/managed-switch/rtl-log.awk "$LIB/rtl-snapshot.awk" "$budget"
+        if [ "$diagnostic_verb" = diagnose-full-layout ]; then
+            /usr/bin/timeout -k 2 "$budget" "$LIB/rtl-full-diagnostic" --confirmed-local-lab "$LIB/rtl-vlan-batch.awk" --full-layout /usr/lib/managed-switch/rtl-log.awk "$LIB/rtl-snapshot.awk" "$budget"
+        else
+            # Never feed this result into the production reader. A temporal
+            # diagnostic is not authority even when the state is recognized.
+            set -o pipefail || die "pipefail required"
+            state=$(/usr/bin/timeout -k 2 "$budget" "$LIB/rtl-full-diagnostic" --confirmed-local-lab "$LIB/rtl-vlan-batch.awk" --full-layout /usr/lib/managed-switch/rtl-log.awk "$LIB/rtl-snapshot.awk" "$budget" |
+                awk -v classify=1 -v control="$control" -f "$LIB/rtl-snapshot.awk") || die "unrecognized or incomplete diagnostic state"
+            printf 'observed_state=%s\nqualification=INCOMPLETE\n' "$state"
+        fi
         ;;
     diagnose-rtl)
         [ "$#" -eq 4 ] && [ "$2" = --confirmed-local-lab ] || die "local diagnostic access required"
@@ -935,5 +961,5 @@ case "${1:-}" in
         load_state; reconcile
         ;;
     runner-policy) acquire; read_conf; printf '%s %s\n' "$mode" "$interval" ;;
-    *) die "usage: ax53-failover wan-led-policy|set-wan-led-policy stock|managed --confirmed-local-lab|wan-led-refresh|offload-boot-policy|set-offload-boot-policy stock|software-only --confirmed-local-lab|network-profile|set-network-profile REVISION_OR_NONE WAN_IP PREFIX UPSTREAM PRIMARY_WAN_OR_NONE PRIMARY_START PRIMARY_END FALLBACK_START FALLBACK_END DNS1 DNS2 ALIAS_OR_NONE|init|status|tick|run|run-auto|prepare-control-linux --confirmed-local-lab|remove-control-linux --confirmed-local-lab|recover-control-linux --confirmed-local-lab|restore-control-boot --confirmed-local-lab|cleanup-control-boot --confirmed-local-lab|restore-fallback-boot --confirmed-local-lab|prepare-ecm --confirmed-local-lab|wan-indicator|wan-led-plan|set-lab --confirmed-local-lab|authorize-auto --validated-local-lab|set-auto|set-auto-return 0|1|manual-takeover --confirmed-local-lab|manual-return|set-observe|set-disabled|reconcile-normal|reconcile-fallback|recover-isolated|recover-primary|diagnose-rtl --confirmed-local-lab ABI CONTROL_VID|diagnose-full-layout --confirmed-local-lab SECONDS|diagnostics|lock-status|recover-locks --confirmed-quiescent" ;;
+    *) die "usage: ax53-failover wan-led-policy|set-wan-led-policy stock|managed --confirmed-local-lab|wan-led-refresh|offload-boot-policy|set-offload-boot-policy stock|software-only --confirmed-local-lab|network-profile|set-network-profile REVISION_OR_NONE WAN_IP PREFIX UPSTREAM PRIMARY_WAN_OR_NONE PRIMARY_START PRIMARY_END FALLBACK_START FALLBACK_END DNS1 DNS2 ALIAS_OR_NONE|init|status|tick|run|run-auto|prepare-control-linux --confirmed-local-lab|remove-control-linux --confirmed-local-lab|recover-control-linux --confirmed-local-lab|restore-control-boot --confirmed-local-lab|cleanup-control-boot --confirmed-local-lab|restore-fallback-boot --confirmed-local-lab|prepare-ecm --confirmed-local-lab|wan-indicator|wan-led-plan|set-lab --confirmed-local-lab|authorize-auto --validated-local-lab|set-auto|set-auto-return 0|1|manual-takeover --confirmed-local-lab|manual-return|set-observe|set-disabled|reconcile-normal|reconcile-fallback|recover-isolated|recover-primary|diagnose-rtl --confirmed-local-lab ABI CONTROL_VID|diagnose-full-layout --confirmed-local-lab SECONDS|diagnose-vid1-state --confirmed-local-lab SECONDS CONTROL_VID|diagnostics|lock-status|recover-locks --confirmed-quiescent" ;;
 esac

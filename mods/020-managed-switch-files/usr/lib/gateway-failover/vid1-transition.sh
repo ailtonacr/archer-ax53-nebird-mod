@@ -1,0 +1,107 @@
+# Reversible VID1 migration engine. The caller supplies four qualified
+# callbacks: vid1_read CONTROL (exact state), vid1_gate CONTROL (exclusive
+# ownership and local lab), vid1_record CONTROL DIRECTION STATE (durable
+# intent before writes), vid1_write CONTROL OBJECT TARGET (typed setter).
+# vid1_record must bind to gf_vid1_intent_record; caller binds the intent to
+# the exact profile digest and boot ID. No live callback backend is shipped.
+# No direct driver access, no automatic rollback on unknown hardware.
+# Never bind these callbacks to the temporal diagnostic collector.
+gf_vid1_next() {
+    case "$1:$2" in
+        install:stock) echo 'vid1-cleared vlan1 empty';;
+        install:vid1-cleared) echo 'vid1-tagged lan1 tagged';;
+        install:vid1-tagged) echo 'primary control present';;
+        remove:primary) echo 'vid1-tagged control absent';;
+        remove:vid1-tagged) echo 'vid1-cleared lan1 all';;
+        remove:vid1-cleared) echo 'stock vlan1 stock';;
+        *) return 1;;
+    esac
+}
+gf_vid1_migrate() {
+    local direction="$1" control="$2" current expected object target step n=0
+    case "$direction" in install|remove) ;; *) return 1;; esac
+    case "$control" in ''|0*|*[!0-9]*) return 1;; esac
+    [ "${#control}" -le 4 ] && [ "$control" -ge 6 ] && [ "$control" -le 4093 ] || return 1
+    while [ "$n" -le 3 ]; do
+        vid1_gate "$control" || return 1
+        current=$(vid1_read "$control") || return 1
+        case "$direction:$current" in
+            install:primary|remove:stock)
+                # Completion requires independently verified physical state.
+                vid1_record "$control" "$direction" "$current" || return 1
+                return 0;;
+        esac
+        [ "$n" -lt 3 ] || return 1
+        step=$(gf_vid1_next "$direction" "$current") || return 1
+        read -r expected object target <<EOF
+$step
+EOF
+        # Persist intent BEFORE any mutation. A failed or interrupted setter
+        # leaves the durable intent and must be reclassified explicitly.
+        vid1_record "$control" "$direction" "$current" || return 1
+        vid1_gate "$control" && [ "$(vid1_read "$control")" = "$current" ] || return 1
+        vid1_write "$control" "$object" "$target" || return 1
+        vid1_gate "$control" && [ "$(vid1_read "$control")" = "$expected" ] || return 1
+        n=$((n+1))
+    done
+    return 1
+}
+
+# Exact single-record migration journal. Its presence is a stop point, not
+# a qualification receipt. Never accept an unrelated profile or kernel boot.
+gf_vid1_context_valid() {
+    case "$1" in ''|0*|*[!0-9]*) return 1;; esac
+    [ "${#1}" -le 4 ] && [ "$1" -ge 6 ] && [ "$1" -le 4093 ] || return 1
+    case "$2" in install|remove) ;; *) return 1;; esac
+    case "$3" in stock|vid1-cleared|vid1-tagged|primary) ;; *) return 1;; esac
+    case "$4" in ''|*[!0-9a-f]*) return 1;; esac
+    [ "${#4}" -eq 64 ] || return 1
+    printf '%s\n' "$5" | LC_ALL=C awk '
+        length($0)==36 && $0~/^[0-9a-f]+-[0-9a-f]+-[0-9a-f]+-[0-9a-f]+-[0-9a-f]+$/ {
+            split($0,a,"-");if(length(a[1])==8&&length(a[2])==4&&length(a[3])==4&&length(a[4])==4&&length(a[5])==12)ok=1
+        } END{exit !ok||NR!=1}'
+}
+gf_vid1_intent_read() {
+    local file="$1" v d state digest boot extra size
+    [ -e "$file" ] || [ -L "$file" ] || { echo none; return 0; }
+    [ -f "$file" ] && [ ! -L "$file" ] || return 1
+    size=$(wc -c < "$file") || return 1
+    [ "$size" -le 150 ] || return 1
+    read -r v d state digest boot extra < "$file" || return 1
+    [ -z "$extra" ] && gf_vid1_context_valid "$v" "$d" "$state" "$digest" "$boot" || return 1
+    [ "$size" -eq $(printf '%s %s %s %s %s\n' "$v" "$d" "$state" "$digest" "$boot" | wc -c) ] &&
+        [ "$(cat "$file")" = "$v $d $state $digest $boot" ] || return 1
+    printf '%s %s %s %s %s\n' "$v" "$d" "$state" "$digest" "$boot"
+}
+gf_vid1_intent_record() (
+    umask 077
+    local file="$1" v="$2" direction="$3" state="$4" digest="$5" boot="$6" old step next tmp
+    gf_vid1_context_valid "$v" "$direction" "$state" "$digest" "$boot" || return 1
+    old=$(gf_vid1_intent_read "$file") || return 1
+    if [ "$old" = none ]; then
+        case "$direction:$state" in install:stock|remove:primary) ;; *) return 1;; esac
+    else
+        set -- $old
+        [ "$#" -eq 5 ] && [ "$1" = "$v" ] && [ "$2" = "$direction" ] &&
+            [ "$4" = "$digest" ] && [ "$5" = "$boot" ] || return 1
+        if [ "$3" != "$state" ]; then
+            step=$(gf_vid1_next "$direction" "$3") || return 1
+            next=${step%% *}
+            [ "$next" = "$state" ] || return 1
+        fi
+    fi
+    tmp=$(mktemp "$file.tmp.XXXXXX") || return 1
+    trap 'rm -f "$tmp"' EXIT
+    trap 'exit 1' HUP INT TERM
+    printf '%s %s %s %s %s\n' "$v" "$direction" "$state" "$digest" "$boot" > "$tmp" &&
+        sync && mv "$tmp" "$file" && sync &&
+        [ "$(gf_vid1_intent_read "$file")" = "$v $direction $state $digest $boot" ]
+)
+gf_vid1_intent_finish() {
+    local file="$1" v="$2" direction="$3" state="$4" digest="$5" boot="$6"
+    case "$direction:$state" in install:primary|remove:stock) ;; *) return 1;; esac
+    [ "$(gf_vid1_intent_read "$file")" = "$v $direction $state $digest $boot" ] || return 1
+    # Caller still owns the exclusive maintenance lock and has freshly
+    # verified the terminal physical state before clearing the intent.
+    rm -f "$file" && sync && [ "$(gf_vid1_intent_read "$file")" = none ]
+}

@@ -4,7 +4,7 @@
 gf_commission_paths() {
     local data="$1" lib="$2" root="$3" name
     printf '%s\n' "$data/board.conf" "$data/platform.conf" "$data/../managed-switch/config"
-    for name in board-adapter qualified-platform board-qualification rtl-readback rtl-readback.awk rtl-getter-probe rtl-full-diagnostic rtl-vlan-batch.awk rtl-snapshot.awk rtl-getter.awk rtl-log-delta.awk control-profile.sh control-contract.sh health-auth.sh core.sh layout.sh rtl8367s.sh transition.sh vendor-guard.sh platform-l3.sh primary-probe.sh process-lock.sh transaction-profile.sh offload-policy.sh offload-boot.sh wan-led-bridge.sh led-shim/ledcli managed-profile.sh commission-profile.sh; do
+    for name in board-adapter qualified-platform board-qualification rtl-readback rtl-readback.awk rtl-getter-probe rtl-full-diagnostic rtl-vlan-batch.awk rtl-snapshot.awk rtl-getter.awk rtl-log-delta.awk control-profile.sh control-contract.sh health-auth.sh core.sh layout.sh rtl8367s.sh vid1-transition.sh transition.sh vendor-guard.sh platform-l3.sh primary-probe.sh process-lock.sh transaction-profile.sh offload-policy.sh offload-boot.sh wan-led-bridge.sh led-shim/ledcli managed-profile.sh commission-profile.sh; do
         printf '%s\n' "$lib/$name"
     done
     for name in etc/partition_config/soft-version etc/managed-switch-build \

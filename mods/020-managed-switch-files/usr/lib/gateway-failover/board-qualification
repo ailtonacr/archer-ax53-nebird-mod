@@ -179,6 +179,7 @@ health() {
 }
 preflight() {
     local cmd
+    [ ! -e "$DATA/vid1.pending" ] && [ ! -L "$DATA/vid1.pending" ] || return 1
     [ "$(id -u)" = 0 ] || return 1
     firmware_matches && gf_managed_profile_matches "${GF_DATA_ROOT:-/tp_data}/managed-switch/config" || return 1
     for cmd in ip iptables sysctl sha256sum awk ls timeout wget tr flock mktemp wc cat; do command -v "$cmd" >/dev/null || return 1; done
@@ -236,6 +237,7 @@ control_boot_layout() {
 }
 control_maintenance_gate() {
     local run="${GF_RUN_ROOT:-/var/run}" mode intent
+    [ ! -e "$DATA/vid1.pending" ] && [ ! -L "$DATA/vid1.pending" ] || return 1
     gf_lock_owned_by_ancestor "$run/ax53-network.lock" || return 1
     [ -f "$run/gateway-failover.arm.pending" ] && [ ! -L "$run/gateway-failover.arm.pending" ] || return 1
     mode=$(sed -n 's/^mode=//p' "$DATA/config") || return 1

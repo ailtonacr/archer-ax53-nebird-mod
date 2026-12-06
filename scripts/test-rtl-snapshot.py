@@ -72,6 +72,35 @@ class Snapshot(unittest.TestCase):
                 self.assertNotEqual(r.returncode, 0)
                 self.assertEqual(r.stdout, "")
 
+    def test_exact_raw_state_classifier(self):
+        stock = snapshot("stock").replace("port\t16\t2\t0\t1", "port\t16\t1\t0\t1")
+        cleared = stock.replace("1\t3001f\t3001f\n", "1\t0\t0\n")
+        tagged = cleared.replace("port\t1\t2\t0\t0", "port\t1\t2\t0\t1").replace("accept\t4096", "accept\t4100")
+        primary = tagged.replace("\n99\t0\t0\n", "\n99\t10002\t0\n")
+        wan_fenced = primary.replace("4094\t3\t1", "4094\t1\t1")
+        lan_fenced = wan_fenced.replace("2\t1001e\t1c", "2\t1001c\t1c")
+        fenced = lan_fenced.replace("port\t1\t2\t0\t1", "port\t1\t99\t0\t1")
+        fallback = fenced.replace("4094\t1\t1", "4094\t10001\t1")
+        wan_test = fenced.replace("4094\t1\t1", "4094\t3\t1")
+        wan_test_pvid = wan_test.replace("port\t1\t99\t0\t1", "port\t1\t2\t0\t1")
+        def classify(raw, control=99):
+            return run("-v","classify=1","-v",f"control={control}","-f",PARSER,data=raw)
+        for mode,raw in zip(("stock","vid1-cleared","vid1-tagged","primary","wan-fenced","lan-fenced","fenced","fallback","wan-test","wan-test-pvid"),(stock,cleared,tagged,primary,wan_fenced,lan_fenced,fenced,fallback,wan_test,wan_test_pvid)):
+            with self.subTest(mode=mode):
+                r=classify(raw)
+                self.assertEqual((r.returncode,r.stdout),(0,mode+"\n"),r.stderr)
+        for bad in (primary.replace("port\t16\t1\t0\t1","port\t16\t1\t1\t1"),
+                    primary.replace("ingress\t223","ingress\t479"),
+                    primary.replace("accept\t4100","accept\t5124"),
+                    primary.replace("\n100\t0\t0\n","\n100\t1\t1\n"),
+                    primary.replace("port\t16\t1\t0\t1","port\t16\t2\t0\t1"),
+                    primary[:-20]):
+            r=classify(bad)
+            self.assertNotEqual(r.returncode,0)
+            self.assertEqual(r.stdout,"")
+        for vid in (1,2,3,4,5,4094):
+            self.assertNotEqual(classify(primary,vid).returncode,0)
+
     def test_correlated_accept_register_response(self):
         with tempfile.TemporaryDirectory() as tmp:
             before, after = Path(tmp)/"before", Path(tmp)/"after"

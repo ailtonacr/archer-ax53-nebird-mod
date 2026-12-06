@@ -16,7 +16,7 @@ ax53_vendor_allowed
 printf 'mode=disabled\n' > "$d/config"
 printf 'enabled=0\n' > "$m"
 ax53_vendor_allowed
-for f in "$d/control.profile" "$d/control.pending" "$d/config" "$m"; do
+for f in "$d/control.profile" "$d/control.pending" "$d/vid1.pending" "$d/config" "$m"; do
     if [ -f "$f" ]; then mv "$f" "$f.saved"; fi
     ln -s "$tmp/missing" "$f"
     if [ "$f" = "$d/control.profile" ]; then
@@ -27,6 +27,9 @@ for f in "$d/control.profile" "$d/control.pending" "$d/config" "$m"; do
     rm "$f"
     if [ -f "$f.saved" ]; then mv "$f.saved" "$f"; fi
 done
+printf '%s\n' 'unresolved migration' > "$d/vid1.pending"
+if ax53_vendor_allowed || ax53_vendor_vlan_allowed; then exit 1; fi
+rm "$d/vid1.pending"
 printf 'enabled=0\nenabled=1\n' > "$m"
 if ax53_vendor_allowed; then exit 1; fi
 printf 'enabled=1\n' > "$m"
