@@ -12,7 +12,7 @@ Este runbook consolida o fechamento operacional dos **16 gates A/B abertos** (`A
 | --- | --- | --- |
 | Executável offline agora | **0** | Nenhuma pendência de código ou teste offline restante (`make test` RC0 em `ax53-recovery-toolchain:562548a`, log `ax53-final-sw-validation.l3Q6IV/test.log`). |
 | Dependência externa bloqueada | `A14` | Binário ELF ARMv7 estático oficial do GNU `timeout` (coreutils 9.1, SHA256 da fonte `61a1f410d78ba7e7f37a5a4f50e6d1320aca33375484a3255eddf17a38580423`), relatório `armv7l` e recibo JSON. `arm-linux-gnueabi-gcc` e `qemu-arm` estão ausentes no host e na toolchain Docker; cross-build prévio foi bloqueado e não deve ser contornado. |
-| Confirmação do operador | `A18` | Reservas WAN/pool e DNS confirmados pelo operador; falta WAN primária e verificar colisões no Proxmox/OpenWrt. Perfil já validado offline sem conflito via `gf_l3_load` e `gf_control_load`. |
+| Confirmação do operador | `A18` | Reservas WAN/pool e DNS confirmados pelo operador; WAN primária observada .21 via DHCP; falta verificar colisões no Proxmox/OpenWrt. Perfil já validado offline sem conflito via `gf_l3_load` e `gf_control_load`. |
 | Validação ARM / emulação | `A13`, `A15`, `A28` | Contratos `vconfig`/`arping`/`timeout` e HMAC/peer no ARM (`A13`/`A15`); anexar recibo ARM validado e `coreutils-9.1.tar.xz` ao `prepare-final-build.py` (`A28`). |
 | Validação física em bancada | `A07`, `A10`–`A12`, `A17`, `B03`, `B04` | Estação de recovery independente (`B03`), bancada pré-build (`B04`), mapa Linux e `accept-frame`, invariância de VIDs omitidos, isolamento VLAN1, inventário de escritores binários/descendentes, provas independentes pré-build; runtime integrado da imagem em D01–D06. |
 | Fechamento e documentação | `B01`, `B02`, `B05` | Consolidação das provas pré-build restantes; não confundir com os critérios on-target transferidos. |
@@ -120,9 +120,9 @@ firmware_sha256=<SHA256_SOFT_VERSION_DA_IMAGEM_C01>
 
 ### Confirmações A18 — estado atualizado
 (Nota: `VID 99` + `192.168.250.0/30` já aprovados pelo operador; artefatos prontos em `~/projects/router_turbo/ax53-vlan99-staging-kit/`.)
-DECISÃO do operador (2026-12-06): aprovou reorganização A16 e A19–A26 para D01–D06 exclusivamente no escopo on-target dependente da imagem; confirmou reserva/exclusão WAN 192.168.0.250 sem conflito, ausência de estáticos no pool 172.24.0.60–89 e DNS 1.1.1.1/8.8.8.8 sem alias legado. VLAN99 e controle 192.168.250.0/30 já aprovados. WAN primária ainda não confirmada (.3 ou .21); verificar também colisões no Proxmox/OpenWrt antes de ativar. Não implica autorização de implantação.
+DECISÃO do operador (2026-12-06): aprovou reorganização A16 e A19–A26 para D01–D06 exclusivamente no escopo on-target dependente da imagem; confirmou reserva/exclusão WAN 192.168.0.250 sem conflito, ausência de estáticos no pool 172.24.0.60–89 e DNS 1.1.1.1/8.8.8.8 sem alias legado. VLAN99 e controle 192.168.250.0/30 já aprovados. WAN primária observada em captura LuCI de 06/12/2026 20:43: eth0 DHCP 192.168.0.21/24 via 192.168.0.1 (lease dinâmico, não IP fixo); verificar também colisões no Proxmox/OpenWrt antes de ativar. Não implica autorização de implantação.
 
-Pendentes: confirmar WAN primária vigente por evidência confiável, verificar ausência de colisões no Proxmox/OpenWrt. Manter configuração candidata sem ativação. [Reorganização aprovada](CHECKLIST-REORG-PROPOSAL.md).
+WAN primária confirmada na captura LuCI (eth0 DHCP 192.168.0.21/24 via 192.168.0.1); pendente verificar ausência de colisões no Proxmox/OpenWrt. Manter configuração candidata sem ativação. [Reorganização aprovada](CHECKLIST-REORG-PROPOSAL.md).
 
 ---
 

@@ -558,6 +558,6 @@ Consolidated offline evidence: `make test` over clean `git archive HEAD` inside 
 
 ## Decisão de fechamento pré-build — 2026-12-06
 
-DECISÃO do operador (2026-12-06): aprovou reorganização A16 e A19–A26 para D01–D06 exclusivamente no escopo on-target dependente da imagem; confirmou reserva/exclusão WAN 192.168.0.250 sem conflito, ausência de estáticos no pool 172.24.0.60–89 e DNS 1.1.1.1/8.8.8.8 sem alias legado. VLAN99 e controle 192.168.250.0/30 já aprovados. WAN primária ainda não confirmada (.3 ou .21); verificar também colisões no Proxmox/OpenWrt antes de ativar. Não implica autorização de implantação.
+DECISÃO do operador (2026-12-06): aprovou reorganização A16 e A19–A26 para D01–D06 exclusivamente no escopo on-target dependente da imagem; confirmou reserva/exclusão WAN 192.168.0.250 sem conflito, ausência de estáticos no pool 172.24.0.60–89 e DNS 1.1.1.1/8.8.8.8 sem alias legado. VLAN99 e controle 192.168.250.0/30 já aprovados. WAN primária observada em captura LuCI de 06/12/2026 20:43: eth0 DHCP 192.168.0.21/24 via 192.168.0.1 (lease dinâmico, não IP fixo); verificar também colisões no Proxmox/OpenWrt antes de ativar. Não implica autorização de implantação.
 
 Aplicada a reorganização aprovada no tracker: A16 e A19–A26 concluídos no escopo pré-build. D01–D06 recebem todos os critérios integrados on-target, D07 bloqueia produção. 16 gates A/B abertos: A07, A10–A15, A17–A18, A28, B01–B06. A14 bloqueado; B03/B04 aguardam bancada/recovery. Nenhum build/flash nem alteração de rede.
