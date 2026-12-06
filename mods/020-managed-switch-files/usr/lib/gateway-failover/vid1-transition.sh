@@ -98,6 +98,35 @@ gf_vid1_intent_record() (
         sync && mv "$tmp" "$file" && sync &&
         [ "$(gf_vid1_intent_read "$file")" = "$v $direction $state $digest $boot" ]
 )
+# Explicit cross-boot resume for a reset-recovery transaction only. Caller
+# must hold the ownership gate and have freshly classified the complete
+# reset-recovery inventory; this helper itself proves only a contiguous
+# journal step and changes the boot binding, never the ASIC.
+gf_vid1_intent_rebind_boot() (
+    umask 077
+    local file="$1" v="$2" direction="$3" observed="$4" digest="$5" boot="$6"
+    local old step next oldboot tmp
+    gf_vid1_context_valid "$v" "$direction" "$observed" "$digest" "$boot" || return 1
+    [ "$direction" = install ] || return 1
+    old=$(gf_vid1_intent_read "$file") || return 1
+    [ "$old" != none ] || return 1
+    set -- $old
+    [ "$#" -eq 5 ] && [ "$1" = "$v" ] && [ "$2" = "$direction" ] &&
+        [ "$4" = "$digest" ] || return 1
+    oldboot=$5
+    [ "$oldboot" != "$boot" ] || return 1
+    if [ "$3" != "$observed" ]; then
+        step=$(gf_vid1_next "$direction" "$3") || return 1
+        next=${step%% *}
+        [ "$next" = "$observed" ] || return 1
+    fi
+    tmp=$(mktemp "$file.tmp.XXXXXX") || return 1
+    trap 'rm -f "$tmp"' EXIT
+    trap 'exit 1' HUP INT TERM
+    printf '%s %s %s %s %s\n' "$v" "$direction" "$observed" "$digest" "$boot" > "$tmp" &&
+        sync && mv "$tmp" "$file" && sync &&
+        [ "$(gf_vid1_intent_read "$file")" = "$v $direction $observed $digest $boot" ]
+)
 gf_vid1_intent_finish() {
     local file="$1" v="$2" direction="$3" state="$4" digest="$5" boot="$6"
     case "$direction:$state" in install:primary|remove:stock) ;; *) return 1;; esac

@@ -60,15 +60,19 @@ native_services = {
     "dhcp6s": ("start", "stop"),
     "qca-nss-ecm": ("start", "stop"),
     "shortcut-fe": ("start", "stop"),
+    # This service sources core.sh -> core_phy.sh and directly programs
+    # accept-frame type, port parameters and link state during boot/restart.
+    "phyport": ("start", "stop", "restart", "reload"),
 }
 offload_source = '. /usr/lib/gateway-failover/offload-boot.sh'
 offload_gate = offload_source + ' && gf_offload_stock_allowed'
 offload_start_guard = 'if ! { ' + offload_gate + '; }; then return 0; fi # AX53_OFFLOAD_BOOT_POLICY'
 for service, methods in native_services.items():
+    service_guard = vlan_guard if service == "phyport" else guard
     patch("etc/init.d/" + service, [
         ("\n" + name + "() {\n", "\n" + name + "() {\n    " + marker + "\n    " +
          (offload_start_guard + "\n    " if name == "start" and service in ("qca-nss-ecm", "shortcut-fe") else "") +
-         source + "\n    " + guard + "\n")
+         source + "\n    " + service_guard + "\n")
         for name in methods
     ])
 # Exactly the stock autoload list and service helper paths observed in the
@@ -97,6 +101,22 @@ for hook in ("20-firewall", "20-nat", "01-ipv6", "03-lanv6", "08-switch_lut", "9
 patch("etc/hotplug.d/iface/99-set_vlanid", [
     ("/sbin/wifi vlan &", "ax53_vendor_callback vlan /sbin/wifi vlan || exit 1 # AX53_SYNC_MANAGED_WIFI")
 ])
+# Direct stock helpers write RTL8367S port/PVID-related state outside the
+# guarded switch init service. Guard their own entrypoints as well, so an
+# already-running UI/hotplug invocation is leased and a new one is refused
+# during owned transitions or an explicit writer freeze.
+for path in (
+    "sbin/giga_lite",
+    "sbin/jumbo_frame",
+    "sbin/switch_link_up",
+    "sbin/switch_link_down",
+    "sbin/portset",
+    "usr/sbin/port_flow_control",
+):
+    patch(path, [
+        ("#!/bin/sh\n", "#!/bin/sh\n" + marker + "\n" + source +
+         '\nax53_vendor_vlan_allowed || { logger -t ax53-switch "direct RTL8367S helper blocked"; exit 1; }\n')
+    ])
 for path, anchor in (
     ("etc/hotplug.d/iface/20-firewall", 'fw_configure_interface "$INTERFACE" add "$DEVICE" &'),
     ("etc/hotplug.d/iface/20-nat", 'nat_event network "$INTERFACE" ifup "$DEVICE" &'),

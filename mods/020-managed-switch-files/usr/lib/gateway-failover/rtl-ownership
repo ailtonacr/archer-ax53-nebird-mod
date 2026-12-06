@@ -1,0 +1,195 @@
+#!/bin/sh
+# Live admission/quiescence checks for scoped ASIC reads.
+#
+# This is not a security boundary against root or an unknown binary writer.
+# It composes the existing network lock, durable transition intent, managed
+# profile, stock writer guards/leases, boot identity and the driver's native
+# switch-set flock. No persistent "ownership" token is written or trusted.
+set -eu
+export LC_ALL=C
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+umask 077
+
+LIB="${GF_LIB_ROOT:-/usr/lib/gateway-failover}"
+DATA="${GF_DATA_ROOT:-/tp_data}/gateway-failover"
+RUN="${GF_RUN_ROOT:-/var/run}"
+COLLECTOR="$LIB/rtl-full-diagnostic"
+VLAN_PARSER="$LIB/rtl-vlan-batch.awk"
+PORT_PARSER=/usr/lib/managed-switch/rtl-log.awk
+SNAPSHOT_PARSER="$LIB/rtl-snapshot.awk"
+NATIVE_LOCK="$RUN/switch-set.lock"
+ARM="$RUN/gateway-failover.arm.pending"
+NET_LOCK="$RUN/ax53-network.lock"
+
+. "$LIB/process-lock.sh"
+. "$LIB/vendor-guard.sh"
+. "$LIB/control-profile.sh"
+. "$LIB/managed-profile.sh"
+. "$LIB/transaction-profile.sh"
+. "$LIB/vid1-transition.sh"
+
+fail() { echo "rtl-ownership: $*" >&2; exit 1; }
+
+valid_vid() {
+    case "$1" in ''|0*|*[!0-9]*) return 1;; esac
+    [ "${#1}" -le 4 ] && [ "$1" -ge 6 ] && [ "$1" -le 4093 ]
+}
+
+profile_fingerprint() {
+    local board managed platform
+    board=$(gf_txn_hash "$DATA/board.conf") || return 1
+    managed=$(gf_txn_hash "${GF_DATA_ROOT:-/tp_data}/managed-switch/config") || return 1
+    platform=$(gf_txn_hash "$DATA/platform.conf") || return 1
+    printf '%s\n%s\n%s\n' "$board" "$managed" "$platform"
+}
+
+freeze_valid() {
+    local lock_owner arm_owner
+    [ -f "$ARM" ] && [ ! -L "$ARM" ] || return 1
+    [ "$(gf_owner_state "$ARM")" = live ] || return 1
+    lock_owner=$(cat "$NET_LOCK/owner") || return 1
+    arm_owner=$(cat "$ARM") || return 1
+    [ "$arm_owner" = "$lock_owner" ] &&
+        [ "$(gf_proc_start "${arm_owner%% *}")" = "${arm_owner#* }" ]
+}
+
+mode_read() {
+    local value
+    [ -f "$DATA/config" ] && [ ! -L "$DATA/config" ] || return 1
+    value=$(awk -F= '
+        /^#/ || /^$/ {next}
+        NF!=2 || $1!="mode" || seen++ {bad=1}
+        END{if(bad||seen!=1||$2!~/^(disabled|observe|lab|auto)$/)exit 1;print $2}
+    ' "$DATA/config") || return 1
+    printf '%s\n' "$value"
+}
+
+context_valid() {
+    local control="$1" mode journal
+    gf_lock_owned_by_ancestor "$NET_LOCK" || return 1
+    [ -f "$NATIVE_LOCK" ] && [ ! -L "$NATIVE_LOCK" ] || return 1
+    gf_control_load "$DATA/board.conf" || return 1
+    [ "$GF_CONTROL_VID" = "$control" ] || return 1
+    gf_managed_profile_matches "${GF_DATA_ROOT:-/tp_data}/managed-switch/config" || return 1
+    mode=$(mode_read) || return 1
+    journal=$(gf_journal_read "$DATA/journal") || return 1
+    if [ -e "$ARM" ] || [ -L "$ARM" ]; then
+        freeze_valid || return 1
+    fi
+    case "$mode:$journal" in
+        lab:stable:NORMAL|lab:stable:FAILOVER|lab:pending:takeover|lab:pending:return|\
+        auto:stable:NORMAL|auto:stable:FAILOVER|auto:pending:takeover|auto:pending:return)
+            ;;
+        disabled:none|disabled:stable:NORMAL|observe:none|observe:stable:NORMAL)
+            freeze_valid || return 1;;
+        *) return 1;;
+    esac
+    # Every known synchronous guarded writer owns a live PID/start lease.
+    # The frozen maintenance path or owned lab/auto policy prevents new ones.
+    ax53_vendor_quiescent || return 1
+}
+
+run_scoped_read() {
+    local control="$1" collector="$2" arg before_boot after_boot before_profile after_profile rc
+    shift 2
+    valid_vid "$control" || return 1
+    [ "$collector" = "$COLLECTOR" ] || return 1
+    [ "$#" -eq 7 ] || return 1
+    [ "$1" = --scoped-observation ] &&
+        [ "$2" = "$VLAN_PARSER" ] &&
+        [ "$3" = --operational-layout ] &&
+        [ "$4" = "$PORT_PARSER" ] &&
+        [ "$5" = "$SNAPSHOT_PARSER" ] &&
+        [ "$6" = 7 ] && [ "$7" = "$control" ] || return 1
+    [ -x "$COLLECTOR" ] && [ -f "$VLAN_PARSER" ] &&
+        [ -f "$SNAPSHOT_PARSER" ] || return 1
+
+    context_valid "$control" || return 1
+    before_boot=$(gf_boot_id_current) || return 1
+    before_profile=$(profile_fingerprint) || return 1
+    tmp=$(mktemp /tmp/ax53-rtl-owned.XXXXXX) || return 1
+    trap 'rm -f "$tmp"' EXIT
+    trap 'exit 1' HUP INT TERM
+    rc=0
+    "$collector" "$@" > "$tmp" || rc=$?
+    [ "$rc" -eq 0 ] || return "$rc"
+    context_valid "$control" || return 1
+    after_boot=$(gf_boot_id_current) || return 1
+    after_profile=$(profile_fingerprint) || return 1
+    [ "$before_boot" = "$after_boot" ] &&
+        [ "$before_profile" = "$after_profile" ] || return 1
+    cat "$tmp"
+}
+
+case "${1:-}" in
+    assert-transition)
+        [ "$#" -eq 2 ] || fail "control VID required"
+        control=$2
+        valid_vid "$control" || fail "invalid control VID"
+        context_valid "$control" || fail "writer ownership context unavailable"
+        mode=$(mode_read) || fail "gateway policy unavailable"
+        journal=$(gf_journal_read "$DATA/journal") || fail "transition journal invalid"
+        if [ "$journal" = pending:takeover ] || [ "$journal" = pending:return ]; then
+            case "$mode" in lab|auto) ;; *) fail "owned transition mode required";; esac
+            gf_transaction_matches "$DATA" || fail "sealed transition profile changed"
+        else
+            case "$mode:$journal" in
+                disabled:none|disabled:stable:NORMAL|observe:none|observe:stable:NORMAL|\
+                lab:stable:NORMAL|auto:stable:NORMAL) ;;
+                *) fail "unjournaled ASIC mutation refused";;
+            esac
+            intent=$(gf_vid1_intent_read "$DATA/vid1.pending") || fail "VID1 intent invalid"
+            [ "$intent" != none ] || fail "durable VID1 intent required"
+            set -- $intent
+            [ "$#" -eq 5 ] && [ "$1" = "$control" ] || fail "VID1 intent/control mismatch"
+            digest=$(gf_vid1_profile_digest "$DATA") || fail "VID1 profile unavailable"
+            [ "$4" = "$digest" ] || fail "VID1 profile changed"
+            boot=$(gf_boot_id_current) || fail "boot identity unavailable"
+            [ "$5" = "$boot" ] || fail "VID1 intent belongs to another boot"
+        fi
+        gf_boot_id_current >/dev/null || fail "boot identity unavailable"
+        ax53_vendor_quiescent || fail "stock writer lease appeared"
+        ;;
+    with-readback)
+        [ "$#" -ge 2 ] || fail "control VID and fixed collector invocation required"
+        control=$2
+        shift 2
+        run_scoped_read "$control" "$@" || fail "exclusive scoped acquisition rejected"
+        ;;
+    audit-reset-state)
+        [ "$#" -eq 2 ] || fail "control VID required"
+        control=$2
+        valid_vid "$control" || fail "invalid control VID"
+        context_valid "$control" || fail "live ownership context unavailable"
+        gf_transaction_matches "$DATA" &&
+            gf_boot_id_changed "$DATA/transaction.boot" || fail "no sealed prior-boot fallback"
+        [ -x "$COLLECTOR" ] && [ -f "$VLAN_PARSER" ] &&
+            [ -f "$SNAPSHOT_PARSER" ] || fail "full audit inputs unavailable"
+        before_boot=$(gf_boot_id_current) || fail "boot identity unavailable"
+        before_profile=$(profile_fingerprint) || fail "profile fingerprint unavailable"
+        tmp=$(mktemp /tmp/ax53-rtl-audit.XXXXXX) || fail "cannot stage audit"
+        trap 'rm -f "$tmp"' EXIT
+        trap 'exit 1' HUP INT TERM
+        "$COLLECTOR" --confirmed-local-lab "$VLAN_PARSER" --full-layout \
+            "$PORT_PARSER" "$SNAPSHOT_PARSER" 300 > "$tmp" ||
+            fail "complete reset-state audit failed"
+        state=$(awk -v classify=1 -v control="$control" -f "$SNAPSHOT_PARSER" "$tmp") ||
+            fail "full audit is incomplete or unrecognized"
+        case "$state" in
+            stock|vid1-cleared|vid1-tagged|primary|wan-fenced|lan-fenced|fenced|fallback)
+                ;;
+            *) fail "audit classified a state outside the reset-recovery plan: $state";;
+        esac
+        context_valid "$control" || fail "ownership changed during full audit"
+        after_boot=$(gf_boot_id_current) || fail "boot identity unavailable after audit"
+        after_profile=$(profile_fingerprint) || fail "profile fingerprint unavailable after audit"
+        [ "$before_boot" = "$after_boot" ] &&
+            [ "$before_profile" = "$after_profile" ] || fail "boot/profile changed during audit"
+        gf_transaction_matches "$DATA" &&
+            gf_boot_id_changed "$DATA/transaction.boot" || fail "prior-boot snapshot changed during audit"
+        printf '%s\n' "$state"
+        ;;
+    *)
+        fail "usage: rtl-ownership assert-transition CONTROL_VID | with-readback CONTROL_VID FIXED_SCOPED_COLLECTOR_ARGS | audit-reset-state CONTROL_VID"
+        ;;
+esac

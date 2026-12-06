@@ -107,6 +107,16 @@ auto_allowed() {
     token=$(commission_token) || return 1
     [ "$(gf_commission_receipt_read "$RECEIPT")" = "$token" ]
 }
+auto_reset_allowed() {
+    # The normal board-adapter preflight intentionally rejects a lost ASIC
+    # layout. During this explicit recovery, validate the same runtime digest
+    # directly, while the network lock and writer freeze are held.
+    local token
+    [ -r "$RECEIPT" ] && [ -r "$LAB_RECEIPT" ] || return 1
+    token=$(gf_commission_digest "$DATA/gateway-failover" "$LIB" "") || return 1
+    [ "$(gf_commission_receipt_read "$RECEIPT")" = "$token" ] &&
+        [ "$(gf_commission_receipt_read "$LAB_RECEIPT")" = "$token" ]
+}
 save_policy() {
     atomic "$CONF" "$(printf 'mode=%s\ninterval=%s\nfail_samples=%s\nrecovery_samples=%s\nauto_return=%s' "$mode" "$interval" "$fail_samples" "$recovery_samples" "$auto_return")"
     sync
@@ -630,7 +640,8 @@ case "${1:-}" in
         [ "$#" -eq 2 ] && [ "$2" = --confirmed-local-lab ] || die "independent local recovery access required"
         acquire; read_conf
         [ ! -e "$SWITCH_PENDING" ] && [ ! -L "$SWITCH_PENDING" ] || die "managed-switch transition pending"
-        gf_journal_stable "$JOURNAL" || die "boot repair requires a stable journal"
+        { gf_journal_stable "$JOURNAL" || gf_journal_is "$JOURNAL" pending:takeover; } ||
+            die "boot repair requires a stable failover journal"
         freeze_writers diagnostic
         # No gateway claim, ASIC mutation or primary reconnection. The board
         # independently verifies primary layout and exact resource ownership.
@@ -643,12 +654,32 @@ case "${1:-}" in
         acquire; read_conf
         case "$mode" in lab|auto) ;; *) die "owned policy required";; esac
         [ ! -e "$SWITCH_PENDING" ] && [ ! -L "$SWITCH_PENDING" ] || die "managed switch transition pending"
-        gf_journal_is "$JOURNAL" stable:FAILOVER || die "fallback journal required"
+        { gf_journal_is "$JOURNAL" stable:FAILOVER || gf_journal_is "$JOURNAL" pending:takeover; } ||
+            die "fallback journal required"
+        [ "$(gf_lock_state "$RUNNER")" = absent ] || die "stop the monitor before explicit fallback boot repair"
+        for pending_file in "$MONITOR_REQUEST" "$MONITOR_ACTIVE"; do
+            [ ! -e "$pending_file" ] && [ ! -L "$pending_file" ] ||
+                die "stop the monitor before explicit fallback boot repair"
+        done
+        if [ "$mode" = auto ]; then auto_reset_allowed || die "commissioning invalid"; fi
         freeze_writers diagnostic
-        adapter_ok || die "restore control link and qualify fallback layout first"
-        if [ "$mode" = auto ]; then auto_allowed || die "commissioning invalid"; fi
-        bounded_adapter 20 verify-fallback-boot || die "fallback boot prerequisites not met (including lease expiry)"
-        gf_journal_write "$JOURNAL" pending:takeover || die "cannot persist fallback repair intent"
+        if [ "$mode" = auto ]; then auto_reset_allowed || die "commissioning changed during writer freeze"; fi
+        if gf_journal_is "$JOURNAL" stable:FAILOVER && bounded_adapter 20 verify-fallback-boot; then
+            :
+        else
+            bounded_adapter 360 rebuild-fallback-reset ||
+                die "reset recovery requires an exact full stock/intermediate ASIC audit and independent recovery"
+        fi
+        if ! adapter_ok; then
+            # Remove only an explicitly owned interrupted control boot setup;
+            # unknown/foreign resources make cleanup fail without deletion.
+            bounded_adapter 90 cleanup-control-boot >/dev/null 2>&1 || :
+            bounded_adapter 90 restore-control-boot ||
+                die "fallback L2 is fenced but isolated control boot repair failed"
+        fi
+        if ! gf_journal_is "$JOURNAL" pending:takeover; then
+            gf_journal_write "$JOURNAL" pending:takeover || die "cannot persist fallback repair intent"
+        fi
         bounded_adapter 180 rebuild-fallback-l3 && bounded_adapter 25 verify-takeover ||
             die "fallback boot repair incomplete; pending journal retained"
         gf_journal_write "$JOURNAL" stable:FAILOVER || die "cannot persist verified fallback"

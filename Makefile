@@ -45,6 +45,8 @@ test-firmware:
 	bash scripts/test-commission-profile.sh
 	sh scripts/test-gateway-journal.sh
 	sh scripts/test-vendor-guard.sh
+	sh scripts/test-rtl-ownership.sh
+	sh scripts/test-fallback-reset-recovery.sh
 	sh scripts/test-offload-policy.sh
 	bash scripts/test-offload-boot.sh
 	bash scripts/test-wan-led-bridge.sh

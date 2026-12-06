@@ -251,14 +251,76 @@ control_boot_layout() {
     state=$(gf_journal_read "$DATA/journal") || return 1
     case "$state" in
         stable:NORMAL) layout_matches primary && echo primary;;
-        stable:FAILOVER)
+        stable:FAILOVER|pending:takeover)
             # Exact takeover profile + new kernel boot + known physical
-            # fencing are mandatory. Never restore through a stock reset.
+            # fencing are mandatory. Pending takeover is admitted only for
+            # explicit cold-boot repair after the L2 layout is rebuilt.
             gf_boot_id_changed "$DATA/transaction.boot" &&
                 gf_transaction_matches "$DATA" &&
                 layout_matches fallback && echo fallback;;
         *) return 1;;
     esac
+}
+# Recovery preflight for an ASIC that returned to stock/default state during
+# a new kernel boot. This gate verifies durable ownership, old/new boot
+# identity, expired DHCP leases, control/L3 absence, and writer quiescence.
+# The backend must still perform a fresh complete VLAN audit before setters.
+fallback_reset_gate() {
+    local run="${GF_RUN_ROOT:-/var/run}" mode freeze journal digest owner pending current elapsed token previous_boot
+    gf_lock_owned_by_ancestor "$run/ax53-network.lock" || return 1
+    [ "$(gf_lock_state "$run/gateway-failover.runner")" = absent ] || return 1
+    for pending in "$run/gateway-failover.monitor-request" "$run/gateway-failover.monitor-active"; do
+        [ ! -e "$pending" ] && [ ! -L "$pending" ] || return 1
+    done
+    [ -f "$run/gateway-failover.arm.pending" ] && [ ! -L "$run/gateway-failover.arm.pending" ] || return 1
+    freeze=$(cat "$run/gateway-failover.arm.pending") || return 1
+    [ "$freeze" = "$(cat "$run/ax53-network.lock/owner")" ] || return 1
+    mode=$(sed -n 's/^mode=//p' "$DATA/config") || return 1
+    case "$mode" in lab|auto) ;; *) return 1;; esac
+    if [ "$mode" = auto ]; then
+        token=$(gf_commission_digest "$DATA" "$LIB" "") || return 1
+        [ "$(gf_commission_receipt_read "$DATA/commissioned.digest")" = "$token" ] &&
+            [ "$(gf_commission_receipt_read "$DATA/lab-return.digest")" = "$token" ] || return 1
+    fi
+    journal=$(gf_journal_read "$DATA/journal") || return 1
+    case "$journal" in stable:FAILOVER|pending:takeover) ;; *) return 1;; esac
+    gf_transaction_matches "$DATA" && gf_boot_id_changed "$DATA/transaction.boot" || return 1
+    gf_control_load "$DATA/board.conf" && control_profile_matches || return 1
+    digest=$(gf_vid1_profile_digest "$DATA") || return 1
+    owner=$(gf_vid1_intent_read "$DATA/vid1.owner") || return 1
+    set -- $owner
+    [ "$#" -eq 5 ] && [ "$1" = "$GF_CONTROL_VID" ] &&
+        [ "$2" = install ] && [ "$3" = primary ] && [ "$4" = "$digest" ] || return 1
+    previous_boot=$(gf_boot_id_read "$DATA/transaction.boot") || return 1
+    current=$(gf_boot_id_current) || return 1
+    if [ "$5" != "$previous_boot" ] && [ "$5" = "$current" ]; then
+        [ "$journal" = pending:takeover ] || return 1
+    elif [ "$5" != "$previous_boot" ]; then
+        [ "$journal" = pending:takeover ] || return 1
+        case "$(cat "$DATA/transaction.step" 2>/dev/null)" in
+            'pending:takeover reset-vid1-start'|'pending:takeover reset-normalize-fence'|\
+            'pending:takeover reset-fence'|'pending:takeover reset-enable-local-wan') ;;
+            *) return 1;;
+        esac
+    else
+        [ "$5" = "$previous_boot" ] || return 1
+    fi
+    if [ "$5" = "$current" ]; then
+        [ "$journal" = pending:takeover ] || return 1
+    fi
+    pending=$(gf_vid1_intent_read "$DATA/vid1.pending") || return 1
+    if [ "$pending" != none ]; then
+        set -- $pending
+        [ "$#" -eq 5 ] && [ "$1" = "$GF_CONTROL_VID" ] &&
+            [ "$2" = install ] && [ "$4" = "$digest" ] || return 1
+        case "$3" in stock|vid1-cleared|vid1-tagged|primary) ;; *) return 1;; esac
+        if [ "$5" != "$current" ] && [ "$5" != "$previous_boot" ]; then
+            [ "$(cat "$DATA/transaction.step" 2>/dev/null)" = 'pending:takeover reset-vid1-start' ] || return 1
+        fi
+    fi
+    control_linux_absent && gf_l3_off && native_off && ax53_vendor_quiescent || return 1
+    elapsed=$(awk 'NR==1&&$1~/^[0-9]+\.[0-9]+$/{print int($1);ok=1}END{exit !ok}' /proc/uptime) || return 1
+    [ "$elapsed" -ge 360 ]
 }
 # Pre-control maintenance gate. Does not imply any layout is qualified;
 # the platform must obtain fresh exact ASIC readback separately.
@@ -323,6 +385,9 @@ control_maintenance_gate() {
             gf_vid1_owner_current "$DATA/vid1.owner" "$GF_CONTROL_VID" "$(gf_vid1_profile_digest "$DATA")" || return 1
             if [ "$1" = install ]; then layout_matches primary || return 1
             else layout_matches primary unarmed || return 1; fi;;
+        restore-fallback)
+            fallback_reset_gate &&
+                gf_journal_is "$DATA/journal" pending:takeover || return 1;;
         *) return 1;;
     esac
     firmware_matches && gf_managed_profile_matches "$DATA/../managed-switch/config" &&
@@ -432,6 +497,7 @@ recover_control_linux() {
 }
 case "${1:-}" in
     preflight) [ "$(control_intent)" = none ] && preflight;;
+    verify-fallback-reset) fallback_reset_gate;;
     control-plan) gf_control_manifest;;
     vid1-maintenance-gate) [ "$#" -eq 2 ] && vid1_maintenance_gate "$2";;
     prepare-ecm) prepare_ecm;;

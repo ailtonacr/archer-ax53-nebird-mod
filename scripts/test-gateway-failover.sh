@@ -71,6 +71,17 @@ cat > "$GF_LIB_ROOT/board-adapter" <<'EOF'
 #!/bin/sh
 case "$1" in
  preflight|takeover|verify-takeover|verify-return|verify-writers-quiescent|prepare-ecm|verify-offload-off|prepare-control-linux|remove-control-linux|recover-control-linux|restore-control-boot|cleanup-control-boot) exit 0;;
+ verify-fallback-boot) exit 1;;
+ rebuild-fallback-reset)
+     [ -e "$GF_DATA_ROOT/allow-fallback-reset-fixture" ] || exit 1
+     printf 'pending:takeover\n' > "$GF_DATA_ROOT/gateway-failover/journal"
+     printf 'reset\n' >> "$GF_DATA_ROOT/fallback-reset-order"
+     exit 0;;
+ rebuild-fallback-l3)
+     grep -qx reset "$GF_DATA_ROOT/fallback-reset-order" || exit 1
+     [ "$(cat "$GF_DATA_ROOT/gateway-failover/journal")" = pending:takeover ] || exit 1
+     printf 'l3\n' >> "$GF_DATA_ROOT/fallback-reset-order"
+     exit 0;;
  return) [ ! -f "$GF_DATA_ROOT/compensated-return" ] || exit 42; exit 0;;
  recover-isolated) [ ! -e "$GF_DATA_ROOT/recovery-fail" ] && : > "$GF_DATA_ROOT/isolated";;
  verify-isolated) [ -f "$GF_DATA_ROOT/isolated" ];;
@@ -121,6 +132,10 @@ if sh "$CLI" restore-fallback-boot; then exit 1; fi
 # A real adapter must verify boot ID, exact profile, fencing and lease wait.
 # This fake adapter has no verify-fallback-boot operation, so it refuses.
 if sh "$CLI" restore-fallback-boot --confirmed-local-lab; then exit 1; fi
+grep -qx stable:FAILOVER "$GF_DATA_ROOT/gateway-failover/journal"
+touch "$GF_DATA_ROOT/allow-fallback-reset-fixture"
+sh "$CLI" restore-fallback-boot --confirmed-local-lab
+[ "$(cat "$GF_DATA_ROOT/fallback-reset-order")" = "$(printf 'reset\nl3')" ]
 grep -qx stable:FAILOVER "$GF_DATA_ROOT/gateway-failover/journal"
 if sh "$CLI" set-disabled; then exit 1; fi
 echo healthy > "$GF_DATA_ROOT/probe"

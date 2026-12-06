@@ -15,7 +15,7 @@ case "${1:-}" in
     control-plan) platform control-plan; exit $?;;
     install-vid1|remove-vid1|restore-vid1-normal-boot) [ "$#" -eq 1 ] && platform "$1"; exit $?;;
     prepare-ecm|verify-offload-off) platform "$1"; exit $?;;
-    prepare-control-linux|remove-control-linux|recover-control-linux|restore-control-boot|cleanup-control-boot|verify-writers-quiescent) platform "$1"; exit $?;;
+    prepare-control-linux|remove-control-linux|recover-control-linux|restore-control-boot|cleanup-control-boot|verify-writers-quiescent|verify-fallback-boot|rebuild-fallback-reset) platform "$1"; exit $?;;
     plan)
         [ "$#" -eq 3 ] || exit 2
         gf_layout "$2" "$3"; exit $?;;

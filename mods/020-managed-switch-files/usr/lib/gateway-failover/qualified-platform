@@ -40,10 +40,12 @@ preflight() {
     "$QUAL" verify-control "$control" || return 1
 }
 rtl_write() (
-    local node="$1" native_lock="$RUN/switch-set.lock"
+    local node="$1" native_lock="$RUN/switch-set.lock" ownership_control
     shift
     case "$node" in vlan|port) ;; *) return 1;; esac
     gf_lock_owned_by_ancestor "$RUN/ax53-network.lock" || return 1
+    ownership_control=$("$QUAL" control-vid) || return 1
+    "$LIB/rtl-ownership" assert-transition "$ownership_control" || return 1
     [ -f "$native_lock" ] && [ ! -L "$native_lock" ] || return 1
     [ -e "$DRIVER/$node" ] && [ -w "$DRIVER/$node" ] || return 1
     exec 9<>"$native_lock"
@@ -87,22 +89,52 @@ vid1_write() {
     esac
 }
 vid1_maintenance() {
-    local migration_direction="$1" migration_vid migration_digest migration_boot state pending owner
-    case "$migration_direction" in install|remove|restore-normal) ;; *) return 1;; esac
+    local migration_direction="$1" migration_vid migration_digest migration_boot state pending owner record old_boot
+    case "$migration_direction" in install|remove|restore-normal|restore-fallback) ;; *) return 1;; esac
     migration_vid=$("$QUAL" control-vid) || return 1
     migration_digest=$(gf_vid1_profile_digest "$DATA") || return 1
     migration_boot=$(gf_boot_id_current) || return 1
     # A NORMAL cold-boot repair reuses install steps, but must not be
     # admitted by the ordinary disarmed gate or touch a fallback journal.
     local maintenance_operation="$migration_direction"
-    if [ "$migration_direction" = restore-normal ]; then migration_direction=install; fi
+    if [ "$migration_direction" = restore-normal ] || [ "$migration_direction" = restore-fallback ]; then
+        migration_direction=install
+    fi
     pending="$DATA/vid1.pending"; owner="$DATA/vid1.owner"
     # Verify ownership and readback before creating any journal.
     "$QUAL" vid1-maintenance-gate "$maintenance_operation" || return 1
     state=$(vid1_read "$migration_vid") || return 1
     if [ -e "$owner" ] || [ -L "$owner" ]; then
         gf_vid1_owner_matches "$owner" "$migration_vid" "$migration_digest" || return 1
-        if [ "$maintenance_operation" = restore-normal ]; then
+        if [ "$maintenance_operation" = restore-fallback ]; then
+            record=$(gf_vid1_intent_read "$owner") || return 1
+            set -- $record
+            [ "$#" -eq 5 ] || return 1
+            old_boot=$5
+            record=$(gf_vid1_intent_read "$pending") || return 1
+            if [ "$record" = none ]; then
+                case "$state" in
+                    primary|wan-fenced|lan-fenced|fenced|fallback)
+                        if [ "$old_boot" = "$migration_boot" ]; then
+                            gf_vid1_owner_current "$owner" "$migration_vid" "$migration_digest" &&
+                                vid1_gate "$migration_vid"
+                        else
+                            vid1_gate "$migration_vid" &&
+                                gf_vid1_rebind_owner "$pending" "$owner" "$migration_vid" "$migration_digest" "$migration_boot"
+                        fi
+                        return $?;;
+                    stock) ;;
+                    *) return 1;;
+                esac
+            else
+                set -- $record
+                if [ "$5" = "$migration_boot" ]; then
+                    gf_vid1_intent_record "$pending" "$migration_vid" install "$state" "$migration_digest" "$migration_boot" || return 1
+                else
+                    gf_vid1_intent_rebind_boot "$pending" "$migration_vid" install "$state" "$migration_digest" "$migration_boot" || return 1
+                fi
+            fi
+        elif [ "$maintenance_operation" = restore-normal ]; then
             [ "$(gf_vid1_intent_read "$owner")" != "$migration_vid install primary $migration_digest $migration_boot" ] || return 1
             if [ "$state" = primary ] && [ "$(gf_vid1_intent_read "$pending")" = none ]; then
                 vid1_gate "$migration_vid" && [ "$(vid1_read "$migration_vid")" = primary ] &&
@@ -116,6 +148,8 @@ vid1_maintenance() {
             return 1
         fi
     elif [ "$maintenance_operation" = restore-normal ]; then
+        return 1
+    elif [ "$maintenance_operation" = restore-fallback ]; then
         return 1
     elif [ "$migration_direction" = remove ]; then
         # Resume only a terminal removal interrupted after owner deletion.
@@ -171,6 +205,44 @@ fallback_boot_gate() {
     elapsed=$(awk 'NR==1&&$1~/^[0-9]+\.[0-9]+$/{print int($1);ok=1}END{exit !ok}' /proc/uptime) || return 1
     [ "$elapsed" -ge 360 ]
 }
+fallback_reset_rebuild() {
+    local state
+    gf_lock_owned_by_ancestor "$RUN/ax53-network.lock" || return 1
+    "$QUAL" verify-fallback-reset || return 1
+    # This complete two-pass table audit is explicit cold-boot recovery only;
+    # it is never used by preflight, the watchdog, or a normal transition.
+    state=$("$LIB/rtl-ownership" audit-reset-state "$GF_CONTROL_VID") || return 1
+    case "$state" in stock|vid1-cleared|vid1-tagged|primary|wan-fenced|lan-fenced|fenced|fallback) ;; *) return 1;; esac
+    if ! gf_journal_is "$DATA/journal" pending:takeover; then
+        gf_journal_is "$DATA/journal" stable:FAILOVER || return 1
+        gf_journal_write "$DATA/journal" pending:takeover || return 1
+    fi
+    case "$state" in
+        stock|vid1-cleared|vid1-tagged|primary|wan-fenced|lan-fenced|fenced|fallback)
+            case "$state" in
+                stock|vid1-cleared|vid1-tagged) record_step reset-vid1-start || return 1;;
+            esac
+            vid1_maintenance restore-fallback || return 1;;
+        *) return 1;;
+    esac
+    case "$state" in
+        stock|vid1-cleared|vid1-tagged) state=primary;;
+        wan-fenced|lan-fenced)
+            record_step reset-normalize-fence || return 1
+            rtl_normalize_fence "$GF_CONTROL_VID" || return 1
+            state=fenced;;
+    esac
+    if [ "$state" = primary ]; then
+        record_step reset-fence || return 1
+        rtl_fence "$GF_CONTROL_VID" || return 1
+        state=fenced
+    fi
+    if [ "$state" = fenced ]; then
+        record_step reset-enable-local-wan || return 1
+        rtl_enable_local_wan "$GF_CONTROL_VID" || return 1
+    fi
+    rtl_verify fallback "$GF_CONTROL_VID"
+}
 require_recovery() {
     journal_pending && profile_matches &&
         (rtl_verify fenced "$control" || rtl_verify fallback "$control") &&
@@ -180,6 +252,9 @@ require_recovery() {
 }
 case "${1:-}" in
     control-plan) "$QUAL" control-plan; exit $?;;
+    verify-fallback-boot) fallback_boot_gate stable:FAILOVER; exit $?;;
+    verify-fallback-reset) "$QUAL" verify-fallback-reset; exit $?;;
+    rebuild-fallback-reset) fallback_reset_rebuild; exit $?;;
     install-vid1) vid1_maintenance install; exit $?;;
     remove-vid1) vid1_maintenance remove; exit $?;;
     restore-vid1-normal-boot) vid1_maintenance restore-normal; exit $?;;
@@ -196,7 +271,6 @@ case "${1:-}" in
 esac
 preflight || fail "unqualified board"
 case "$1" in
-    verify-fallback-boot) fallback_boot_gate stable:FAILOVER;;
     rebuild-fallback-l3)
         fallback_boot_gate pending:takeover &&
             record_step rebuild-fallback-l3 &&

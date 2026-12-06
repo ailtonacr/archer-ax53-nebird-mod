@@ -94,6 +94,17 @@ reject gf_vid1_owner_current "$tmp/owner" 99 "$digest"
 gf_boot_id_current() { printf '%s\n' "$boot"; }
 reject gf_vid1_owner_matches "$tmp/owner" 100 "$digest"
 reject gf_vid1_owner_matches "$tmp/owner" 99 "$(printf '%064d' 2)"
+# Explicit cross-boot resume accepts only the recorded state or its exact
+# next state, and rebinds the journal to the current kernel boot.
+new_boot=01234567-89ab-cdef-0123-456789abcdee
+gf_vid1_intent_record "$tmp/intent" 99 install stock "$digest" "$boot"
+gf_vid1_intent_rebind_boot "$tmp/intent" 99 install vid1-cleared "$digest" "$new_boot"
+[ "$(cat "$tmp/intent")" = "99 install vid1-cleared $digest $new_boot" ]
+rm -f "$tmp/intent"
+gf_vid1_intent_record "$tmp/intent" 99 install stock "$digest" "$boot"
+reject gf_vid1_intent_rebind_boot "$tmp/intent" 99 install primary "$digest" "$new_boot"
+reject gf_vid1_intent_rebind_boot "$tmp/intent" 100 install vid1-cleared "$digest" "$new_boot"
+rm -f "$tmp/intent"
 gf_vid1_intent_record "$tmp/intent" 99 remove primary "$digest" "$boot"
 gf_vid1_intent_record "$tmp/intent" 99 remove vid1-tagged "$digest" "$boot"
 gf_vid1_intent_record "$tmp/intent" 99 remove vid1-cleared "$digest" "$boot"
