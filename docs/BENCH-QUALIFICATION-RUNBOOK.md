@@ -1,0 +1,174 @@
+# AX53 — Runbook de Qualificação em Bancada, Recovery e Entrega Final
+
+Atualizado: 2026-12-06. Branch: `feat/managed-switch-router-on-a-stick` (`HEAD` de referência de código: `6c6a742e1d6e91a2eb811fe2ff1b3e646da4ae97`).
+
+Este runbook consolida o fechamento operacional dos **25 gates A/B abertos** (`A07, A10–A26, A28, B01–B06`), o procedimento autorizado para a dependência `timeout` ARM (`A14`), o perfil candidato final de rede (`A18`), o plano de recovery independente (`B03`), o agrupamento de testes em bancada (`B04`), o congelamento/build (`C01–C02`) e a homologação pós-build (`D01–D07`).
+
+---
+
+## 1. Classificação exata dos 25 gates A/B abertos
+
+| Categoria | Itens | O que falta exatamente |
+| --- | --- | --- |
+| Executável offline agora | **0** | Nenhuma pendência de código ou teste offline restante (`make test` RC0 em `ax53-recovery-toolchain:562548a`, log `ax53-final-sw-validation.l3Q6IV/test.log`). |
+| Dependência externa bloqueada | `A14` | Binário ELF ARMv7 estático oficial do GNU `timeout` (coreutils 9.1, SHA256 da fonte `61a1f410d78ba7e7f37a5a4f50e6d1320aca33375484a3255eddf17a38580423`), relatório `armv7l` e recibo JSON. `arm-linux-gnueabi-gcc` e `qemu-arm` estão ausentes no host e na toolchain Docker; cross-build prévio foi bloqueado e não deve ser contornado. |
+| Confirmação do operador | `A18` | 4 confirmações no modem/rede ativa (lista única na Seção 4). Perfil já validado offline sem conflito via `gf_l3_load` e `gf_control_load`. |
+| Validação ARM / emulação | `A13`, `A15`, `A28` | Contratos `vconfig`/`arping`/`timeout` e HMAC/peer no ARM (`A13`/`A15`); anexar recibo ARM validado e `coreutils-9.1.tar.xz` ao `prepare-final-build.py` (`A28`). |
+| Validação física em bancada | `A07`, `A10`–`A12`, `A16`–`A26`, `B03`, `B04` | Estação de recovery independente (`B03`), bancada pré-build (`B04`), mapa Linux e `accept-frame`, invariância de VIDs omitidos, isolamento VLAN1, inventário de escritores binários/descendentes, FIB/NAT/controle, fencing/L3/DHCP/IPv6, cold boot `software-only`, cold boot pós-reset, LED WAN e UI/CSRF no stock. |
+| Dependência de outra etapa | `B06`, (`C01`–`C02`, `D01`–`D07`) | `B06` (`check-build-gate.py`) libera `C01`/`C02` somente após todos os A/B serem `Concluído`; `D01`–`D07` exigem a imagem final gerada em `C01`–`C02`. |
+
+---
+
+## 2. Dependência circular identificada no processo (para decisão do operador)
+
+Quatro critérios atualmente em **A** exigem executar a imagem modificada instalada no roteador AX53:
+- **A21**: boot real com política `software-only` e rollback stock;
+- **A24**: cold boot real e `restore-fallback-boot` pós-reset do ASIC;
+- **A25**: daemon `switch_led` usando `led-shim/ledcli` com LED físico real;
+- **A26**: integração real da UI SPA/Lua/CSRF com o `uhttpd` stock.
+
+Por outro lado, a regra atual do [CHECKLIST.md](../CHECKLIST.md) (verificada por [check-build-gate.py](../scripts/check-build-gate.py)) proíbe gerar qualquer firmware intermediário ou final (`C01`) enquanto existir qualquer item **A** ou **B** em `Pendente` ou `Parcial`. Isso cria uma dependência circular real caso não se aceite ou validar esses 4 pontos via staging isolado sem flash ou mover sua verificação *on-target* para a seção **D** (`D01`/`D05`/`D06`).
+
+**Correção segura proposta (não aplicada unilateralmente):**
+1. Manter em `A21`/`A24`/`A25`/`A26` apenas os critérios de código, staging, empacotamento e testes offline/isolados pré-build (todos já aprovados).
+2. Mover explicitamente a prova *on-target* pós-boot desses quatro comportamentos para `D01` (UI/CSRF), `D05` (cold boot `software-only` e reset recovery) e `D06` (LED WAN supervisionado), preservando integralmente o bloqueio de produção até `D07`.
+
+---
+
+## 3. Dependência `timeout` ARMv7 (`A14`) e contratos ARM (`A13`/`A15`)
+
+### Estado atual verificado
+- Host Ubuntu: `/usr/bin/timeout` é `uutils coreutils 0.10.0` (falha no contrato de kill de grupo em `test-timeout-contract.sh`); `arm-linux-gnueabi-gcc` e `qemu-arm` ausentes.
+- Toolchain Docker `ax53-recovery-toolchain:562548a` (`sha256:70eeb9accaa839cddfe1a49225ed6f22f5446917038d4a55c2c1e01fde03b1b7`): GNU `timeout` 9.1 `x86_64` passa `test-timeout-contract.sh` (`RC=0`), mas não possui cross-compiler ARM nem `qemu-arm`.
+- Artefatos locais validados para `A28`:
+  - `stock.bin`: SHA256 `e9542256dc9483fa0cb10c46bc314b8a90225b69ff0c9ba7039e135961eb320a`
+  - `recovery-inputs/ax53_recovery.pub`: SHA256 `ddbf456f710a755ad6f6a52d462557c424b94a8035a9773bd93cb9c8925c2931`
+  - `git archive --format=tar 6c6a742e1d6e91a2eb811fe2ff1b3e646da4ae97`: SHA256 `a38a98b2ec72292369baae8da6d07f1372bf4b80beac92fd69a9da5e87bcfc98`
+
+### Procedimento autorizado (em ambiente externo com cross-toolchain ou no AX53 isolado)
+1. Obter `coreutils-9.1.tar.xz` com SHA256 exato `61a1f410d78ba7e7f37a5a4f50e6d1320aca33375484a3255eddf17a38580423` e preparar o binário estático ARMv7:
+   ```sh
+   bash scripts/prepare-arm-timeout.sh /caminho/coreutils-9.1.tar.xz \
+     61a1f410d78ba7e7f37a5a4f50e6d1320aca33375484a3255eddf17a38580423 9.1 /caminho/arm-timeout-out
+   ```
+   O script já valida ELF32 ARM EABI5 estático (`validate_elf` em [package-timeout.py](../scripts/package-timeout.py)), extrai `COPYING` e gera `toolchain.log`.
+2. Executar no hardware AX53 isolado (ou ambiente ARMv7 autorizado equivalente) e salvar o relatório:
+   ```sh
+   sh scripts/test-timeout-contract.sh /caminho/timeout.armv7 | tee /caminho/arm-timeout-out/timeout.report
+   ```
+   Confirmar `machine=armv7l`, `timeout_contract=2`, `timeout_sha256` idêntico ao ELF, preservação de exit code/stdout/stderr, `TERM` (124), `KILL` (137), encerramento de descendentes e ausência de órfãos.
+3. Gerar e verificar o recibo JSON:
+   ```sh
+   python3 scripts/package-timeout.py receipt \
+     --binary /caminho/arm-timeout-out/timeout.armv7 \
+     --source /caminho/coreutils-9.1.tar.xz \
+     --license /caminho/arm-timeout-out/COPYING \
+     --report /caminho/arm-timeout-out/timeout.report \
+     --version 9.1 \
+     --output /caminho/arm-timeout-out/receipt.json
+   python3 scripts/package-timeout.py verify \
+     --receipt /caminho/arm-timeout-out/receipt.json \
+     --binary /caminho/arm-timeout-out/timeout.armv7 \
+     --source /caminho/coreutils-9.1.tar.xz \
+     --license /caminho/arm-timeout-out/COPYING \
+     --report /caminho/arm-timeout-out/timeout.report
+   ```
+4. Na mesma sessão ARM/bancada, qualificar os contratos restantes de `A13` (`vconfig` add/rem, `arping`, sintaxe de mutação `ip`/`iptables`) e `A15` (handshake GF2 real entre AX53 e OpenWrt).
+
+---
+
+## 4. Perfil candidato final de rede (`A18`) — validado offline
+
+Validado em diretório privado com [control-profile.sh](../mods/020-managed-switch-files/usr/lib/gateway-failover/control-profile.sh) (`gf_control_load`) e [platform-l3.sh](../mods/020-managed-switch-files/usr/lib/gateway-failover/platform-l3.sh) (`gf_l3_load`, `gf_l3_profile_print`, `gf_network_context`):
+- `CONTROL_IF=eth1.99`, `CONTROL_IP=192.168.250.1`, `PEER_IP=192.168.250.2`, `WAN_NET=192.168.0.0/24`
+- `NETWORK_CONTEXT=6decc8138c87c554ac37f801126ff58cf5eb8efb314f3965d7a158093827a6a6`
+- Sem conflito com `172.24.0.0/13` (expansão futura), `172.24.0.1` (OpenWrt), `172.24.0.2` (AX53), `172.24.0.200` (Proxmox), `172.24.0.53` (Technitium no Proxmox), `192.168.0.1` (modem) nem `192.168.0.21` (WAN primária observada).
+- DNS público independente do Proxmox (`1.1.1.1`, `8.8.8.8`).
+
+**`platform.conf` candidato (não ativar em produção):**
+```ini
+wan_ip=192.168.0.250
+wan_prefix=24
+upstream_gateway=192.168.0.1
+primary_wan_observed=192.168.0.21
+primary_dhcp_start=172.24.0.100
+primary_dhcp_end=172.24.0.249
+dhcp_start=172.24.0.60
+dhcp_end=172.24.0.89
+dns1=1.1.1.1
+dns2=8.8.8.8
+legacy_dns_alias=none
+```
+
+**`board.conf` candidato:**
+```ini
+control_vid=99
+control_ip=192.168.250.1
+peer_ip=192.168.250.2
+firmware_sha256=<SHA256_SOFT_VERSION_DA_IMAGEM_C01>
+```
+
+### Lista única de confirmações do operador para fechar `A18`
+1. Confirmar no modem/roteador upstream (`192.168.0.1`) que `192.168.0.250` está fora do pool DHCP do modem e sem reserva estática conflitante.
+2. Confirmar que nenhum dispositivo da LAN `172.24.0.0/24` usa IP fixo dentro de `172.24.0.60–172.24.0.89`.
+3. Confirmar o uso de `VID 99` e da sub-rede `192.168.250.0/30` (`.1` AX53 / `.2` OpenWrt) para o canal de controle, sem colisão no Proxmox ou no OpenWrt.
+4. Confirmar os DNS de contingência (`1.1.1.1` / `8.8.8.8`) e se há necessidade de `legacy_dns_alias` diferente de `none`.
+
+---
+
+## 5. Sequência mínima de intervenções físicas do operador
+
+### Bloco 1 — Recovery independente (`B03`, pré-requisito absoluto)
+- **Equipamento:** notebook/estação física **independente do Proxmox** (não usar VM100).
+- **Cabo e porta:** cabo Ethernet direto da estação para **LAN2, LAN3 ou LAN4** do AX53 (nunca usar LAN1/trunk nesta etapa).
+- **IP da estação:** estático `172.24.0.10/24` (fora do DHCP `.100–.249` e do pool `.60–.89`), sem gateway necessário para acesso local, ou `192.168.0.10/24` se estiver no recovery stock `192.168.0.1`.
+- **Artefatos necessários na estação:**
+  - `stock.bin` (`e9542256dc9483fa0cb10c46bc314b8a90225b69ff0c9ba7039e135961eb320a`)
+  - Imagem atual funcional Build 2 (backup/cópia local preservada)
+  - Chave SSH do operador correspondente a `recovery-inputs/ax53_recovery.pub` (`ddbf456f...`)
+- **Procedimento:**
+  1. Confirmar `ping 172.24.0.2` e acesso `ssh -p 2222 root@172.24.0.2` diretamente da estação externa (desligando ou desconectando o link do Proxmox para provar independência).
+  2. Salvar backup somente leitura das configurações atuais (`/etc/config/*`, `/tp_data/*`) na estação externa. **Não alterar MTD, NAND, UBI ou MIBIB.**
+  3. Validar procedimento TFTP/Web recovery stock do AX53 (conforme `Runbooks/recuperacao.md` no Obsidian) pronto para restaurar `stock.bin` ou Build 2.
+- **Resultado esperado:** SSH, UI e recuperação TFTP comprovadamente acessíveis sem Proxmox/VM100/VM103.
+- **Condição de abortar / rollback:** qualquer falha de link em LAN2–4 ou acesso SSH; não tocar trunk LAN1 nem prosseguir ao Bloco 2 até restabelecer acesso direto.
+
+### Bloco 2 — Bancada pré-build (`B04` -> fecha `A07, A10–A13, A15–A20, A22`)
+Com o Bloco 1 comprovado, agrupar em uma única janela no AX53 Build 2 (sem novo build):
+1. **A07 / A10 / A11 / A12 (somente leitura + testes isolados):**
+   - Conferir mapeamento real Linux↔ASIC (portas 0–4, 16, 17), registrador `0x07aa` (`accept-frame`), benchmark real do coletor de 7 VIDs (`1–10 s`), invariância dos VIDs omitidos frente à varredura `4094`, inventário de processos/binários que tocam `/proc/driver/rtl8367s/*` e verificação de locks/setters/isolamento VID1.
+2. **A13 / A14 / A15:** rodar `test-timeout-contract.sh` com o binário `timeout.armv7`, `vconfig`/`arping` em interface de teste isolada e troca GF2 real com peer OpenWrt de teste.
+3. **A16–A20 / A22 (em ambiente isolado):** verificar lifecycle `eth1.99`, tabela 204, firewall, NAT/DHCP/DNS de contingência, exclusividade de gateway/ARP/IPv6 e deadlines reais do watchdog.
+- **Critério de abortar:** perda de controle via estação LAN2–4, loop L2 ou DHCP duplicado na LAN ativa; **rollback:** derrubar interface de teste (`vconfig rem`), restaurar `eth1.1` stock / perfil L2 Build 2 ou reiniciar via recovery do Bloco 1.
+
+### Bloco 3 — Congelamento e build final (`B06, C01, C02`)
+Somente após **todos** os itens **A** e **B** no [CHECKLIST.md](../CHECKLIST.md) estarem `Concluído` e `python3 scripts/check-build-gate.py CHECKLIST.md` retornar `RC=0`:
+1. Confirmar checkout limpo em `feat/managed-switch-router-on-a-stick` e preparar workspace congelado fora do repo:
+   ```sh
+   python3 scripts/prepare-final-build.py \
+     --repo /home/ailton/projects/router_turbo/archer-ax53-nebird-mod \
+     --output /home/ailton/projects/router_turbo/ax53-final-build \
+     --stock /home/ailton/projects/router_turbo/archer-ax53-nebird-mod/stock.bin \
+     --stock-sha256 e9542256dc9483fa0cb10c46bc314b8a90225b69ff0c9ba7039e135961eb320a \
+     --public-key /home/ailton/projects/router_turbo/recovery-inputs/ax53_recovery.pub \
+     --timeout-receipt /caminho/arm-timeout-out/receipt.json \
+     --timeout-binary /caminho/arm-timeout-out/timeout.armv7 \
+     --timeout-source /caminho/coreutils-9.1.tar.xz \
+     --timeout-license /caminho/arm-timeout-out/COPYING \
+     --timeout-report /caminho/arm-timeout-out/timeout.report \
+     --commit "$(git -C /home/ailton/projects/router_turbo/archer-ax53-nebird-mod rev-parse HEAD)" \
+     --image sha256:70eeb9accaa839cddfe1a49225ed6f22f5446917038d4a55c2c1e01fde03b1b7 \
+     --build-number 6
+   ```
+2. Executar `sh /home/ailton/projects/router_turbo/ax53-final-build/build-command.sh` (gera `Archer-AX53-Failover-final.bin` com `build-metrics.py` preservando telemetria CPU/RAM/I/O/OOM e `RC=0`).
+3. **C02 (verificação independente):** reextrair a imagem gerada (`01-unpack-ubi.sh`), validar manifesto, kernel/driver stock (`qca-ssdk.ko` SHA256 `f7f8c2968a11fdf3ec8e85ea59e8e476315f84a0a0f773541a5a27a5401fb428`), geometria NAND, headers/MD5, failover desarmado por padrão, presença de `/usr/bin/timeout` e `receipt.json`, gravando `verify.log` e SHA256 final.
+
+### Bloco 4 — Homologação pós-build da imagem final (`D01–D07`)
+Executar **somente em bancada isolada** com a estação do Bloco 1 conectada em LAN2–4:
+1. **D01 (Instalação controlada e SSH pós-flash):** gravar imagem verificada de `C01`/`C02`; confirmar boot, SSH `:2222` por chave, UI `/cgi-bin/luci` (`admin/managed_switch`), `ax53-failover status` desarmado e integridade do baseline. *Abortar/rollback:* se não subir em 3 min, recuperar `stock.bin` ou Build 2 via TFTP (Bloco 1).
+2. **D02 (Isolamento real WAN/LAN/controle):** com failover em `lab`, validar tráfego positivo/negativo tagged/untagged, isolamento de VID1, portas LAN2–4, Wi-Fi, canal de controle `eth1.99` sem encaminhamento e repetição após hotplug/reboot.
+3. **D03 (Takeover manual):** executar `manual-takeover --confirmed-local-lab`; confirmar fencing antes de assumir `172.24.0.1`, exatamente 1 DHCP/gateway ativo, NAT/DNS (`1.1.1.1`/`8.8.8.8`), ARP/IPv6 e navegação de cliente de teste.
+4. **D04 (Failback manual):** validar falha simulada de WAN trial (`rc 42` mantendo contingência) e retorno bem-sucedido (`manual-return`) retirando todos os recursos L3/DHCP do AX53 antes de restaurar primário.
+5. **D05 (Falhas, cold boot, offload e reset ASIC):** testar `set-offload-boot-policy software-only`, reboot frio (A21), queda de energia em `NORMAL`/`FAILOVER`/transição interrompida, restart do supervisor, `restore-fallback-boot --confirmed-local-lab` (A24), locks e journal.
+6. **D06 (Observação, LED e automático):** modo `observe`, validação de histerese, LED WAN verde/laranja/stock (A25), autorização `authorize-auto --validated-local-lab`, ciclo `auto` + failback seguro.
+7. **D07 (Encerramento):** registrar evidências reais, SHA256 final, riscos e rollback no `CHECKLIST.md` e Obsidian; só então autorizar produção.
