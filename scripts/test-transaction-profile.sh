@@ -68,4 +68,31 @@ printf '87654321-4321-4321-4321-cba987654321\n' > "$d/transaction.boot"
 gf_transaction_matches "$d"
 printf 'invalid\n' > "$d/transaction.boot"
 reject gf_transaction_matches "$d"
+# Power-loss leftovers from an interrupted publish/step are swept; any
+# non-canonical object is preserved and refuses the operation.
+printf '87654321-4321-4321-4321-cba987654321\n' > "$d/transaction.boot"
+gf_transaction_snapshot "$d"
+mkdir "$d/transaction.tmp.ORPHAN1"
+printf x > "$d/transaction.tmp.ORPHAN1/transaction.profile"
+printf x > "$d/transaction.step.tmp.ORPHAN2"
+gf_transaction_snapshot "$d"
+[ ! -e "$d/transaction.tmp.ORPHAN1" ] && [ ! -e "$d/transaction.step.tmp.ORPHAN2" ]
+gf_transaction_matches "$d"
+mkdir "$d/transaction.tmp.BAD"
+printf x > "$d/transaction.tmp.BAD/unexpected"
+reject gf_transaction_snapshot "$d"
+[ -e "$d/transaction.tmp.BAD/unexpected" ]
+rm -r "$d/transaction.tmp.BAD"
+ln -s "$tmp/original" "$d/transaction.step.tmp.LINK"
+reject gf_transaction_snapshot "$d"
+[ -L "$d/transaction.step.tmp.LINK" ]
+rm "$d/transaction.step.tmp.LINK"
+printf x > "$d/transaction.tmp.REGFILE"
+reject gf_transaction_snapshot "$d"
+[ -f "$d/transaction.tmp.REGFILE" ]
+rm "$d/transaction.tmp.REGFILE"
+mkdir "$d/transaction.step.tmp.DIR"
+reject gf_transaction_snapshot "$d"
+[ -d "$d/transaction.step.tmp.DIR" ]
+rmdir "$d/transaction.step.tmp.DIR"
 echo 'OK: sealed transaction profiles, atomic step records, tamper and interrupted publication refusal'

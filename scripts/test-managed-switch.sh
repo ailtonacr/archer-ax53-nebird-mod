@@ -280,6 +280,16 @@ rm "$state/gateway-failover/control.profile"
 env $ENV "$CLI" apply --force >/dev/null 2>&1 && fail "owned ASIC layout reset"
 [ ! -s "$log" ] || fail "driver changed under ASIC ownership"
 rm "$state/gateway-failover/vid1.owner"
+ln -s "$tmp/missing" "$state/gateway-failover/control.profile"
+env $ENV "$CLI" apply --force >/dev/null 2>&1 && fail "broken control.profile symlink bypassed guard"
+rm "$state/gateway-failover/control.profile"
+ln -s "$tmp/missing" "$state/gateway-failover/config"
+env $ENV "$CLI" apply --force >/dev/null 2>&1 && fail "broken failover config symlink bypassed guard"
+rm "$state/gateway-failover/config"
+env $ENV "$CLI" configure 4094 2 2 "2 3 4" 1 0 >/dev/null 2>&1 || true
+for leftover in "$state/managed-switch"/config.tmp.*; do
+    [ ! -e "$leftover" ] || fail "configure leaked temp file: $leftover"
+done
 # Persistent config is data, not executable shell.
 cp "$state/managed-switch/config" "$tmp/config-good"
 printf '\nunknown=$(touch %s)\n' "$tmp/executed" >> "$state/managed-switch/config"

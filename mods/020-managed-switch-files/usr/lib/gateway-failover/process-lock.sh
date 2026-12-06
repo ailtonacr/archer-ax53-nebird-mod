@@ -37,7 +37,8 @@ gf_owner_state() {
     else echo unknown
     fi
 }
-gf_lock_state() {
+gf_lock_state() (
+    set +f
     local dir="$1" entry state
     [ -e "$dir" ] || [ -L "$dir" ] || { echo absent; return; }
     [ -d "$dir" ] && [ ! -L "$dir" ] || { echo unknown; return; }
@@ -49,7 +50,7 @@ gf_lock_state() {
     done
     state=$(gf_owner_state "$dir/owner") || { echo unknown; return; }
     case "$state" in live|stale) echo "$state";; *) echo unknown;; esac
-}
+)
 gf_lock_release() {
     local dir="$1" identity
     identity=$(gf_identity "$$") || return 1

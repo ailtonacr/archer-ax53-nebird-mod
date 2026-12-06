@@ -54,6 +54,30 @@ gf_transaction_matches() {
         gf_txn_inputs_match "$d" "$d" &&
         gf_boot_id_read "$d/transaction.boot" >/dev/null
 }
+# Remove only canonical staging leftovers from an interrupted publish (the
+# EXIT trap cannot run on power loss/SIGKILL). Caller holds the network lock,
+# so no live writer owns them. Anything non-canonical is kept and refused.
+gf_txn_sweep_orphans() {
+    local d="$1" o f
+    for o in "$d"/transaction.tmp.*; do
+        [ -e "$o" ] || [ -L "$o" ] || continue
+        [ -d "$o" ] && [ ! -L "$o" ] || return 1
+        for f in "$o"/* "$o"/.[!.]* "$o"/..?*; do
+            [ -e "$f" ] || [ -L "$f" ] || continue
+            case "${f##*/}" in
+                transaction.profile|transaction.board|transaction.managed|transaction.seal) gf_txn_regular "$f" || return 1;;
+                *) return 1;;
+            esac
+        done
+        rm -f "$o"/transaction.profile "$o"/transaction.board "$o"/transaction.managed "$o"/transaction.seal &&
+            rmdir "$o" || return 1
+    done
+    for o in "$d"/transaction.step.tmp.*; do
+        [ -e "$o" ] || [ -L "$o" ] || continue
+        gf_txn_regular "$o" || return 1
+        rm -f "$o" || return 1
+    done
+}
 gf_transaction_snapshot() (
     set -eu
     umask 077
@@ -69,6 +93,7 @@ gf_transaction_snapshot() (
             digest=$(gf_txn_digest "$d") && [ "$seal" = "$digest" ] &&
             gf_boot_id_read "$d/transaction.boot" >/dev/null || return 1
     fi
+    gf_txn_sweep_orphans "$d" || return 1
     stage=$(mktemp -d "$d/transaction.tmp.XXXXXX") || return 1
     trap 'rm -f "$stage/transaction.profile" "$stage/transaction.board" "$stage/transaction.managed" "$stage/transaction.seal"; rmdir "$stage"' EXIT
     trap 'exit 1' HUP INT TERM
@@ -102,6 +127,7 @@ gf_transaction_step_record() (
     [ "${#step}" -le 64 ] || return 1
     file="$d/transaction.step"
     gf_txn_destination "$file" || return 1
+    gf_txn_sweep_orphans "$d" || return 1
     tmp=$(mktemp "$file.tmp.XXXXXX") || return 1
     trap 'rm -f "$tmp"' EXIT
     trap 'exit 1' HUP INT TERM

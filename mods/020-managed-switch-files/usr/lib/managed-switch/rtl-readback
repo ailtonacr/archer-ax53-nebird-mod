@@ -9,7 +9,7 @@ fail(){ echo "rtl-readback: $*" >&2; exit 1; }
 [ "$#" = 2 ] || [ "$#" = 3 ] || fail "expected LAN, WAN and optional control VID"
 for vid in "$@"; do
     case "$vid" in ''|0*|*[!0-9]*) fail "invalid VID";; esac
-    [ "$vid" -ge 1 ] && [ "$vid" -le 4094 ] || fail "invalid VID"
+    [ "${#vid}" -le 4 ] && [ "$vid" -ge 1 ] && [ "$vid" -le 4094 ] || fail "invalid VID"
 done
 [ "$1" != "$2" ] || fail "VID collision"
 if [ "$#" = 3 ]; then [ "$3" != "$1" ] && [ "$3" != "$2" ] || fail "control VID collision"; fi

@@ -98,5 +98,20 @@ printf 'extra\n' >> "$lock/owner"
 [ "$(gf_lock_state "$lock")" = unknown ]
 if gf_lock_release "$lock"; then exit 1; fi
 cp "$tmp/owner" "$lock/owner"
+# Under set -uf (used by ax53-switch), gf_lock_state must still detect extra objects.
+: > "$lock/unexpected"
+[ "$( (set -uf; gf_lock_state "$lock") )" = unknown ]
+rm "$lock/unexpected"
 gf_lock_release "$lock"
+# Failing post-admission check must not leak a newly created lease directory.
+rm -rf "$r"
+printf 'enabled=1\n' > "$m"
+(
+    ax53_vendor_policy_allows() {
+        if [ -d "$r/$$."* ]; then return 1; fi
+        return 0
+    }
+    if ax53_vendor_allowed; then exit 1; fi
+)
+[ ! -e "$r" ] || [ -z "$(ls -A "$r" 2>/dev/null)" ]
 echo 'OK: fail-closed vendor guards, lease records and lock ownership'

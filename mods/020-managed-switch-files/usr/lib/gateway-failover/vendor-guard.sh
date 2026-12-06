@@ -18,11 +18,7 @@ ax53_vendor_policy_allows() {
     return 0
 }
 ax53_vendor_vlan_allowed() {
-    local data="${GF_DATA_ROOT:-/tp_data}/gateway-failover"
-    [ ! -e "$data/control.profile" ] && [ ! -L "$data/control.profile" ] &&
-        [ ! -e "$data/vid1.owner" ] && [ ! -L "$data/vid1.owner" ] || return 1
-    ax53_vendor_allowed && [ ! -e "$data/control.profile" ] && [ ! -L "$data/control.profile" ] &&
-        [ ! -e "$data/vid1.owner" ] && [ ! -L "$data/vid1.owner" ]
+    ax53_vendor_allowed vlan
 }
 ax53_vendor_managed_state() {
     local managed="${GF_DATA_ROOT:-/tp_data}/managed-switch/config" value
@@ -56,14 +52,22 @@ ax53_vendor_callback() {
     esac
 }
 ax53_vendor_allowed() {
+    local scope="${1:-l3}"
+    local data="${GF_DATA_ROOT:-/tp_data}/gateway-failover"
     local lib="${GF_LIB_ROOT:-/usr/lib/gateway-failover}" run="${GF_RUN_ROOT:-/var/run}"
-    local identity pid start lease managed root
+    local identity pid start lease managed root created=0
+    if [ "$scope" = vlan ]; then
+        [ ! -e "$data/control.profile" ] && [ ! -L "$data/control.profile" ] &&
+            [ ! -e "$data/vid1.owner" ] && [ ! -L "$data/vid1.owner" ] || return 1
+    fi
     ax53_vendor_policy_allows || return 1
     managed=$(ax53_vendor_managed_state) || return 1
     if [ "$managed" = inactive ]; then
         # Preserve factory mode, but do not grant an inactive-path bypass
         # if a freeze or managed profile appeared during admission.
-        [ "$(ax53_vendor_managed_state)" = inactive ] && ax53_vendor_policy_allows
+        [ "$(ax53_vendor_managed_state)" = inactive ] && ax53_vendor_policy_allows || return 1
+        [ "$scope" != vlan ] || { [ ! -e "$data/control.profile" ] && [ ! -L "$data/control.profile" ] &&
+            [ ! -e "$data/vid1.owner" ] && [ ! -L "$data/vid1.owner" ]; }
         return $?
     fi
     # Unit tests source this file from the repository; installed code uses
@@ -80,11 +84,22 @@ ax53_vendor_allowed() {
     lease="$root/$pid.$start"
     # mkdir is atomic, including repeated nested calls in the same process.
     [ ! -L "$lease" ] || return 1
-    [ -d "$lease" ] || mkdir "$lease" || return 1
-    [ -d "$lease" ] && [ ! -L "$lease" ] || return 1
+    if [ ! -d "$lease" ]; then
+        mkdir "$lease" || return 1
+        created=1
+    fi
+    [ -d "$lease" ] && [ ! -L "$lease" ] || {
+        [ "$created" = 1 ] && rmdir "$lease" 2>/dev/null || true
+        return 1
+    }
     # Close the arm/profile race: a writer arriving after a freeze or
     # concurrent policy change cannot enter on a stale admission.
-    [ "$(ax53_vendor_managed_state)" = active ] && ax53_vendor_policy_allows
+    if ! { [ "$(ax53_vendor_managed_state)" = active ] && ax53_vendor_policy_allows &&
+        { [ "$scope" != vlan ] || { [ ! -e "$data/control.profile" ] && [ ! -L "$data/control.profile" ] &&
+            [ ! -e "$data/vid1.owner" ] && [ ! -L "$data/vid1.owner" ]; }; }; }; then
+        [ "$created" = 1 ] && rmdir "$lease" 2>/dev/null || true
+        return 1
+    fi
 }
 ax53_vendor_quiescent() {
     local run="${GF_RUN_ROOT:-/var/run}" root dir pid start current

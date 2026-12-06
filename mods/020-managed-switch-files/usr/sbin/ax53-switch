@@ -58,7 +58,10 @@ ensure_config()
     [ -f "$DEFAULT_CONF" ] || die "default config missing: $DEFAULT_CONF"
     if [ ! -f "$CONF" ]; then
         mkdir -p "$STATE_DIR" || die "cannot create $STATE_DIR"
-        cp "$DEFAULT_CONF" "$CONF.tmp.$$" && chmod 0600 "$CONF.tmp.$$" && mv "$CONF.tmp.$$" "$CONF" || die "cannot initialize $CONF"
+        if ! { cp "$DEFAULT_CONF" "$CONF.tmp.$$" && chmod 0600 "$CONF.tmp.$$" && mv "$CONF.tmp.$$" "$CONF"; }; then
+            rm -f "$CONF.tmp.$$"
+            die "cannot initialize $CONF"
+        fi
     fi
 }
 
@@ -335,7 +338,7 @@ write_setting()
     load_config
     validate_config
     [ "$key" = enabled ] || [ "$enabled" = 0 ] || die "active profile cannot be edited"
-    awk -v key="$key" -v value="$value" '
+    if ! awk -v key="$key" -v value="$value" '
         BEGIN { done=0 }
         $0 ~ ("^" key "=") {
             printf "%s=\"%s\"\n", key, value
@@ -346,15 +349,20 @@ write_setting()
         END {
             if (!done) printf "%s=\"%s\"\n", key, value
         }
-    ' "$CONF" > "$tmp" || die "cannot update config"
+    ' "$CONF" > "$tmp"; then
+        rm -f "$tmp"
+        die "cannot update config"
+    fi
 
-    load_config_file "$tmp"
-    if ! ( validate_config ); then
+    if ! ( load_config_file "$tmp" && validate_config ); then
         rm -f "$tmp"
         die "candidate configuration rejected; previous config preserved"
     fi
 
-    mv "$tmp" "$CONF" || die "cannot replace config"
+    if ! mv "$tmp" "$CONF"; then
+        rm -f "$tmp"
+        die "cannot replace config"
+    fi
     chmod 0600 "$CONF" 2>/dev/null || true
     load_config
     validate_config
@@ -388,7 +396,7 @@ write_full_config()
 
     validate_config
 
-    cat > "$tmp" <<EOF
+    if ! cat > "$tmp" <<EOF
 enabled=$enabled
 profile=$profile
 wan_vid=$wan_vid
@@ -398,15 +406,21 @@ access_ports="$access_ports"
 cpu_lan=$cpu_lan
 cpu_wan=$cpu_wan
 EOF
+    then
+        rm -f "$tmp"
+        die "cannot write config"
+    fi
     chmod 0600 "$tmp" 2>/dev/null || true
 
-    load_config_file "$tmp"
-    if ! ( validate_config ); then
+    if ! ( load_config_file "$tmp" && validate_config ); then
         rm -f "$tmp"
         die "candidate configuration rejected; previous config preserved"
     fi
 
-    mv "$tmp" "$CONF" || die "cannot replace config"
+    if ! mv "$tmp" "$CONF"; then
+        rm -f "$tmp"
+        die "cannot replace config"
+    fi
     chmod 0600 "$CONF" 2>/dev/null || true
     load_config
     validate_config
@@ -514,9 +528,11 @@ guard_failover()
     [ ! -e "$FAILOVER_DIR/vid1.owner" ] && [ ! -L "$FAILOVER_DIR/vid1.owner" ] || die "remove owned ASIC control layout before changing switch configuration"
     [ ! -e "$FAILOVER_DIR/vid1.pending" ] && [ ! -L "$FAILOVER_DIR/vid1.pending" ] || die "VID1 migration pending; preserve local recovery state"
     [ ! -e "$FAILOVER_DIR/control.pending" ] && [ ! -L "$FAILOVER_DIR/control.pending" ] || die "control provisioning pending; inspect local recovery state"
-    [ ! -e "$FAILOVER_DIR/control.profile" ] || die "remove owned Linux control link before changing switch layout"
+    [ ! -e "$FAILOVER_DIR/control.profile" ] && [ ! -L "$FAILOVER_DIR/control.profile" ] || die "remove owned Linux control link before changing switch layout"
     gf_journal_normal_or_absent "$FAILOVER_DIR/journal" || die "failover journal requires reconciliation"
-    if [ -f "$FAILOVER_DIR/config" ]; then
+    [ ! -L "$FAILOVER_DIR/config" ] || die "invalid failover policy; reconcile first"
+    if [ -e "$FAILOVER_DIR/config" ]; then
+        [ -f "$FAILOVER_DIR/config" ] || die "invalid failover policy; reconcile first"
         mode=$(sed -n 's/^mode=//p' "$FAILOVER_DIR/config")
         case "$mode" in
             disabled) ;;
@@ -531,7 +547,10 @@ guard_failover()
 begin_change()
 {
     mkdir -p "$STATE_DIR" || die "cannot create state directory"
-    printf '%s\n' "$1" > "$PENDING.tmp.$$" && mv "$PENDING.tmp.$$" "$PENDING" || die "cannot record switch intent"
+    if ! { printf '%s\n' "$1" > "$PENDING.tmp.$$" && mv "$PENDING.tmp.$$" "$PENDING"; }; then
+        rm -f "$PENDING.tmp.$$"
+        die "cannot record switch intent"
+    fi
     sync || die "cannot sync switch intent"
 }
 
@@ -552,7 +571,7 @@ case "$cmd" in
     init|check|status|physical-status) ;;
     *)
         guard_failover
-        if [ -f "$PENDING" ]; then
+        if [ -e "$PENDING" ] || [ -L "$PENDING" ]; then
             case "$cmd" in disable|rollback) ;; *) die "switch transition pending; explicit recovery required";; esac
         fi
         ;;
@@ -568,8 +587,8 @@ case "$cmd" in
         ;;
     physical-status)
         [ "$#" = 1 ] && [ -z "$TEST_LOG" ] || die "physical-status requires live device and no arguments"
-        [ ! -e "$PENDING" ] && [ ! -e "$FAILOVER_DIR/control.pending" ] || die "network transition pending"
-        [ ! -e "$RUN_ROOT/gateway-failover.arm.pending" ] || die "network freeze pending"
+        [ ! -e "$PENDING" ] && [ ! -L "$PENDING" ] && [ ! -e "$FAILOVER_DIR/control.pending" ] && [ ! -L "$FAILOVER_DIR/control.pending" ] && [ ! -e "$FAILOVER_DIR/vid1.pending" ] && [ ! -L "$FAILOVER_DIR/vid1.pending" ] || die "network transition pending"
+        [ ! -e "$RUN_ROOT/gateway-failover.arm.pending" ] && [ ! -L "$RUN_ROOT/gateway-failover.arm.pending" ] || die "network freeze pending"
         load_config; validate_config
         # Retain the custom network lock while the reader holds the native
         # switch lock. The EXIT trap releases only our lock.
