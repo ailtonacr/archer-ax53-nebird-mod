@@ -47,6 +47,7 @@ test-firmware:
 	sh scripts/test-rtl-getters.sh
 	sh -n scripts/collect-rtl-vlan-inventory.sh
 	$(PYTHON) scripts/test-rtl-vlan-inventory.py
+	$(PYTHON) scripts/test-rtl-port-map.py
 	$(PYTHON) scripts/test-build-gate.py
 	$(PYTHON) scripts/test-build-input-manifest.py
 	$(PYTHON) scripts/test-build-context.py
