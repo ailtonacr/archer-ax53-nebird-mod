@@ -81,8 +81,10 @@ gf_health_fetch() (
     trap 'rm -f "$tmp/response"; rmdir "$tmp"' EXIT
     trap 'exit 1' HUP INT TERM
     # Stock wget 1.19.4 has no -T. The qualified external timeout is
-    # mandatory; disable HTTP proxies and cap output before reading it.
-    (ulimit -f 1 && timeout -k 1 7 wget -Y off -q -O "$tmp/response" "http://$2:18765/cgi-bin/health?nonce=$nonce&mac=$mac") || return 1
+    # mandatory. Foreground keeps wget in the outer adapter's process
+    # group, so an outer hard deadline also terminates this inner fetch.
+    # wget is a synchronous single-process applet, not a daemon launcher.
+    (ulimit -f 1 && timeout --foreground -k 1 7 wget -Y off -q -O "$tmp/response" "http://$2:18765/cgi-bin/health?nonce=$nonce&mac=$mac") || return 1
     [ -f "$tmp/response" ] || return 1
     size=$(wc -c < "$tmp/response") || return 1
     [ "$size" -gt 0 ] && [ "$size" -le 160 ] || return 1

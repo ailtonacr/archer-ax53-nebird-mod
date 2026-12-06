@@ -64,7 +64,7 @@ def validate_report(path, binary_sha):
     if path.stat().st_size > 4096:
         raise ValueError('unexpected timeout test report size')
     lines = path.read_text(encoding='ascii').splitlines()
-    if len(lines) != 4 or lines[0] != SUCCESS or lines[1] != 'timeout_contract=1' or lines[2] != 'machine=armv7l' or lines[3] != f'timeout_sha256={binary_sha}':
+    if len(lines) != 4 or lines[0] != SUCCESS or lines[1] != 'timeout_contract=2' or lines[2] != 'machine=armv7l' or lines[3] != f'timeout_sha256={binary_sha}':
         raise ValueError('missing matching successful ARMv7 timeout contract report')
 
 

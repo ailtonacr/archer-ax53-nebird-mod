@@ -32,8 +32,8 @@ if gf_health_reply "$(printf 'GF1 %s\nhealthy %s' "$nonce" "$mac")" "$nonce" "$t
     fixed_nonce=$nonce; reply_mac=$mac
     gf_health_nonce() { printf '%s\n' "$fixed_nonce"; }
     timeout() {
-        [ "$1 $2 $3" = "-k 1 7" ] || return 90
-        shift 3
+        [ "$1 $2 $3 $4" = "--foreground -k 1 7" ] || return 90
+        shift 4
         "$@"
     }
     wget() {

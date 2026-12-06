@@ -214,3 +214,7 @@ Gateway journal decisions use an exact canonical record reader shared across CLI
 ### Frozen runtime input binding (A28)
 
 The build context schema is now v2 and requires `--timeout-receipt RECEIPT` during freeze and verify. It pins the exact timeout receipt SHA256; that receipt itself binds source, license, ARM report and binary. The Makefile passes the frozen receipt path. The firmware stamp refuses to mutate soft-version unless the staged receipt exists and matches the frozen SHA256, recording a seventh non-secret identity field. Old v1 contexts are intentionally rejected; regenerate only when A/B are closed. This is still a private-workspace provenance contract, not an authenticated signature. Tests updated; real ARM artifact and final build remain pending.
+
+### Nested timeout contract v2 (A14/A15)
+
+The health fetch uses GNU `timeout --foreground -k 1 7` for the synchronous stock wget applet so it stays in the outer adapter's process group. The outer timeout can terminate the nested child even if TERM is ignored. The isolated x86_64 GNU timeout checks returned RC124 for foreground and RC137 for outer group escalation, with the recorded nested child inert. Contract reports now require `timeout_contract=2`; v1 reports are rejected. Updated regression fixtures; full host/ARM suites not rerun yet. This does not prove termination of deliberately detached daemons; their independent ownership contract remains required.

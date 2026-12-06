@@ -61,7 +61,33 @@ until child_inert; do
     [ "$n" -lt 2 ] || fail 'live descendant after hard deadline'
     n=$((n+1)); sleep 1
 done
+# Inner foreground timeout must not escape the outer adapter group.
+rc=0
+"$candidate" --foreground -k 1 1 sh -c 'exec sleep 8' || rc=$?
+[ "$rc" -eq 124 ] || fail "foreground deadline status $rc"
+start=$(now) || fail 'monotonic clock unavailable'
+rm -f "$tmp/child"
+rc=0
+"$candidate" -k 1 1 sh -c 'trap "" TERM; "$1" --foreground -k 1 8 sh -c '"'"'
+    trap "" TERM
+    line=$(cat /proc/$$/stat) || exit 1
+    line=${line##*) }
+    birth=$(printf "%s\n" "$line" | awk "{print \$20}") || exit 1
+    printf "%s %s\n" "$$" "$birth" > "$1"
+    exec sleep 8
+'"'"' sh "$2"' sh "$candidate" "$tmp/child" || rc=$?
+[ "$rc" -eq 137 ] || fail "nested outer deadline status $rc"
+assert_duration 2 5
+read -r pid birth extra < "$tmp/child" || fail 'missing nested child identity'
+case "$pid" in ''|*[!0-9]*) fail 'invalid nested PID';; esac
+case "$birth" in ''|*[!0-9]*) fail 'invalid nested birth';; esac
+[ -z "$extra" ] || fail 'invalid nested identity'
+n=0
+until child_inert; do
+    [ "$n" -lt 2 ] || fail 'live nested child after outer deadline'
+    n=$((n+1)); sleep 1
+done
 printf '%s\n' 'OK: timeout preserves status/output, TERM deadline, KILL grace and descendant group termination'
 after=$(sha256sum "$candidate") || exit 1
 [ "${after%% *}" = "$before" ] || fail 'candidate changed during test'
-printf 'timeout_contract=1\nmachine=%s\ntimeout_sha256=%s\n' "$(uname -m)" "$before"
+printf 'timeout_contract=2\nmachine=%s\ntimeout_sha256=%s\n' "$(uname -m)" "$before"

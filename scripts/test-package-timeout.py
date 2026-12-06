@@ -31,7 +31,7 @@ class PackageTests(unittest.TestCase):
         self.license = self.root / 'COPYING'
         self.license.write_text('GNU GENERAL PUBLIC LICENSE\nsynthetic fixture')
         self.report = self.root / 'report'
-        self.report.write_text(f'{m.SUCCESS}\ntimeout_contract=1\nmachine=armv7l\ntimeout_sha256={m.digest(self.binary)}\n')
+        self.report.write_text(f'{m.SUCCESS}\ntimeout_contract=2\nmachine=armv7l\ntimeout_sha256={m.digest(self.binary)}\n')
         self.data = m.receipt(self.binary, self.source, self.license, self.report, '9.1')
         self.receipt = self.root / 'receipt.json'
         self.receipt.write_text(json.dumps(self.data))
