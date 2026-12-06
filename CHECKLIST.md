@@ -1,6 +1,6 @@
 # AX53 — Checklist de implementação e homologação do failover
 
-Atualizado: 2026-12-05. Branch: `feat/managed-switch-router-on-a-stick`. Checkpoint de implementação publicado: `337a17ccb35d394ac2495eb4a9ed5f8e2e298073`. Produção: Build 2. Último candidato histórico: Build 5, não instalado.
+Atualizado: 2026-12-05. Branch: `feat/managed-switch-router-on-a-stick`. Checkpoint de implementação publicado: `3aef1f7e1fbeee9582500dcd125780a5dc772737` (seguido deste fechamento de evidências). Produção: Build 2. Último candidato histórico: Build 5, não instalado.
 
 ## Regras obrigatórias
 
@@ -37,10 +37,10 @@ Fonte canônica da infraestrutura: Obsidian `Infraestrutura/Homelab/`; este chec
 | A19 | Parcial | Fencing e transferência do gateway | Transições, máscaras e probes implementados; compensação de reconexão parcial exige layout conhecido e L3 off antes de restaurar contingência. Testes de falha adicionados; falta execução integrada e readback/ownership físico contra split-brain. |
 | A20 | Parcial | L3 de contingência | Parser agora protege VM100 .113 e DNS no bloco LAN futuro 172.24/13; testes de conflito passam. Falta comprovar pool, leases, ferramentas reais, IPv6 e ownership. |
 | A21 | Parcial | Offload e serviços nativos | ECM e Shortcut-FE ativos no Build2; prepare-ecm agora para os dois connection managers na ordem SFE→ECM e confirma estado sob freeze. Datapath SFE residual e restauração exata continuam bloqueantes; sem unload forçado. |
-| A22 | Parcial | Política de observação e failover automático | Código remoto distingue ready (trial WAN) de healthy (encaminhamento confirmado), revalida layout e descarta contadores antigos. 17 casos da política passaram no sandbox com blob Git conferido; execução integrada pendente. Adicionado polling WAN isolada (até 5 tentativas; erro de autenticação/layout interrompe) e revalidação única antes de reconectar; testes novos pendentes de execução integrada. Faltam deadlines ARM, temporização real DHCP e validação de peer. |
+| A22 | Parcial | Política de observação e failover automático | Código remoto distingue ready (trial WAN) de healthy (encaminhamento confirmado), revalida layout e descarta contadores antigos. 17 casos da política passaram no sandbox com blob Git conferido; execução integrada pendente. Adicionado polling WAN isolada (até 5 tentativas; erro de autenticação/layout interrompe) e revalidação única antes de reconectar; 4 cenários de polling e 8 de retorno/compensação passaram em mocks isolados (blobs conferidos); execução integrada ainda pendente. Faltam deadlines ARM, temporização real DHCP e validação de peer. |
 | A23 | Parcial | Journal e recuperação de transições interrompidas | Journal estrito compartilhado entre CLI, switch, guard e plataforma; gravação durável por temporário exclusivo, recusa registros conflitantes e preserva evidência. Testes do helper em sandbox passaram (duplicados, conflito, ausência, truncamento, NUL, symlink, FIFO e preservação de evidências); validação integrada/filhos e recuperação física pendentes. |
-| A24 | Parcial | Cold boot e recuperação após energia | Supervisor não presume NORMAL sem journal. Reconstrução explícita de controle NORMAL ou FAILOVER após boot, com perfil persistido, layout correspondente e recursos ausentes. Fallback exige boot ID diferente, snapshot exato, fencing e uptime mínimo de 360s antes de reemitir leases; journal antes de L3, cleanup preserva perfil. Implementação candidata publicada; integração e teste físico pendentes. |
-| A25 | Parcial | LED WAN / estado de saúde | Política verde/laranja/unknown e sondagem do gateway ativo implementadas; wan-indicator/wan-led-plan em CLI sem escrever LED. Stock switch_led também controla LAN; falta confirmar integração/exclusividade real antes de automatizar ledcli, não matar daemon. |
+| A24 | Parcial | Cold boot e recuperação após energia | Supervisor não presume NORMAL sem journal. Reconstrução explícita de controle NORMAL ou FAILOVER após boot, com perfil persistido, layout correspondente e recursos ausentes. Fallback exige boot ID diferente, snapshot exato, fencing e uptime mínimo de 360s antes de reemitir leases; journal antes de L3, cleanup preserva perfil. Implementação candidata publicada; helper boot ID passou em host (UUID, mesma/nova inicialização, registro 0600, recusa de truncamento/duplicados/symlink/FIFO). Integração e teste físico pendentes. |
+| A25 | Parcial | LED WAN / estado de saúde | Política verde/laranja/unknown e sondagem do gateway ativo implementadas; wan-indicator/wan-led-plan em CLI sem escrever LED; 12 casos de política passaram no host, indicação exige correspondência journal/layout. Stock switch_led também controla LAN; falta confirmar integração/exclusividade real antes de automatizar ledcli, não matar daemon. |
 | A26 | Parcial | UI de controle e integração stock | CLI/Lua/SPA agora distinguem ready e healthy; UI bloqueia retorno com amostra stale, adaptador não qualificado ou sem commissioning; teste Lua adicionado. Execução integrada, transporte/auth/CSRF e concorrência pendentes. |
 | A27 | Concluído | Telemetria reutilizável de build | build-metrics.py, build.log, metrics.csv 1s e summary.json comprovados nos builds 4/5; CPU, RAM/cache, swap, I/O, PIDs e OOM. |
 | A28 | Parcial | Reprodutibilidade da toolchain | Manifesto/contexto congelado, hash de chave pública, validação tar, stamp e Makefile integrados; 8+11 testes, stamp/dry-run passaram. Timeout agora exige recibo próprio e staging conferido. Preparador final verifica A/B e checkout limpo, fixa imagem Docker por ID, valida stock/timeout, congela tar/contexto e gera comando isolado com telemetria sem executar build. Recibo timeout vinculado ao contexto v2/stamp. Falta testar preparação com inputs/toolchain reais e verificar imagem final. |
@@ -49,7 +49,7 @@ Fonte canônica da infraestrutura: Obsidian `Infraestrutura/Homelab/`; este chec
 
 | ID | Status | Trabalho | Evidência atual / critério para concluir |
 | --- | --- | --- | --- |
-| B01 | Parcial | Cobertura de testes | Suite completa histórica RC0; testes isolados de proveniência (8+11), stamp, HMAC, timeout GNU x86_64, seis testes de pacote e crosscheck ASIC sintético passaram; dry-run Makefile pós-timeout passou. Novos 17 casos de política, helper de journal, timeout aninhado GNU e 15 casos de parser em lotes passaram isoladamente; testes de contexto v2/stamp e suite integral pós-commits ainda precisam execução. ARM e hardware pendentes. |
+| B01 | Parcial | Cobertura de testes | Suite completa histórica RC0; testes isolados de proveniência (8+11), stamp, HMAC, timeout GNU x86_64, seis testes de pacote e crosscheck ASIC sintético passaram; dry-run Makefile pós-timeout passou. Novos 17 casos de política, helper de journal, timeout aninhado GNU e 15 casos de parser em lotes passaram isoladamente; 4 casos de polling, 8 de compensação, 12 de LED e helper de boot ID passaram isoladamente; testes de contexto v2/stamp, preparação final e suite integral pós-commits ainda precisam execução. ARM e hardware pendentes. |
 | B02 | Parcial | Revisão técnica ponta a ponta | Auditoria anterior corrigiu wget stock, NIC access, writers, VID1/porta17, pool/DNS e probes. Revisão remota corrigiu confusão ready/healthy, journal não canônico, timeout aninhado e binding do recibo ARM; ainda faltam revisão integrada e gates físicos/dependências. |
 | B03 | Pendente | Plano e acesso de recovery independente | Confirmar operador/estação diretamente em LAN2–4, IP estático, backups e recuperação AX53/Proxmox, sem depender da VM100. |
 | B04 | Pendente | Validar bancada pré-build | Usar hardware/firmware já disponível ou testes isolados de componentes (sem novo build de firmware) para fechar evidências de A; não tocar trunk ativo sem recovery. |
@@ -74,6 +74,33 @@ Fonte canônica da infraestrutura: Obsidian `Infraestrutura/Homelab/`; este chec
 | D05 | Pendente | Falhas e reboot reais | NORMAL/fallback/transição interrompida, perda de energia, restart de supervisor, locks, journal, recuperação independente. |
 | D06 | Pendente | Observação e automático | Observar sem mudanças, validar histerese, autorização lab/commissioning vinculada ao código/perfil e testar auto/failback seguro. |
 | D07 | Pendente | Encerramento e autorização de produção | Evidências reais, riscos/rollback, inventário/topologia atualizados no Obsidian; não confundir candidato compilado com homologado. |
+
+## Quadro de implementação remota e validação
+
+Visão auxiliar por componente, sem criar ou eliminar gates. **Concluído** aqui refere-se estritamente ao componente delimitado e à evidência indicada, não ao item A/B inteiro. O status da tabela A/B continua soberano para liberar o firmware. Nenhum teste físico foi executado nesta rodada.
+
+| Referência / componente | Software delimitado | Validação no ambiente real | Restante |
+| --- | --- | --- | --- |
+| A07 / coletor e parser de crosscheck | Concluído | Pendente | Captura real e mapa Linux |
+| A10 / leitura autoritativa | Parcial | Pendente | Benchmark/ordem/ingress/exclusão; substituir stub somente com ABI comprovada |
+| A11 / isolamento VID1 | Parcial | Pendente | Dependências stock, tráfego em bancada, correção e rollback |
+| A12 / exclusão de writers | Parcial | Pendente | Provar filhos/binários/hotplug/reboot e corrigir caminhos descobertos |
+| A13 / ferramentas stock | Parcial | Parcial | Contratos restantes no ARM |
+| A14 / receita, recibo e verificador timeout | Concluído | Pendente | Cross-build e teste ARM, sem build de firmware |
+| A15 / HMAC e timeout aninhado | Parcial | Pendente | Suite pós-alterações e ARM/peer |
+| A16 / lifecycle controle e recuperação | Parcial | Pendente | Integração e FIB real |
+| A17 / UCI e verificador de controle | Concluído | Pendente | NIC, serviço e health real; mocks anteriores |
+| A18 / reservas | Pendente | Pendente | Inventário/leases/rotas e parâmetros reais |
+| A19 / transições e compensação | Parcial | Pendente | Mocks isolados aprovados, integração e fencing físico |
+| A20 / L3 contingência | Parcial | Pendente | Suite integrada, recursos e pool reais |
+| A21 / offload | Parcial | Pendente | Datapath residual, exclusão e restauração exata; sem unload forçado |
+| A22 / política pura e polling | Concluído | Pendente | Deadlines e integração no ARM/peer |
+| A23 / helper de journal | Concluído | Pendente | Integração e interrupção física |
+| A24 / cold boot | Parcial | Pendente | Helper UUID aprovado; recuperação integrada/real |
+| A25 / política pura de LED | Concluído | Pendente | Integração stock e propriedade do LED (automação ainda Parcial) |
+| A26 / UI | Parcial | Pendente | Transporte/CSRF, concorrência e suite |
+| A28 / preparação final | Parcial | Pendente | Testar preparador, contexto v2, inputs reais e imagem |
+| B01/B02 / testes e auditoria integrados | Parcial | Pendente | Suite completa atual, toolchain e provas físicas |
 
 ## Evidências e referências
 

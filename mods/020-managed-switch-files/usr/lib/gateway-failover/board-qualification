@@ -43,9 +43,9 @@ control_matches() {
 offload_off() {
     local modules
     modules=$(cat /proc/modules) || return 1
-    if printf '%s\n' "$modules" | grep -Ei '^(ecm|ecm_ovs|qca_nss_ecm|shortcut_fe|shortcut_fe_cm|shortcut_fe_ipv6|fast_classifier|sfe|qca_nss_ppe|ppe_drv)([[:space:]]|$)' >/dev/null; then return 1; fi
+    if printf '%s\n' "$modules" | grep -Ei '^(ecm|ecm_ovs|qca_nss_ecm|shortcut_fe|shortcut_fe_cm|shortcut_fe_ipv6|shortcut_fe_drv|fast_classifier|sfe|qca_nss_ppe|ppe_drv)([[:space:]]|$)' >/dev/null; then return 1; fi
     # A built-in driver may not appear in /proc/modules.
-    for mod in ecm ecm_ovs shortcut_fe shortcut_fe_cm shortcut_fe_ipv6 fast_classifier qca_nss_ppe ppe_drv; do
+    for mod in ecm ecm_ovs qca_nss_ecm shortcut_fe shortcut_fe_cm shortcut_fe_ipv6 shortcut_fe_drv fast_classifier sfe qca_nss_ppe ppe_drv; do
         [ ! -d "/sys/module/$mod" ] || return 1
     done
 }
@@ -390,13 +390,13 @@ case "${1:-}" in
         }
         fo_wait_wan_trial;;
     wan-indicator)
-        if layout_matches primary && gf_l3_off && native_off; then
+        if gf_journal_is "$DATA/journal" stable:NORMAL && layout_matches primary && gf_l3_off && native_off; then
             result=$(health) || { echo unknown; exit 0; }
             rc=2
             if [ "$result" = healthy ]; then rc=0; primary_forwarding || rc=$?; fi
             layout_matches primary && control_matches || { echo unknown; exit 0; }
             fo_wan_indicator primary "$(fo_signed_probe primary "$result" "$rc")"
-        elif layout_matches fallback && gf_probe_available && native_off && owned_rules && gf_l3_verify; then
+        elif gf_journal_is "$DATA/journal" stable:FAILOVER && layout_matches fallback && gf_probe_available && native_off && owned_rules && gf_l3_verify; then
             # Confirm the selected source's FIB path before testing either
             # external address. This is router connectivity, not a client
             # throughput or DNS availability claim.
