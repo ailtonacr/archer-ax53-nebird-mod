@@ -13,7 +13,13 @@ mkdir -p "$lib" "$data/gateway-failover" "$data/managed-switch" "$run"
 for file in process-lock.sh vendor-guard.sh control-profile.sh managed-profile.sh transaction-profile.sh vid1-transition.sh; do
     cp "$SOURCE/$file" "$lib/$file"
 done
-cp "$SOURCE/rtl-ownership" "$lib/rtl-ownership"
+if sh -c 'set -o pipefail' 2>/dev/null; then
+    cp "$SOURCE/rtl-ownership" "$lib/rtl-ownership"
+else
+    # Debian dash in the offline Docker toolchain lacks pipefail, which target
+    # BusyBox ash supports; run the private test copy under bash instead.
+    sed '1s|^#!/bin/sh$|#!/bin/bash|' "$SOURCE/rtl-ownership" > "$lib/rtl-ownership"
+fi
 cp "$ROOT/scripts/rtl-snapshot.awk" "$lib/rtl-snapshot.awk"
 chmod 0755 "$lib/rtl-ownership"
 : > "$lib/rtl-vlan-batch.awk"
