@@ -1,6 +1,6 @@
 # AX53 — Checklist de implementação e homologação do failover
 
-Atualizado: 2026-12-05. Branch: `feat/managed-switch-router-on-a-stick`. Checkpoint de implementação publicado: `3aef1f7e1fbeee9582500dcd125780a5dc772737` (seguido deste fechamento de evidências). Produção: Build 2. Último candidato histórico: Build 5, não instalado.
+Atualizado: 2026-12-05. Branch: `feat/managed-switch-router-on-a-stick`. Checkpoint de implementação publicado: `c6082bd51edf24fcde77f20fd22554b4d2a09338` (seguido deste fechamento de evidências). Produção: Build 2. Último candidato histórico: Build 5, não instalado.
 
 ## Regras obrigatórias
 
@@ -37,7 +37,7 @@ Fonte canônica da infraestrutura: Obsidian `Infraestrutura/Homelab/`; este chec
 | A19 | Parcial | Fencing e transferência do gateway | Transições, máscaras e probes implementados; compensação de abertura/trial/reconexão parcial exige layout conhecido e L3 off antes de restaurar contingência. Matriz de injeção por posição inclui etapas repetidas e falha durante compensação; 164 cenários host aprovados em cópia do módulo com blob db24283be7c443cd69ea6d988e15d73c1c92e83d conferido; falta execução integrada e readback/ownership físico contra split-brain. |
 | A20 | Parcial | L3 de contingência | Parser agora protege VM100 .113 e DNS no bloco LAN futuro 172.24/13; testes de conflito passam. Falta comprovar pool, leases, ferramentas reais, IPv6 e ownership. |
 | A21 | Parcial | Offload e serviços nativos | ECM e Shortcut-FE ativos no Build2; prepare-ecm agora para os dois connection managers na ordem SFE→ECM e confirma estado sob freeze. Datapath SFE residual e restauração exata continuam bloqueantes; sem unload forçado. |
-| A22 | Parcial | Política de observação e failover automático | Código remoto distingue ready (trial WAN) de healthy (encaminhamento confirmado); not-ready autenticado é unknown, não uma autorização de takeover; revalida layout e descarta contadores antigos. 17 casos da política passaram no sandbox com blob Git conferido; execução integrada pendente. Adicionado polling WAN isolada (até 5 tentativas; erro de autenticação/layout interrompe) e revalidação única antes de reconectar; 4 cenários de polling e 8 de retorno/compensação passaram em mocks isolados (blobs conferidos); execução integrada ainda pendente. Faltam deadlines ARM, temporização real DHCP e validação de peer. |
+| A22 | Parcial | Política de observação e failover automático | Código remoto distingue ready (trial WAN) de healthy (encaminhamento confirmado); not-ready autenticado é unknown, não uma autorização de takeover (26 casos host de política, blob ce786bb16ed51515f78b1559171665af140fa7f1 conferido); revalida layout e descarta contadores antigos. 17 casos da política passaram no sandbox com blob Git conferido; execução integrada pendente. Adicionado polling WAN isolada (até 5 tentativas; erro de autenticação/layout interrompe) e revalidação única antes de reconectar; 4 cenários de polling e 8 de retorno/compensação passaram em mocks isolados (blobs conferidos); execução integrada ainda pendente. Faltam deadlines ARM, temporização real DHCP e validação de peer. |
 | A23 | Parcial | Journal e recuperação de transições interrompidas | Journal estrito compartilhado entre CLI, switch, guard e plataforma; gravação durável por temporário exclusivo, recusa registros conflitantes e preserva evidência. Testes do helper em sandbox passaram (duplicados, conflito, ausência, truncamento, NUL, symlink, FIFO e preservação de evidências); validação integrada/filhos e recuperação física pendentes. |
 | A24 | Parcial | Cold boot e recuperação após energia | Supervisor não presume NORMAL sem journal. Reconstrução explícita de controle NORMAL ou FAILOVER após boot, com perfil persistido, layout correspondente e recursos ausentes. Fallback exige boot ID diferente, snapshot exato, fencing e uptime mínimo de 360s antes de reemitir leases; journal antes de L3, cleanup preserva perfil. Implementação candidata publicada; helper boot ID passou em host (UUID, mesma/nova inicialização, registro 0600, recusa de truncamento/duplicados/symlink/FIFO). Integração e teste físico pendentes. |
 | A25 | Parcial | LED WAN / estado de saúde | Política verde/laranja/unknown e sondagem do gateway ativo implementadas; wan-indicator/wan-led-plan em CLI sem escrever LED; 12 casos de política passaram no host, indicação exige correspondência journal/layout. Stock switch_led também controla LAN; falta confirmar integração/exclusividade real antes de automatizar ledcli, não matar daemon. |
@@ -89,12 +89,12 @@ Visão auxiliar por componente, sem criar ou eliminar gates. **Concluído** aqui
 | A14 / receita, recibo e verificador timeout | Concluído | Pendente | Cross-build e teste ARM, sem build de firmware |
 | A15 / HMAC e timeout aninhado | Parcial | Pendente | Suite pós-alterações e ARM/peer |
 | A16 / lifecycle controle e recuperação | Parcial | Pendente | Integração e FIB real |
-| A17 / UCI e verificador de controle | Concluído | Pendente | NIC, serviço e health real; mocks anteriores |
+| A17 / UCI e verificador de controle/FIB | Concluído | Pendente | NIC, serviço, health e firewall/NAT reais; mocks de FIB aprovados |
 | A18 / reservas | Pendente | Pendente | Inventário/leases/rotas e parâmetros reais |
-| A19 / transições e compensação | Parcial | Pendente | Mocks isolados aprovados, integração e fencing físico |
+| A19 / transições e compensação | Parcial | Pendente | 164 injeções isoladas aprovadas, integração e fencing físico |
 | A20 / L3 contingência | Parcial | Pendente | Suite integrada, recursos e pool reais |
 | A21 / offload | Parcial | Pendente | Datapath residual, exclusão e restauração exata; sem unload forçado |
-| A22 / política pura e polling | Concluído | Pendente | Deadlines e integração no ARM/peer |
+| A22 / política pura e polling | Concluído | Pendente | 26 novos casos de ambiguidade aprovados; deadlines e integração no ARM/peer |
 | A23 / helper de journal | Concluído | Pendente | Integração e interrupção física |
 | A24 / cold boot | Parcial | Pendente | Helper UUID aprovado; recuperação integrada/real |
 | A25 / política pura de LED | Concluído | Pendente | Integração stock e propriedade do LED (automação ainda Parcial) |
