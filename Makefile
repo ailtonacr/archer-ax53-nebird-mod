@@ -47,6 +47,7 @@ test-firmware:
 	sh -n scripts/collect-rtl-vlan-inventory.sh
 	$(PYTHON) scripts/test-rtl-vlan-inventory.py
 	$(PYTHON) scripts/test-build-gate.py
+	$(PYTHON) scripts/test-build-input-manifest.py
 
 test-md5-fix: $(TARGET)
 	$(PYTHON) scripts/test-md5-fix.py $(TARGET)
