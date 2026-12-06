@@ -3,8 +3,10 @@
 # Run inside an isolated test environment, never during a live transition.
 set -eu
 export LC_ALL=C
-candidate=${1:-timeout}
-command -v "$candidate" >/dev/null 2>&1 || { echo 'timeout missing' >&2; exit 1; }
+candidate=$(command -v "${1:-timeout}") || { echo 'timeout missing' >&2; exit 1; }
+[ -f "$candidate" ] && [ -x "$candidate" ] || exit 1
+before=$(sha256sum "$candidate") || exit 1
+before=${before%% *}
 command -v sh >/dev/null 2>&1
 umask 077
 tmp=$(mktemp -d)
@@ -60,3 +62,6 @@ until child_inert; do
     n=$((n+1)); sleep 1
 done
 printf '%s\n' 'OK: timeout preserves status/output, TERM deadline, KILL grace and descendant group termination'
+after=$(sha256sum "$candidate") || exit 1
+[ "${after%% *}" = "$before" ] || fail 'candidate changed during test'
+printf 'timeout_contract=1\nmachine=%s\ntimeout_sha256=%s\n' "$(uname -m)" "$before"
