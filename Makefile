@@ -25,7 +25,7 @@ $(TARGET): $(SRCS)
 test: test-firmware
 
 test-firmware:
-	bash -n apply-mods.sh mods/011-devssh.sh mods/020-managed-switch.sh scripts/stamp-switch-build.sh
+	for f in apply-mods.sh mods/011-devssh.sh mods/020-managed-switch.sh scripts/stamp-switch-build.sh; do bash -n "$f" || exit 1; done
 	python3 -m py_compile scripts/patch-managed-switch-menu.py scripts/patch-gateway-vendor-guards.py
 	node --input-type=module --check < src/web/ManagedSwitchPage-AX.js
 	sh -n mods/011-devssh-files/etc/init.d/devssh
@@ -39,6 +39,7 @@ test-firmware:
 	sh -n mods/020-managed-switch-files/etc/init.d/gateway-failover
 	for f in mods/020-managed-switch-files/usr/lib/gateway-failover/*.sh mods/020-managed-switch-files/usr/lib/gateway-failover/board-adapter mods/020-managed-switch-files/usr/lib/gateway-failover/qualified-platform scripts/test-gateway-transition.sh; do sh -n "$$f" || exit 1; done
 	sh scripts/test-gateway-failover.sh
+	sh scripts/test-gateway-transition.sh
 	sh scripts/test-gateway-boot-identity.sh
 	sh scripts/test-gateway-journal.sh
 	for f in mods/020-managed-switch-files/usr/lib/gateway-failover/board-qualification mods/020-managed-switch-files/usr/lib/gateway-failover/rtl-readback mods/020-managed-switch-files/usr/lib/gateway-failover/rtl-getter-probe openwrt/gateway-failover/* scripts/test-gateway-control.sh; do sh -n "$$f" || exit 1; done

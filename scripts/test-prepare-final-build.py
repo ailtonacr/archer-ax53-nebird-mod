@@ -28,6 +28,8 @@ class PreparationTests(unittest.TestCase):
             for name, kind, value in records:
                 entry = tarfile.TarInfo(name)
                 entry.type = kind
+                if name == "nested/task":
+                    entry.mode = 0o4755
                 if kind == tarfile.REGTYPE:
                     entry.size = len(value)
                     tar.addfile(entry, io.BytesIO(value))
@@ -51,7 +53,7 @@ class PreparationTests(unittest.TestCase):
         m.extract_source(self.archive, self.workspace)
         self.assertEqual((self.workspace / "nested/link").readlink().as_posix(), "../BUILD")
         self.assertEqual((self.workspace / "nested/task").read_bytes(), b"task")
-        self.assertEqual((self.workspace / "nested/task").stat().st_mode & 0o7777, 0o644)
+        self.assertEqual((self.workspace / "nested/task").stat().st_mode & 0o7777, 0o755)
         self.assertEqual((self.workspace / "nested").stat().st_mode & 0o7777, 0o755)
 
     def test_bad_archives_write_nothing(self):
