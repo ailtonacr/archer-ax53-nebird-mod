@@ -254,20 +254,31 @@ reconcile() {
         *) phase=$physical; reset_samples;;
     esac
 }
-# Reuse the already qualified primary sample; never run a second WAN probe
-# in the watchdog. The fallback peer sample is readiness, not WAN health.
-# LED errors are deliberately separate from the saved network decision.
-publish_primary_led_sample() {
-    local color boot journal
+# LED errors are separate from the saved network decision. Never use peer
+# recovery readiness as active fallback WAN health. The optional fallback
+# probe has its own short budget and cannot replace a primary sample.
+publish_supervised_led_sample() {
+    local color boot journal stamp
     gf_led_bridge_enabled "$DATA/gateway-failover/wan-led.conf" || return 0
     [ "$(cat "$MONITOR_REQUEST" 2>/dev/null)" = auto ] || return 0
-    gf_journal_is "$JOURNAL" stable:NORMAL || return 0
-    color=$(fo_wan_indicator primary "$1") || return 0
-    case "$color" in green|orange) ;; *) return 0;; esac
     gf_led_daemon_uses_shim || return 0
-    boot=$(gf_boot_id_current) || return 0
     journal=$(gf_journal_read "$JOURNAL") || return 0
-    gf_led_publish "$RUN/ax53-wan-led.state" "$boot" "$journal" "$2" "$color" || return 1
+    case "$journal" in
+        stable:NORMAL)
+            color=$(fo_wan_indicator primary "$1") || return 0
+            stamp=$2;;
+        stable:FAILOVER)
+            # At shorter intervals, the optional probe could consume an
+            # entire cycle. Leave LED health unknown rather than delay it.
+            [ "$interval" -ge 5 ] || return 0
+            color=$(timeout -k 1 2 "$ADAPTER" wan-indicator 2>/dev/null) || return 0
+            stamp=$(monotonic_now) || return 1;;
+        *) return 0;;
+    esac
+    case "$color" in green|orange) ;; *) return 0;; esac
+    boot=$(gf_boot_id_current) || return 0
+    gf_journal_is "$JOURNAL" "$journal" || return 1
+    gf_led_publish "$RUN/ax53-wan-led.state" "$boot" "$journal" "$stamp" "$color" || return 1
     # Renderer is best-effort and independently bounded.
     timeout -k 1 1 "$LIB/led-shim/ledcli" --refresh || return 1
 }
@@ -295,9 +306,9 @@ tick() {
             grep -Eq '^enabled=(1|"1")$' "$DATA/managed-switch/config" ||
             die "observation requires managed profile"
     fi
-    # Drop previous primary indication before live reconciliation. Failed
-    # preflight or a hung sample must not preserve an old observation.
-    if [ "$mode" = auto ] && gf_journal_is "$JOURNAL" stable:NORMAL; then
+    # Drop previous indication before live reconciliation. Failed
+    # preflight or a hung sample must not preserve old WAN health.
+    if [ "$mode" = auto ]; then
         rm -f "$RUN/ax53-wan-led.state" || :
     fi
     reconcile
@@ -334,7 +345,7 @@ tick() {
             takeover|return) transition "$action";;
             none)
                 if [ "$tick_source" = supervised ]; then
-                    publish_primary_led_sample "$probe" "$last" ||
+                    publish_supervised_led_sample "$probe" "$last" ||
                         { rm -f "$RUN/ax53-wan-led.state" || :; logger -t ax53-failover "WAN LED refresh failed" 2>/dev/null || :; }
                 fi;;
         esac
