@@ -44,6 +44,16 @@ class PreparationTests(unittest.TestCase):
         self.assertEqual((self.workspace / "rootfs/etc/TZ").readlink().as_posix(), "/tmp/TZ")
         self.assertEqual((self.workspace / "BUILD").read_bytes(), b"1\n")
 
+    def test_materialize_files_before_symlinks_and_strip_special_bits(self):
+        self.make_tar([("nested/link", tarfile.SYMTYPE, "../BUILD"),
+                       ("nested/task", tarfile.REGTYPE, b"task"),
+                       ("BUILD", tarfile.REGTYPE, b"1\n")])
+        m.extract_source(self.archive, self.workspace)
+        self.assertEqual((self.workspace / "nested/link").readlink().as_posix(), "../BUILD")
+        self.assertEqual((self.workspace / "nested/task").read_bytes(), b"task")
+        self.assertEqual((self.workspace / "nested/task").stat().st_mode & 0o7777, 0o644)
+        self.assertEqual((self.workspace / "nested").stat().st_mode & 0o7777, 0o755)
+
     def test_bad_archives_write_nothing(self):
         for records in (
             [("../outside", tarfile.REGTYPE, b"x")],

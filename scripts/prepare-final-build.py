@@ -65,9 +65,29 @@ def extract_source(archive, workspace):
             for ancestor in name.parents:
                 if ancestor in entries and not entries[ancestor].isdir():
                     raise ValueError("archive member under a non-directory")
-        # The archive is from the verified Git commit; all paths/types above
-        # have been checked. Fully_trusted preserves stock symlink targets.
-        tar.extractall(workspace, members=members, filter="fully_trusted")
+        # Materialize only the validated types, without tar.extractall.
+        # Python 3.11 lacks extraction filters on some distributions.
+        # Directories first, regular files next, symlink leaves last. Never
+        # restore archive ownership, setuid bits or follow a link target.
+        directories = set()
+        for name, member in entries.items():
+            directories.update(a for a in name.parents if a.parts)
+            if member.isdir():
+                directories.add(name)
+        for name in sorted(directories, key=lambda n: (len(n.parts), str(n))):
+            workspace.joinpath(*name.parts).mkdir(mode=0o700, exist_ok=False)
+        for name, member in entries.items():
+            if not member.isfile():
+                continue
+            dest = workspace.joinpath(*name.parts)
+            with tar.extractfile(member) as src, dest.open("xb") as out:
+                shutil.copyfileobj(src, out)
+            dest.chmod(0o755 if member.mode & 0o111 else 0o644)
+        for name, member in entries.items():
+            if member.issym():
+                workspace.joinpath(*name.parts).symlink_to(member.linkname)
+        for name in sorted(directories, key=lambda n: (-len(n.parts), str(n))):
+            workspace.joinpath(*name.parts).chmod(0o755)
 
 
 def prepare(args):
