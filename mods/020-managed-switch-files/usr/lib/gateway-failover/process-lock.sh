@@ -154,3 +154,34 @@ gf_journal_write() {
     fi
     sync && gf_journal_is "$file" "$value"
 }
+
+# Boot identity: verify exact canonical kernel UUID, not an uptime guess.
+gf_boot_id_read() {
+    local file="$1" value bytes
+    [ -f "$file" ] && [ ! -L "$file" ] || return 1
+    IFS= read -r value < "$file" || return 1
+    # procfs boot_id has zero stat size; read a bounded textual record.
+    bytes=$(wc -c < "$file") || return 1
+    [ "$bytes" -eq 37 ] || return 1
+    printf '%s\n' "$value" | LC_ALL=C awk '
+        length($0)==36 && $0~/^[0-9a-f]+-[0-9a-f]+-[0-9a-f]+-[0-9a-f]+-[0-9a-f]+$/ {
+            split($0,a,"-");if(length(a[1])==8&&length(a[2])==4&&length(a[3])==4&&length(a[4])==4&&length(a[5])==12){print;ok=1}
+        } END{exit !ok}'
+}
+gf_boot_id_current() { gf_boot_id_read /proc/sys/kernel/random/boot_id; }
+gf_boot_id_changed() {
+    local old current
+    old=$(gf_boot_id_read "$1") && current=$(gf_boot_id_current) || return 1
+    [ "$old" != "$current" ]
+}
+gf_boot_id_record() {
+    local file="$1" value tmp
+    value=$(gf_boot_id_current) || return 1
+    [ ! -L "$file" ] || return 1
+    [ ! -e "$file" ] || [ -f "$file" ] || return 1
+    tmp=$(mktemp "$file.tmp.XXXXXX") || return 1
+    if ! chmod 0600 "$tmp" || ! printf '%s\n' "$value" > "$tmp" || ! sync || ! mv "$tmp" "$file"; then
+        rm -f "$tmp"; return 1
+    fi
+    sync && [ "$(gf_boot_id_read "$file")" = "$value" ]
+}

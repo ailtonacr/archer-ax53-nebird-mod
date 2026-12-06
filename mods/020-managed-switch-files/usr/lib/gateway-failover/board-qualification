@@ -201,6 +201,22 @@ control_linux_absent() {
     [ ! -e "/sys/class/net/$GF_CONTROL_IF" ] &&
         gf_control_chains_absent && gf_probe_available && gf_control_route_available
 }
+control_boot_layout() {
+    local state
+    state=$(gf_journal_read "$DATA/journal") || return 1
+    case "$state" in
+        stable:NORMAL) layout_matches primary && echo primary;;
+        stable:FAILOVER)
+            # Exact takeover profile + new kernel boot + known physical
+            # fencing are mandatory. Never restore through a stock reset.
+            gf_boot_id_changed "$DATA/transaction.boot" &&
+                cmp -s "$DATA/platform.conf" "$DATA/transaction.profile" &&
+                cmp -s "$DATA/board.conf" "$DATA/transaction.board" &&
+                cmp -s "$DATA/../managed-switch/config" "$DATA/transaction.managed" &&
+                layout_matches fallback && echo fallback;;
+        *) return 1;;
+    esac
+}
 control_maintenance_gate() {
     local run="${GF_RUN_ROOT:-/var/run}" mode intent
     gf_lock_owned_by_ancestor "$run/ax53-network.lock" || return 1
@@ -210,7 +226,7 @@ control_maintenance_gate() {
     case "$1" in
         boot|boot-cleanup)
             case "$mode" in disabled|observe|lab|auto) ;; *) return 1;; esac
-            gf_journal_is "$DATA/journal" stable:NORMAL && control_profile_matches && layout_matches primary || return 1
+            control_profile_matches && control_boot_layout >/dev/null || return 1
             if [ "$1" = boot ]; then [ "$intent" = none ] && control_linux_absent || return 1
             else [ "$intent" = boot ] || return 1; fi;;
         install|remove|recover)
@@ -249,14 +265,14 @@ control_begin() {
     sync && [ "$(control_intent)" = "$1" ]
 }
 prepare_control_linux() {
-    local operation="${1:-install}"
+    local operation="${1:-install}" target=primary
     control_maintenance_gate "$operation" || return 1
     gf_health_key_ok "$KEY" && gf_hmac_selftest || return 1
     command -v vconfig >/dev/null && command -v sysctl >/dev/null || return 1
     [ -d /sys/class/net/eth1 ] && control_linux_absent || return 1
     case "$operation" in
         install) [ ! -e "$DATA/control.profile" ] && [ ! -L "$DATA/control.profile" ] || return 1;;
-        boot) control_profile_matches || return 1;;
+        boot) control_profile_matches && target=$(control_boot_layout) || return 1;;
         *) return 1;;
     esac
     control_begin "$operation" || return 1
@@ -267,9 +283,13 @@ prepare_control_linux() {
         [ -d "/sys/class/net/$GF_CONTROL_IF" ] &&
         printf '1\n' > "/proc/sys/net/ipv6/conf/$GF_CONTROL_IF/disable_ipv6" &&
         gf_ip -4 addr add "$GF_CONTROL_IP/30" dev "$GF_CONTROL_IF" &&
-        gf_ip link set dev "$GF_CONTROL_IF" up &&
-        gf_probe_install &&
-        control_matches && gf_probe_verify && layout_matches primary || return 1
+        gf_ip link set dev "$GF_CONTROL_IF" up || return 1
+    case "$target" in
+        primary) gf_probe_install && gf_probe_verify || return 1;;
+        fallback) gf_probe_available || return 1;;
+        *) return 1;;
+    esac
+    control_matches && layout_matches "$target" || return 1
     rm -f "$DATA/control.pending" && sync
 }
 remove_control_linux() {
@@ -306,7 +326,7 @@ recover_control_linux() {
         gf_control_remove_partial && gf_probe_remove && control_linux_absent || return 1
     if [ "$operation" = boot-cleanup ]; then
         # Keep persistent ownership; the operator can explicitly retry boot.
-        layout_matches primary && control_profile_matches || return 1
+        control_boot_layout >/dev/null && control_profile_matches || return 1
         rm -f "$DATA/control.pending" && sync
     else
         { layout_matches primary || layout_matches unarmed; } || return 1

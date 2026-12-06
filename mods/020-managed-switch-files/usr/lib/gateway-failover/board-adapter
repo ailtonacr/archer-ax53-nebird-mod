@@ -65,6 +65,7 @@ case "${1:-}" in
     commission-token) platform commission-token;;
     takeover) gf_takeover;;
     verify-takeover) gf_verify_takeover;;
+    verify-fallback-boot|rebuild-fallback-l3) platform "$1";;
     return) gf_return;;
     verify-return) gf_verify_return;;
     recover-isolated) gf_recover_isolated;;

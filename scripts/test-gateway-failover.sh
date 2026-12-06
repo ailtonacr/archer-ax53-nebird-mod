@@ -105,8 +105,11 @@ for n in 1 2 3 4 5 6 7; do tick; done
 grep -qx stable:NORMAL "$GF_DATA_ROOT/gateway-failover/journal"
 sh "$CLI" manual-takeover --confirmed-local-lab
 grep -qx stable:FAILOVER "$GF_DATA_ROOT/gateway-failover/journal"
-if sh "$CLI" restore-control-boot --confirmed-local-lab; then exit 1; fi
-if sh "$CLI" cleanup-control-boot --confirmed-local-lab; then exit 1; fi
+if sh "$CLI" restore-fallback-boot; then exit 1; fi
+# A real adapter must verify boot ID, exact profile, fencing and lease wait.
+# This fake adapter has no verify-fallback-boot operation, so it refuses.
+if sh "$CLI" restore-fallback-boot --confirmed-local-lab; then exit 1; fi
+grep -qx stable:FAILOVER "$GF_DATA_ROOT/gateway-failover/journal"
 if sh "$CLI" set-disabled; then exit 1; fi
 echo healthy > "$GF_DATA_ROOT/probe"
 if sh "$CLI" manual-return --confirmed-local-lab; then exit 1; fi

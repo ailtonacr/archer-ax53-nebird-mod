@@ -400,13 +400,31 @@ case "${1:-}" in
         [ "$#" -eq 2 ] && [ "$2" = --confirmed-local-lab ] || die "independent local recovery access required"
         acquire; read_conf
         [ ! -e "$SWITCH_PENDING" ] && [ ! -L "$SWITCH_PENDING" ] || die "managed-switch transition pending"
-        gf_journal_is "$JOURNAL" stable:NORMAL || die "boot repair requires verified normal journal"
+        gf_journal_stable "$JOURNAL" || die "boot repair requires a stable journal"
         freeze_writers diagnostic
         # No gateway claim, ASIC mutation or primary reconnection. The board
         # independently verifies primary layout and exact resource ownership.
         bounded_adapter 90 "$1" || die "control boot repair incomplete; preserve durable intent"
         rm -f "$STATE"
         say "control boot repair completed; normal qualification still required"
+        ;;
+    restore-fallback-boot)
+        [ "$#" -eq 2 ] && [ "$2" = --confirmed-local-lab ] || die "independent local recovery access required"
+        acquire; read_conf
+        case "$mode" in lab|auto) ;; *) die "owned policy required";; esac
+        [ ! -e "$SWITCH_PENDING" ] && [ ! -L "$SWITCH_PENDING" ] || die "managed switch transition pending"
+        gf_journal_is "$JOURNAL" stable:FAILOVER || die "fallback journal required"
+        freeze_writers diagnostic
+        adapter_ok || die "restore control link and qualify fallback layout first"
+        if [ "$mode" = auto ]; then auto_allowed || die "commissioning invalid"; fi
+        bounded_adapter 20 verify-fallback-boot || die "fallback boot prerequisites not met (including lease expiry)"
+        gf_journal_write "$JOURNAL" pending:takeover || die "cannot persist fallback repair intent"
+        bounded_adapter 180 rebuild-fallback-l3 && bounded_adapter 25 verify-takeover ||
+            die "fallback boot repair incomplete; pending journal retained"
+        gf_journal_write "$JOURNAL" stable:FAILOVER || die "cannot persist verified fallback"
+        policy="$mode:$interval:$fail_samples:$recovery_samples:$auto_return"
+        phase=FAILOVER; reset_samples; save_state
+        say "fallback services reconstructed without reconnecting primary"
         ;;
     prepare-ecm)
         [ "$#" -eq 2 ] && [ "$2" = --confirmed-local-lab ] || die "local recovery access required"

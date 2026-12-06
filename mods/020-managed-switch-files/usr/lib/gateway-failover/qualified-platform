@@ -94,7 +94,19 @@ snapshot_profile() {
         mv "$DATA/transaction.profile.tmp.$$" "$DATA/transaction.profile" &&
         mv "$DATA/transaction.board.tmp.$$" "$DATA/transaction.board" &&
         mv "$DATA/transaction.managed.tmp.$$" "$DATA/transaction.managed" &&
-        sync && profile_matches && record_step snapshot-profile
+        sync && profile_matches && gf_boot_id_record "$DATA/transaction.boot" && record_step snapshot-profile
+}
+fallback_boot_gate() {
+    local expected="$1" elapsed
+    gf_lock_owned_by_ancestor "$RUN/ax53-network.lock" &&
+        gf_journal_is "$DATA/journal" "$expected" && profile_matches &&
+        gf_boot_id_changed "$DATA/transaction.boot" &&
+        rtl_verify fallback "$control" && gf_probe_available &&
+        gf_l3_off && "$QUAL" verify-native-services-off && "$QUAL" verify-l3-off || return 1
+    # Leases are volatile and the configured fallback lease is five minutes.
+    # Require at least six minutes of THIS kernel boot before reissuing DHCP.
+    elapsed=$(awk 'NR==1&&$1~/^[0-9]+\.[0-9]+$/{print int($1);ok=1}END{exit !ok}' /proc/uptime) || return 1
+    [ "$elapsed" -ge 360 ]
 }
 require_recovery() {
     journal_pending && profile_matches &&
@@ -118,6 +130,16 @@ case "${1:-}" in
 esac
 preflight || fail "unqualified board"
 case "$1" in
+    verify-fallback-boot) fallback_boot_gate stable:FAILOVER;;
+    rebuild-fallback-l3)
+        fallback_boot_gate pending:takeover &&
+            record_step rebuild-fallback-l3 &&
+            gf_l3_prepare_firewall && gf_firewall_verify &&
+            rtl_verify fallback "$control" && gf_l3_claim &&
+            rtl_verify fallback "$control" && gf_l3_start_routing &&
+            rtl_verify fallback "$control" && gf_l3_start_dns &&
+            rtl_verify fallback "$control" && gf_l3_verify &&
+            "$QUAL" verify-l3-fallback && gf_boot_id_record "$DATA/transaction.boot";;
     primary-layout) rtl_verify primary "$control" && gf_probe_verify;;
     snapshot-profile) snapshot_profile;;
     verify-isolated-layout) rtl_verify fenced "$control";;
