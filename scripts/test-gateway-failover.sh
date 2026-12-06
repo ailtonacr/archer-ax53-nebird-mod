@@ -88,6 +88,15 @@ if sh "$CLI" set-auto; then exit 1; fi
 if sh "$CLI" authorize-auto --validated-local-lab; then exit 1; fi
 if sh "$CLI" prepare-ecm; then exit 1; fi
 sh "$CLI" prepare-ecm --confirmed-local-lab
+# Full diagnostic guard checks only: never invoke the hardware collector.
+for budget in 0 301 01 bad; do
+    if sh "$CLI" diagnose-full-layout --confirmed-local-lab "$budget"; then exit 1; fi
+done
+if sh "$CLI" diagnose-full-layout 30; then exit 1; fi
+ln -s "$tmp/missing" "$GF_RUN_ROOT/gateway-failover.arm.pending"
+if sh "$CLI" prepare-control-linux --confirmed-local-lab; then exit 1; fi
+[ -L "$GF_RUN_ROOT/gateway-failover.arm.pending" ]
+rm "$GF_RUN_ROOT/gateway-failover.arm.pending"
 if sh "$CLI" prepare-control-linux; then exit 1; fi
 sh "$CLI" prepare-control-linux --confirmed-local-lab
 sh "$CLI" remove-control-linux --confirmed-local-lab

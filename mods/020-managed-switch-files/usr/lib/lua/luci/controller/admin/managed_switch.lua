@@ -216,6 +216,18 @@ local function op_gateway_status()
     return reply(data)
 end
 
+-- The UI represents a fresh qualified observation, not the physical LED.
+-- Never start/stop switch_led or run ledcli from this endpoint.
+local function op_gateway_wan_indicator()
+    local rc, output = run_cli({"wan-indicator"}, FAILOVER_CLI)
+    if rc~=0 then return error_reply("wan_indicator_failed","WAN health unavailable") end
+    local value=output:match("^%s*(%a+)%s*$")
+    if value~="green" and value~="orange" and value~="unknown" then
+        return error_reply("wan_indicator_failed","invalid WAN indicator")
+    end
+    return reply({indicator=value,physical_led="stock"})
+end
+
 local function op_gateway_policy(command)
     local rc, output = run_cli({command}, FAILOVER_CLI)
     if rc ~= 0 then return error_reply("gateway_policy_failed", output) end
@@ -398,6 +410,7 @@ function dispatch(body)
         if operation == "status" then return op_status()
         elseif operation == "physical" then return op_physical()
         elseif operation == "gateway_status" then return op_gateway_status()
+        elseif operation == "gateway_wan_indicator" then return op_gateway_wan_indicator()
         elseif operation == "gateway_network" then return op_network_profile(body,false)
         elseif operation == "gateway_network_save" then return op_network_profile(body,true)
         elseif operation == "gateway_auto" then return op_gateway_policy("set-auto")

@@ -95,6 +95,13 @@ cp "$FILES/usr/sbin/ax53-failover" "$R/usr/sbin/ax53-failover"
 for file in board-adapter qualified-platform board-qualification rtl-readback rtl-readback.awk rtl-getter-probe rtl-getter.awk rtl-log-delta.awk control-profile.sh control-contract.sh health-auth.sh core.sh layout.sh rtl8367s.sh transition.sh vendor-guard.sh platform-l3.sh primary-probe.sh process-lock.sh transaction-profile.sh offload-policy.sh managed-profile.sh commission-profile.sh; do
   cp "$FILES/usr/lib/gateway-failover/$file" "$R/usr/lib/gateway-failover/$file"
 done
+# Stage the complete diagnostic reader from its single canonical source.
+# It is never invoked by the watchdog or treated as production authority.
+cp "$PROJECT_ROOT/scripts/collect-rtl-vlan-batch.sh" "$R/usr/lib/gateway-failover/rtl-full-diagnostic"
+cp "$PROJECT_ROOT/scripts/rtl-vlan-batch.awk" "$R/usr/lib/gateway-failover/rtl-vlan-batch.awk"
+cp "$PROJECT_ROOT/scripts/rtl-snapshot.awk" "$R/usr/lib/gateway-failover/rtl-snapshot.awk"
+chmod 0755 "$R/usr/lib/gateway-failover/rtl-full-diagnostic"
+chmod 0644 "$R/usr/lib/gateway-failover/rtl-vlan-batch.awk" "$R/usr/lib/gateway-failover/rtl-snapshot.awk"
 python3 "$PROJECT_ROOT/scripts/patch-gateway-vendor-guards.py" "$R"
 chmod 0755 "$R/etc/init.d/gateway-failover" "$R/usr/sbin/ax53-failover" "$R/usr/lib/gateway-failover/board-adapter" "$R/usr/lib/gateway-failover/qualified-platform"
 cp "$FILES/etc/gateway-failover/platform.conf.example" "$R/etc/gateway-failover/platform.conf.example"

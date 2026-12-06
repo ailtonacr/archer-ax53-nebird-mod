@@ -113,9 +113,11 @@ writers_quiescent() {
     fi
 }
 freeze_writers() {
-    [ ! -e "$ARM" ] || die "unresolved arming freeze"
-    atomic "$ARM" "$(gf_identity "$$")"
-    trap 'rm -f "$ARM"; gf_lock_release "$LOCK" || :' EXIT
+    [ ! -e "$ARM" ] && [ ! -L "$ARM" ] || die "unresolved arming freeze"
+    identity=$(gf_identity "$$") || die "cannot identify freeze owner"
+    # Exclusive create; never replace an unknown ownership record.
+    (set -C; printf '%s\n' "$identity" > "$ARM") || die "cannot acquire arming freeze"
+    trap 'if [ -f "$ARM" ] && [ ! -L "$ARM" ] && [ "$(cat "$ARM")" = "$identity" ]; then rm -f "$ARM"; fi; gf_lock_release "$LOCK" || :' EXIT
     trap 'exit 1' HUP INT TERM PIPE
     n=0
     until writers_quiescent "${1:-qualification}"; do
@@ -629,6 +631,27 @@ case "${1:-}" in
             say "verified primary recovered"
         fi
         ;;
+    diagnose-full-layout)
+        [ "$#" -eq 3 ] && [ "$2" = --confirmed-local-lab ] || die "independent local diagnostic access required"
+        budget=$3
+        case "$budget" in ''|0*|*[!0-9]*) die "invalid diagnostic budget";; esac
+        [ "${#budget}" -le 3 ] && [ "$budget" -ge 1 ] && [ "$budget" -le 300 ] || die "diagnostic budget must be 1..300 seconds"
+        acquire; read_conf
+        [ "$mode" = disabled ] || die "disable gateway monitor first"
+        [ "$(gf_lock_state "$RUNNER")" = absent ] || die "monitor runner not stopped"
+        for pending_file in "$SWITCH_PENDING" "$DATA/gateway-failover/control.pending" "$ARM" "$MONITOR_REQUEST" "$MONITOR_ACTIVE"; do
+            [ ! -e "$pending_file" ] && [ ! -L "$pending_file" ] || die "network operation pending"
+        done
+        gf_journal_normal_or_absent "$JOURNAL" || die "gateway journal pending or invalid"
+        . "$LIB/managed-profile.sh"
+        gf_managed_profile_matches "$DATA/managed-switch/config" || die "managed switch profile required"
+        [ -x /usr/bin/timeout ] && [ ! -L /usr/bin/timeout ] || die "packaged timeout required"
+        freeze_writers diagnostic
+        # Raw complete capture only. No layout/commissioning receipt or
+        # permission to activate production. Outer bound kills the process
+        # group; collector also checks its own monotonic budget.
+        /usr/bin/timeout -k 2 "$budget" "$LIB/rtl-full-diagnostic" --confirmed-local-lab "$LIB/rtl-vlan-batch.awk" --full-layout /usr/lib/managed-switch/rtl-log.awk "$LIB/rtl-snapshot.awk" "$budget"
+        ;;
     diagnose-rtl)
         [ "$#" -eq 4 ] && [ "$2" = --confirmed-local-lab ] || die "local diagnostic access required"
         acquire; read_conf
@@ -789,5 +812,5 @@ case "${1:-}" in
         load_state; reconcile
         ;;
     runner-policy) acquire; read_conf; printf '%s %s\n' "$mode" "$interval" ;;
-    *) die "usage: ax53-failover network-profile|set-network-profile REVISION_OR_NONE WAN_IP PREFIX UPSTREAM PRIMARY_WAN_OR_NONE PRIMARY_START PRIMARY_END FALLBACK_START FALLBACK_END DNS1 DNS2 ALIAS_OR_NONE|init|status|tick|run|run-auto|prepare-control-linux --confirmed-local-lab|remove-control-linux --confirmed-local-lab|recover-control-linux --confirmed-local-lab|restore-control-boot --confirmed-local-lab|cleanup-control-boot --confirmed-local-lab|restore-fallback-boot --confirmed-local-lab|prepare-ecm --confirmed-local-lab|wan-indicator|wan-led-plan|set-lab --confirmed-local-lab|authorize-auto --validated-local-lab|set-auto|set-auto-return 0|1|manual-takeover --confirmed-local-lab|manual-return|set-observe|set-disabled|reconcile-normal|reconcile-fallback|recover-isolated|recover-primary|diagnose-rtl --confirmed-local-lab ABI CONTROL_VID|diagnostics|lock-status|recover-locks --confirmed-quiescent" ;;
+    *) die "usage: ax53-failover network-profile|set-network-profile REVISION_OR_NONE WAN_IP PREFIX UPSTREAM PRIMARY_WAN_OR_NONE PRIMARY_START PRIMARY_END FALLBACK_START FALLBACK_END DNS1 DNS2 ALIAS_OR_NONE|init|status|tick|run|run-auto|prepare-control-linux --confirmed-local-lab|remove-control-linux --confirmed-local-lab|recover-control-linux --confirmed-local-lab|restore-control-boot --confirmed-local-lab|cleanup-control-boot --confirmed-local-lab|restore-fallback-boot --confirmed-local-lab|prepare-ecm --confirmed-local-lab|wan-indicator|wan-led-plan|set-lab --confirmed-local-lab|authorize-auto --validated-local-lab|set-auto|set-auto-return 0|1|manual-takeover --confirmed-local-lab|manual-return|set-observe|set-disabled|reconcile-normal|reconcile-fallback|recover-isolated|recover-primary|diagnose-rtl --confirmed-local-lab ABI CONTROL_VID|diagnose-full-layout --confirmed-local-lab SECONDS|diagnostics|lock-status|recover-locks --confirmed-quiescent" ;;
 esac

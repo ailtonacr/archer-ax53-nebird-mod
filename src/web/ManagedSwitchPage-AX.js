@@ -60,7 +60,7 @@ function template() {
 <main>
 <div data-role="toast" class="ms-toast"></div>
 <div class="ms-warn"><strong>Salvar não altera o switch.</strong> <strong>Aplicar agora</strong> reprograma o RTL8367S; o perfil ativo também pode ser reaplicado no boot ou hotplug. No primeiro cutover, mantenha acesso por Wi-Fi ou por uma porta access. Não use o perfil gerenciado simultaneamente com IPTV/VLAN customizado da TP-Link.</div>
-<div class="ms-card"><h2 style="font-size:17px;margin-top:0">Modo de operação</h2><div data-role="gateway-state" class="ms-small">Consultando política…</div><div class="ms-actions"><button type="button" class="ms-secondary" data-act="mode-stock">Roteador stock</button><button type="button" class="ms-primary" data-act="mode-managed">Switch gerenciado</button><button type="button" class="ms-warning" data-act="mode-auto" disabled>Failover automático</button></div><div class="ms-actions"><button type="button" class="ms-secondary" data-act="observe">Configurar observação</button><button type="button" class="ms-secondary" data-act="observe-off">Desativar monitor</button><button type="button" class="ms-secondary" data-act="auto-return">Retorno automático</button><button type="button" class="ms-secondary" data-act="manual-return">Retornar ao OpenWrt</button></div><p class="ms-small">Modo stock restaura apenas o layout L2; desative a observação antes de restaurar e confirme DHCP, gateway e NAT pelos menus nativos. Observação configura a política e solicita a inicialização do serviço; confirme o estado e a última amostra. A alternância automática exige plataforma homologada.</p></div><div class="ms-grid"><section>
+<div class="ms-card"><h2 style="font-size:17px;margin-top:0">Modo de operação</h2><div data-role="gateway-state" class="ms-small">Consultando política…</div><div data-role="wan-health" class="ms-small">Saúde WAN: não consultada. LED físico sob controle stock.</div><div class="ms-actions"><button type="button" class="ms-secondary" data-act="wan-health">Verificar saúde WAN</button></div><div class="ms-actions"><button type="button" class="ms-secondary" data-act="mode-stock">Roteador stock</button><button type="button" class="ms-primary" data-act="mode-managed">Switch gerenciado</button><button type="button" class="ms-warning" data-act="mode-auto" disabled>Failover automático</button></div><div class="ms-actions"><button type="button" class="ms-secondary" data-act="observe">Configurar observação</button><button type="button" class="ms-secondary" data-act="observe-off">Desativar monitor</button><button type="button" class="ms-secondary" data-act="auto-return">Retorno automático</button><button type="button" class="ms-secondary" data-act="manual-return">Retornar ao OpenWrt</button></div><p class="ms-small">Modo stock restaura apenas o layout L2; desative a observação antes de restaurar e confirme DHCP, gateway e NAT pelos menus nativos. Observação configura a política e solicita a inicialização do serviço; confirme o estado e a última amostra. A alternância automática exige plataforma homologada.</p></div><div class="ms-grid"><section>
 <div class="ms-card"><div style="display:flex;justify-content:space-between;align-items:center;gap:10px"><h2 style="margin:0;font-size:17px">Perfil gerenciado</h2><span data-role="badge" class="ms-badge ms-off">Carregando…</span></div>
 <form data-role="form" style="margin-top:16px"><div class="ms-fields">
 <div class="ms-field"><label>VLAN WAN</label><input data-f="wan" type="number" min="1" max="4094" required></div>
@@ -123,6 +123,7 @@ export function openManagedSwitch() {
     [f.wan,f.lan,f.trunk,f.cpuLan,f.cpuWan].forEach(el => el.disabled = busy || on || blocked || policyBlocked);
     qa('[data-role="ports"] input').forEach(el => el.disabled = busy || on || blocked || policyBlocked || el.value === f.trunk.value);
     q('[data-act="physical"]').disabled = busy || !state || pending();
+    q('[data-act="wan-health"]').disabled=busy || !gateway || pending();
     q('[data-act="refresh"]').disabled = busy;
     q('[data-act="save"]').disabled = busy || on || blocked || policyBlocked || !changed;
     q('[data-act="apply"]').disabled = busy || blocked || changed || policyBlocked;
@@ -243,6 +244,7 @@ export function openManagedSwitch() {
   }
   async function readGateway(operation="gateway_status") {
     gateway=null;
+    q('[data-role="wan-health"]').textContent="Saúde WAN: não consultada. LED físico sob controle stock.";
     const el=q('[data-role="gateway-state"]');
     try {
       const data=unwrap(await req(operation));
@@ -254,6 +256,19 @@ export function openManagedSwitch() {
       el.textContent="Política não verificada: "+errMsg(e);
       throw e;
     }
+  }
+  async function readWanHealth() {
+    if(busy || !gateway || pending()) return;
+    const el=q('[data-role="wan-health"]');
+    el.textContent="Saúde WAN: consultando…";
+    busy=true;syncControls();
+    try {
+      const data=unwrap(await req("gateway_wan_indicator"));
+      if(!data || data.physical_led!=="stock" || !["green","orange","unknown"].includes(data.indicator)) throw new Error("Resposta inválida");
+      const status={green:"saudável (sonda qualificada)",orange:"falha de upstream detectada",unknown:"não comprovada"};
+      el.textContent="Saúde WAN na última consulta: "+status[data.indicator]+". LED físico sob controle stock.";
+    } catch(e) { el.textContent="Saúde WAN: não comprovada. LED físico sob controle stock."; }
+    finally { busy=false;syncControls(); }
   }
   async function gatewayPolicy(operation) {
     if (busy) return;
@@ -317,6 +332,7 @@ export function openManagedSwitch() {
   q('[data-act="close"]').onclick=close;
   q('[data-act="refresh"]').onclick=refresh;
   q('[data-act="physical"]').onclick=readPhysical;
+  q('[data-act="wan-health"]').onclick=readWanHealth;
   f.trunk.onchange=()=>{const next=f.trunk.value;if(currentTrunk&&currentTrunk!==next)draftAccess.add(currentTrunk);draftAccess.delete(next);currentTrunk=next;renderPorts()};
   [f.wan,f.lan,f.cpuLan,f.cpuWan].forEach(el=>el.oninput=()=>{renderTopology();syncControls()});
   q('[data-role="form"]').onsubmit=e=>{e.preventDefault();if(!gateway || ["auto","lab"].includes(gateway.mode) || !["none","stable:NORMAL"].includes(gateway.journal) || pending())return toast("Política bloqueia edição.",false);if(enabled())return toast("Desabilite/restaure stock antes de editar.",false);const error=validate();if(error)return toast(error,false);action("save",draft(),"Configuração salva; switch físico não foi alterado.")};

@@ -273,5 +273,9 @@ fi
 
 [ -x "$fake_root/usr/lib/managed-switch/rtl-readback" ] || fail "physical reader missing"
 [ -r "$fake_root/usr/lib/managed-switch/rtl-log.awk" ] || fail "physical parser missing"
+[ -x "$fake_root/usr/lib/gateway-failover/rtl-full-diagnostic" ] || fail "full diagnostic reader not staged"
+cmp scripts/collect-rtl-vlan-batch.sh "$fake_root/usr/lib/gateway-failover/rtl-full-diagnostic"
+cmp scripts/rtl-vlan-batch.awk "$fake_root/usr/lib/gateway-failover/rtl-vlan-batch.awk"
+cmp scripts/rtl-snapshot.awk "$fake_root/usr/lib/gateway-failover/rtl-snapshot.awk"
 python3 scripts/test-rtl-live-parser.py
 echo "OK: managed-switch CLI + stock TP-Link SPA/API contract + native route/nav menu model"
