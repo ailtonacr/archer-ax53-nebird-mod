@@ -78,7 +78,7 @@ firmware: check-build-gate test-md5-fix test-firmware
 		test -n "$$BUILD_CONTEXT_FILE" && test -n "$$BUILD_SOURCE_ARCHIVE" && test -n "$$BUILD_TOOLCHAIN_IMAGE_ID" || { echo "Frozen build context, source archive and immutable toolchain ID required" >&2; exit 1; }; \
 		BUILD_METADATA="$$(mktemp)"; \
 		trap "rm -f -- \"$$BUILD_METADATA\"" EXIT; \
-		$(PYTHON) scripts/build-context.py verify --context "$$BUILD_CONTEXT_FILE" --archive "$$BUILD_SOURCE_ARCHIVE" --stock "$(STOCK)" --public-key "$$DEVSSH_AUTHORIZED_KEY_FILE" --image-id "$$BUILD_TOOLCHAIN_IMAGE_ID" --build-number "$$BUILD_NO" --workspace . > "$$BUILD_METADATA"; \
+		$(PYTHON) scripts/build-context.py verify --context "$$BUILD_CONTEXT_FILE" --archive "$$BUILD_SOURCE_ARCHIVE" --stock "$(STOCK)" --public-key "$$DEVSSH_AUTHORIZED_KEY_FILE" --timeout-receipt "$$BUILD_TIMEOUT_RECEIPT" --image-id "$$BUILD_TOOLCHAIN_IMAGE_ID" --build-number "$$BUILD_NO" --workspace . > "$$BUILD_METADATA"; \
 		for value in "$$BUILD_TIMEOUT_RECEIPT" "$$BUILD_TIMEOUT_BINARY" "$$BUILD_TIMEOUT_SOURCE" "$$BUILD_TIMEOUT_LICENSE" "$$BUILD_TIMEOUT_REPORT"; do test -n "$$value" || { echo "Qualified ARM timeout inputs required" >&2; exit 1; }; done; \
 		timeout_artifact() { $(PYTHON) scripts/package-timeout.py "$$@" --receipt "$$BUILD_TIMEOUT_RECEIPT" --binary "$$BUILD_TIMEOUT_BINARY" --source "$$BUILD_TIMEOUT_SOURCE" --license "$$BUILD_TIMEOUT_LICENSE" --report "$$BUILD_TIMEOUT_REPORT"; }; \
 		timeout_artifact verify; \

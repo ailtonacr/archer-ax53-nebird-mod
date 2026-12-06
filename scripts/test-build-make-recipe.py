@@ -27,6 +27,7 @@ for variable in ("BUILD_TIMEOUT_RECEIPT", "BUILD_TIMEOUT_BINARY", "BUILD_TIMEOUT
                  "BUILD_TIMEOUT_LICENSE", "BUILD_TIMEOUT_REPORT"):
     assert f'"${variable}"' in body, variable
 assert 'scripts/package-timeout.py "$@"' in body
+assert '--timeout-receipt "$BUILD_TIMEOUT_RECEIPT"' in body
 assert body.index('timeout_artifact verify;') < body.index('rm -rf rootfs tmp-ubi')
 assert body.index('timeout_artifact stage --rootfs rootfs;') < body.index('scripts/stamp-switch-build.sh stamp')
 print("OK: firmware recipe dry-run preserves provenance and runtime artifact gates")

@@ -210,3 +210,7 @@ Published atomically: signed peer readiness while fenced/fallback maps to ready,
 ### Durable journal hardening (A23/A24)
 
 Gateway journal decisions use an exact canonical record reader shared across CLI, switch, vendor guard and platform. Missing is distinct from malformed, nonregular, symlink or conflicting records. Writes use exclusive temporary files, mode 0600, sync before and after rename and verified readback. Corrupt evidence is preserved. Auto/lab reconciliation never infers NORMAL when durable journal is absent. Volatile control-resource reconstruction and hardware qualification remain pending. Unit and integration regression fixtures added. Failback pure policy: 17 cases passed in sandbox against Git blob 9438027221ccac74fc8bed4873427eebf62f65b4; full integrated run pending.
+
+### Frozen runtime input binding (A28)
+
+The build context schema is now v2 and requires `--timeout-receipt RECEIPT` during freeze and verify. It pins the exact timeout receipt SHA256; that receipt itself binds source, license, ARM report and binary. The Makefile passes the frozen receipt path. The firmware stamp refuses to mutate soft-version unless the staged receipt exists and matches the frozen SHA256, recording a seventh non-secret identity field. Old v1 contexts are intentionally rejected; regenerate only when A/B are closed. This is still a private-workspace provenance contract, not an authenticated signature. Tests updated; real ARM artifact and final build remain pending.

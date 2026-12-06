@@ -31,7 +31,7 @@ case "${1:-}" in
     [ "$build_no" -ge 1 ] || exit 1
     [ "$(read_build)" = "$build_no" ] || { echo "Error: BUILD mismatch" >&2; exit 1; }
     [ -f "$4" ] && [ ! -L "$4" ] || { echo "Error: verified metadata file required" >&2; exit 1; }
-    # The build-context verifier writes only these six non-secret fields.
+    # The build-context verifier writes only these seven non-secret fields.
     # Parse as data, never as shell syntax; reject missing/duplicate fields.
     identity="$(LC_ALL=C awk -F= '
       {lines[NR]=$0}
@@ -40,15 +40,21 @@ case "${1:-}" in
         if(length($2)!=40 || $2!~/^[0-9a-f]+$/)bad=1; next
       }
       $1=="git_branch" {if($2!="feat/managed-switch-router-on-a-stick")bad=1; next}
-      $1=="source_archive_sha256" || $1=="stock_sha256" {
+      $1=="source_archive_sha256" || $1=="stock_sha256" || $1=="timeout_receipt_sha256" {
         if(length($2)!=64 || $2!~/^[0-9a-f]+$/)bad=1; next
       }
       $1=="toolchain_image_id" {
         if(length($2)!=71 || $2!~/^sha256:[0-9a-f]+$/)bad=1; next
       }
       {bad=1}
-      END {if(bad || NR!=6)exit 1; for(i=1;i<=NR;i++)print lines[i]}
+      END {if(bad || NR!=7)exit 1; for(i=1;i<=NR;i++)print lines[i]}
     ' "$4")" || { echo "Error: invalid verified metadata" >&2; exit 1; }
+
+    timeout_receipt="$rootfs/usr/share/licenses/ax53-timeout/receipt.json"
+    [ -f "$timeout_receipt" ] && [ ! -L "$timeout_receipt" ] || { echo "Error: staged timeout receipt missing" >&2; exit 1; }
+    actual="$(sha256sum "$timeout_receipt")" || exit 1
+    expected="$(printf '%s\n' "$identity" | sed -n 's/^timeout_receipt_sha256=//p')"
+    [ "${actual%% *}" = "$expected" ] || { echo "Error: staged timeout receipt differs from frozen identity" >&2; exit 1; }
 
     soft_file="$rootfs/etc/partition_config/soft-version"
     test -f "$soft_file" || { echo "Error: missing $soft_file" >&2; exit 1; }

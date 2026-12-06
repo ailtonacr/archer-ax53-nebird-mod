@@ -25,27 +25,31 @@ def load(path):
                       object_pairs_hook=manifest.unique_object)
 
 
-def freeze(receipt, archive, stock, key, image, number):
+def freeze(receipt, archive, stock, key, image, number, timeout_receipt):
     manifest.verify(receipt, archive, stock, image, number)
-    return {"schema_version": 1, "inputs": receipt,
-            "operator_public_key_sha256": manifest.digest(key)}
+    return {"schema_version": 2, "inputs": receipt,
+            "operator_public_key_sha256": manifest.digest(key),
+            "timeout_receipt_sha256": manifest.digest(timeout_receipt)}
 
 
-def metadata(context, archive, stock, key, image, number):
+def metadata(context, archive, stock, key, image, number, timeout_receipt):
     if not isinstance(context, dict) or context.keys() != {
-            "schema_version", "inputs", "operator_public_key_sha256"}:
+            "schema_version", "inputs", "operator_public_key_sha256", "timeout_receipt_sha256"}:
         raise ValueError("invalid build context fields")
-    if type(context["schema_version"]) is not int or context["schema_version"] != 1:
+    if type(context["schema_version"]) is not int or context["schema_version"] != 2:
         raise ValueError("invalid build context version")
     receipt = context["inputs"]
     manifest.verify(receipt, archive, stock, image, number)
     if context["operator_public_key_sha256"] != manifest.digest(key):
         raise ValueError("operator public-key input changed")
+    if context["timeout_receipt_sha256"] != manifest.digest(timeout_receipt):
+        raise ValueError("qualified timeout receipt changed")
     return {"git_commit": receipt["commit"], "git_branch": receipt["branch"],
             "git_tree": receipt["tree"],
             "source_archive_sha256": receipt["source_archive_sha256"],
             "stock_sha256": receipt["stock_sha256"],
-            "toolchain_image_id": receipt["toolchain_image_id"]}
+            "toolchain_image_id": receipt["toolchain_image_id"],
+            "timeout_receipt_sha256": context["timeout_receipt_sha256"]}
 
 
 def verify_source(archive, workspace, number):
@@ -104,6 +108,7 @@ def main():
         p.add_argument("--archive", type=Path, required=True)
         p.add_argument("--stock", type=Path, required=True)
         p.add_argument("--public-key", type=Path, required=True)
+        p.add_argument("--timeout-receipt", type=Path, required=True)
         p.add_argument("--image-id", required=True)
         p.add_argument("--build-number", type=int, required=True)
         if action == "freeze":
@@ -114,13 +119,13 @@ def main():
     try:
         if args.action == "freeze":
             context = freeze(load(args.receipt), args.archive, args.stock,
-                             args.public_key, args.image_id, args.build_number)
+                             args.public_key, args.image_id, args.build_number, args.timeout_receipt)
             with args.context.open("x", encoding="utf-8") as out:
                 json.dump(context, out, indent=2, sort_keys=True)
                 out.write("\n")
         else:
             values = metadata(load(args.context), args.archive, args.stock,
-                              args.public_key, args.image_id, args.build_number)
+                              args.public_key, args.image_id, args.build_number, args.timeout_receipt)
             verify_source(args.archive, args.workspace, args.build_number)
             for name, value in values.items():
                 print(f"{name}={value}")

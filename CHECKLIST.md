@@ -43,7 +43,7 @@ Fonte canônica da infraestrutura: Obsidian `Infraestrutura/Homelab/`; este chec
 | A25 | Parcial | LED WAN / estado de saúde | Comandos LED stock testados manualmente; integrar sinal real de gateway/Internet, sem falsos positivos e sem interferir no fluxo stock. |
 | A26 | Parcial | UI de controle e integração stock | CLI/Lua/SPA agora distinguem ready e healthy; UI bloqueia retorno com amostra stale, adaptador não qualificado ou sem commissioning; teste Lua adicionado. Execução integrada, transporte/auth/CSRF e concorrência pendentes. |
 | A27 | Concluído | Telemetria reutilizável de build | build-metrics.py, build.log, metrics.csv 1s e summary.json comprovados nos builds 4/5; CPU, RAM/cache, swap, I/O, PIDs e OOM. |
-| A28 | Parcial | Reprodutibilidade da toolchain | Manifesto/contexto congelado, hash de chave pública, validação tar, stamp e Makefile integrados; 8+11 testes, stamp/dry-run passaram. Timeout agora exige recibo próprio e staging conferido. Falta verificar inputs/toolchain reais, execução com ID Docker registrado, ligar recibo de timeout ao contexto final e conferir imagem final. |
+| A28 | Parcial | Reprodutibilidade da toolchain | Manifesto/contexto congelado, hash de chave pública, validação tar, stamp e Makefile integrados; 8+11 testes, stamp/dry-run passaram. Timeout agora exige recibo próprio e staging conferido. Falta verificar inputs/toolchain reais, execução com ID Docker registrado, verificar imagem final; recibo do timeout agora vinculado ao contexto v2 e conferido no stamp, regressões adicionadas. |
 
 ## B — Gates antes do build final
 

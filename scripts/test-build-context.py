@@ -43,15 +43,17 @@ class ContextTests(unittest.TestCase):
         self.key = self.root / "fixture.pub"
         self.key.write_bytes(b"synthetic public input, not a credential")
         self.image = "sha256:" + "a" * 64
+        self.timeout_receipt = self.root / "timeout.json"
+        self.timeout_receipt.write_text("synthetic artifact receipt")
         self.receipt = context.manifest.record(
             self.repo, self.commit, self.archive, self.stock, self.image, 6)
-        self.frozen = context.freeze(self.receipt, self.archive, self.stock, self.key, self.image, 6)
+        self.frozen = context.freeze(self.receipt, self.archive, self.stock, self.key, self.image, 6, self.timeout_receipt)
 
     def git(self, *args):
         return subprocess.check_output(["git", "-C", str(self.repo), *args], text=True)
 
     def verify(self):
-        return context.metadata(self.frozen, self.archive, self.stock, self.key, self.image, 6)
+        return context.metadata(self.frozen, self.archive, self.stock, self.key, self.image, 6, self.timeout_receipt)
 
     def verify_source(self):
         context.verify_source(self.archive, self.workspace, 6)
@@ -63,6 +65,12 @@ class ContextTests(unittest.TestCase):
         self.assertEqual(data["git_branch"], context.manifest.BRANCH)
         self.assertEqual(data["toolchain_image_id"], self.image)
         self.assertNotIn("operator_public_key_sha256", data)
+        self.assertEqual(data["timeout_receipt_sha256"], context.manifest.digest(self.timeout_receipt))
+
+    def test_timeout_receipt_changed(self):
+        self.timeout_receipt.write_text("replacement receipt")
+        with self.assertRaises(ValueError):
+            self.verify()
 
     def test_public_input_changed(self):
         self.key.write_bytes(b"different fixture")
@@ -121,7 +129,8 @@ class ContextTests(unittest.TestCase):
         script = str(Path(context.__file__))
         flags = ["--context", str(frozen), "--archive", str(self.archive),
                  "--stock", str(self.stock), "--public-key", str(self.key),
-                 "--image-id", self.image, "--build-number", "6"]
+                 "--image-id", self.image, "--build-number", "6",
+                 "--timeout-receipt", str(self.timeout_receipt)]
         freeze = ["python3", script, "freeze", "--receipt", str(receipt)] + flags
         subprocess.run(freeze, check=True, capture_output=True)
         before = frozen.read_bytes()
