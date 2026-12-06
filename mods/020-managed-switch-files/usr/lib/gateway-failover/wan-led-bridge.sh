@@ -1,0 +1,70 @@
+# Candidate integration with the stock switch_led daemon.
+# Never touches other LEDs; the native ledctrl service remains the renderer.
+# A missing or invalid observation delegates to native stock LED policy.
+gf_led_bridge_policy() {
+    [ ! -L "$1" ] || return 1
+    if [ ! -e "$1" ]; then echo stock; return 0; fi
+    gf_led_bridge_enabled "$1" || return 1
+    echo managed
+}
+gf_led_bridge_enabled() {
+    local file="$1" size value
+    [ -f "$file" ] && [ ! -L "$file" ] || return 1
+    size=$(wc -c < "$file") || return 1
+    [ "$size" -eq 8 ] || return 1
+    IFS= read -r value < "$file" || return 1
+    [ "$value" = enabled ]
+}
+gf_led_observation() {
+    local file="$1" journal="$2" boot="$3" now="$4" phase color stamp id extra bytes expected number
+    [ -f "$file" ] && [ ! -L "$file" ] || return 1
+    IFS=' ' read -r id phase stamp color extra < "$file" || return 1
+    [ -z "$extra" ] && [ "$id" = "$boot" ] && [ "$phase" = "$journal" ] || return 1
+    case "$phase" in stable:NORMAL|stable:FAILOVER) ;; *) return 1;; esac
+    case "$color" in green|orange) ;; *) return 1;; esac
+    for number in "$stamp" "$now"; do
+        case "$number" in ''|0[0-9]*|*[!0-9]*) return 1;; esac
+        [ "${#number}" -le 9 ] || return 1
+    done
+    bytes=$(wc -c < "$file") || return 1
+    expected=$(printf '%s %s %s %s\n' "$id" "$phase" "$stamp" "$color" | wc -c) || return 1
+    [ "$bytes" -eq "$expected" ] && [ "$(cat "$file")" = "$id $phase $stamp $color" ] || return 1
+    [ "$now" -ge "$stamp" ] && [ $((now-stamp)) -le 15 ] || return 1
+    printf '%s\n' "$color"
+}
+gf_led_publish() (
+    umask 077
+    local f="$1" boot="$2" phase="$3" stamp="$4" color="$5" tmp
+    [ ! -L "$f" ] && { [ ! -e "$f" ] || [ -f "$f" ]; } || return 1
+    case "$phase:$color" in stable:NORMAL:green|stable:NORMAL:orange|stable:FAILOVER:green|stable:FAILOVER:orange) ;; *) return 1;; esac
+    tmp=$(mktemp "$f.tmp.XXXXXX") || return 1
+    trap 'rm -f "$tmp"' EXIT
+    trap 'exit 1' HUP INT TERM
+    printf '%s %s %s %s\n' "$boot" "$phase" "$stamp" "$color" > "$tmp" &&
+        gf_led_observation "$tmp" "$phase" "$boot" "$stamp" >/dev/null &&
+        mv "$tmp" "$f"
+)
+gf_led_render() {
+    # Turn off the opposite color first. If that fails, do not turn on
+    # another color. Use the existing vendor renderer and no GPIO writes.
+    case "$1" in
+        green) gf_led_native WAN0_OFF && gf_led_native WAN1_ON;;
+        orange) gf_led_native WAN1_OFF && gf_led_native WAN0_ON;;
+        *) return 1;;
+    esac
+}
+
+# Require the real vendor process with the private PATH inherited from the
+# patched service. No process is stopped, signaled or modified.
+gf_led_daemon_uses_shim() {
+    local pid start
+    [ -f /var/run/switch_led ] && [ ! -L /var/run/switch_led ] || return 1
+    pid=$(cat /var/run/switch_led) || return 1
+    case "$pid" in ''|0*|*[!0-9]*) return 1;; esac
+    [ "${#pid}" -le 10 ] && [ "$pid" -gt 1 ] && [ "$pid" -le 2147483647 ] || return 1
+    start=$(gf_proc_start "$pid") || return 1
+    [ "$(readlink "/proc/$pid/exe")" = /usr/bin/switch_led ] || return 1
+    [ -r "/proc/$pid/environ" ] || return 1
+    tr '\000' '\n' < "/proc/$pid/environ" | grep -q '^PATH=/usr/lib/gateway-failover/led-shim:' || return 1
+    [ "$(gf_proc_start "$pid")" = "$start" ]
+}

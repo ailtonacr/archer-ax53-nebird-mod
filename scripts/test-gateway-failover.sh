@@ -37,7 +37,7 @@ echo 100 > "$GF_CLOCK_FILE"
 advance() { echo $(($(cat "$GF_CLOCK_FILE") + 5)) > "$GF_CLOCK_FILE"; }
 tick() { advance; sh "$CLI" tick; }
 mkdir -p "$GF_LIB_ROOT"
-cp "$LIB/"* "$GF_LIB_ROOT/"
+cp -R "$LIB/"* "$GF_LIB_ROOT/"
 chmod +x "$GF_LIB_ROOT/board-adapter"
 sh "$CLI" init
 sh "$CLI" status | grep -qx 'mode=disabled'

@@ -47,6 +47,7 @@ test-firmware:
 	sh scripts/test-vendor-guard.sh
 	sh scripts/test-offload-policy.sh
 	bash scripts/test-offload-boot.sh
+	bash scripts/test-wan-led-bridge.sh
 	for f in mods/020-managed-switch-files/usr/lib/gateway-failover/board-qualification mods/020-managed-switch-files/usr/lib/gateway-failover/rtl-readback mods/020-managed-switch-files/usr/lib/gateway-failover/rtl-getter-probe openwrt/gateway-failover/* scripts/test-gateway-control.sh; do sh -n "$$f" || exit 1; done
 	bash scripts/test-gateway-control.sh
 	bash scripts/test-gateway-health-cgi.sh
@@ -60,6 +61,7 @@ test-firmware:
 	$(PYTHON) scripts/test-rtl-port-map.py
 	$(PYTHON) scripts/test-rtl-vlan-batch.py
 	$(PYTHON) scripts/test-rtl-snapshot.py
+	$(PYTHON) scripts/test-plan-rtl-vid1.py
 	$(PYTHON) scripts/test-build-gate.py
 	$(PYTHON) scripts/test-build-input-manifest.py
 	$(PYTHON) scripts/test-build-context.py

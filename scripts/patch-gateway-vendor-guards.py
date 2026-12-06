@@ -129,5 +129,12 @@ patch("lib/wifi/qcawificfg80211.sh", [
     (qca_mscs, '\t\tif '+wifi_source+' && ax53_vendor_allowed; then # AX53_MSCS_WRITER_GUARD\n'+qca_mscs+'\n\t\tfi'),
 ])
 
+# A private PATH for this daemon alone. No replacement of stock ledcli.
+# Without an explicit policy and a fresh qualified observation, pass through.
+patch("etc/init.d/switch_led", [
+    ('\tservice_start /usr/bin/switch_led',
+     '\t(export PATH=/usr/lib/gateway-failover/led-shim:$PATH; service_start /usr/bin/switch_led) # AX53_WAN_LED_BRIDGE'),
+])
+
 for target, text in planned.items():
     target.write_text(text)

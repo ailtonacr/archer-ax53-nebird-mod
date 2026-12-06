@@ -19,7 +19,7 @@ trap 'rm -rf "$tmp"' EXIT INT TERM
 fake_root="$tmp/rootfs"
 mkdir -p "$fake_root/etc/rc.d" "$fake_root/etc/dropbear" "$fake_root/www/webpages/js" "$fake_root/etc/init.d" "$fake_root/etc/hotplug.d/switch" "$fake_root/etc/hotplug.d/iface" "$fake_root/lib/iptv" "$fake_root/lib/wifi"
 # Exact stock files are copied as inert fixtures; no vendor code is executed.
-for f in etc/inittab etc/init.d/boot etc/init.d/switch etc/hotplug.d/switch/65-iptv lib/iptv/iptv_core.sh lib/iptv/iptv_arch.sh \
+for f in etc/inittab etc/init.d/boot etc/init.d/switch_led etc/init.d/switch etc/hotplug.d/switch/65-iptv lib/iptv/iptv_core.sh lib/iptv/iptv_arch.sh \
     etc/init.d/firewall etc/init.d/nat etc/init.d/network etc/init.d/networkx \
     etc/init.d/dnsmasq etc/init.d/radvd etc/init.d/dhcp6s etc/init.d/qca-nss-ecm etc/init.d/shortcut-fe \
     etc/hotplug.d/iface/08-switch_lut etc/hotplug.d/iface/99-set_vlanid \
@@ -75,6 +75,9 @@ grep -Fq AX53_REAPPLY_AFTER_VENDOR_UNLOCK "$fake_root/etc/hotplug.d/switch/65-ip
 grep -Fq AX53_GATEWAY_VENDOR_GUARD_V1 "$fake_root/etc/init.d/switch" || fail "stock switch guard missing"
 grep -Fq AX53_GATEWAY_VENDOR_GUARD_V1 "$fake_root/lib/iptv/iptv_core.sh" || fail "IPTV guard missing"
 [ "$(grep -Fc AX53_GATEWAY_VENDOR_GUARD_V1 "$fake_root/lib/iptv/iptv_arch.sh")" -eq 2 ] || fail "direct ASIC writer guards missing"
+grep -Fq AX53_WAN_LED_BRIDGE "$fake_root/etc/init.d/switch_led" || fail "private LED integration missing"
+[ -x "$fake_root/usr/lib/gateway-failover/led-shim/ledcli" ] || fail "LED shim not staged"
+sh -n "$fake_root/usr/lib/gateway-failover/led-shim/ledcli"
 grep -Fq AX53_SYNC_MANAGED_WIFI "$fake_root/etc/hotplug.d/iface/99-set_vlanid" || fail "managed wifi lease missing"
 for f in boot qca-nss-ecm shortcut-fe; do
     grep -Fq AX53_OFFLOAD_BOOT_POLICY "$fake_root/etc/init.d/$f" || fail "offload boot gate missing: $f"

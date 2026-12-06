@@ -17,6 +17,7 @@ DATA="${GF_DATA_ROOT:-/tp_data}/gateway-failover"
 . "$LIB/vendor-guard.sh"
 . "$LIB/offload-policy.sh"
 . "$LIB/offload-boot.sh"
+. "$LIB/wan-led-bridge.sh"
 . "$LIB/commission-profile.sh"
 KEY="$DATA/control.key"
 fail() { echo "board qualification: $*" >&2; exit 1; }

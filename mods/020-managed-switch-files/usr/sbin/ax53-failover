@@ -19,6 +19,7 @@ ADAPTER="$LIB/board-adapter"
 . "$LIB/process-lock.sh"
 . "$LIB/commission-profile.sh"
 . "$LIB/offload-boot.sh"
+. "$LIB/wan-led-bridge.sh"
 MAINTENANCE="$RUN/ax53-lock-recovery.lock"
 RUNNER="$RUN/gateway-failover.runner"
 MONITOR_REQUEST="$RUN/gateway-failover.monitor-request"
@@ -196,6 +197,7 @@ transition() {
         *) die "transition requires lab or auto ownership";;
     esac
     adapter_ok || die "board adapter not qualified"
+    rm -f "$RUN/ax53-wan-led.state" || :
     # Durable intent precedes any hardware mutation. Interrupted transitions
     # require explicit reconciliation; boot must never blindly retry.
     gf_journal_write "$JOURNAL" "pending:$direction" || die "cannot persist journal"
@@ -407,6 +409,53 @@ network_revision() {
     printf '%s\n' "$digest"
 }
 case "${1:-}" in
+    wan-led-policy)
+        acquire
+        gf_led_bridge_policy "$DATA/gateway-failover/wan-led.conf" || die "invalid WAN LED policy"
+        ;;
+    set-wan-led-policy)
+        [ "$#" -eq 3 ] && [ "$3" = --confirmed-local-lab ] || die "local recovery access required"
+        case "$2" in stock|managed) ;; *) die "invalid WAN LED policy";; esac
+        acquire; read_conf
+        [ "$mode" = disabled ] && gf_journal_normal_or_absent "$JOURNAL" || die "disarm first"
+        [ "$(gf_lock_state "$RUNNER")" = absent ] || die "monitor runner not stopped"
+        for pending_file in "$SWITCH_PENDING" "$DATA/gateway-failover/control.pending" "$ARM" "$MONITOR_REQUEST" "$MONITOR_ACTIVE"; do
+            [ ! -e "$pending_file" ] && [ ! -L "$pending_file" ] || die "network operation pending"
+        done
+        if [ "$DATA" = /tp_data ]; then
+            awk '$2=="/tp_data" && $3=="ubifs"{n++}END{exit !(n==1)}' /proc/mounts || die "persistent data mount unavailable"
+        fi
+        f="$DATA/gateway-failover/wan-led.conf"
+        gf_led_bridge_policy "$f" >/dev/null || die "invalid existing WAN LED policy"
+        rm -f "$LAB_RECEIPT" "$RECEIPT" "$RUN/ax53-wan-led.state" || die "cannot invalidate prior qualification"
+        sync || die "cannot sync"
+        if [ "$2" = managed ]; then
+            tmp=$(mktemp "$f.tmp.XXXXXX") || die "cannot stage policy"
+            trap 'rm -f "$tmp"; gf_lock_release "$LOCK" || :' EXIT
+            printf 'enabled\n' > "$tmp" && sync && mv "$tmp" "$f" && sync || die "cannot save LED policy"
+        else
+            rm -f "$f" && sync || die "cannot restore stock LED policy"
+        fi
+        gf_led_bridge_policy "$f"
+        ;;
+    wan-led-refresh)
+        # Candidate local integration. Does not replace or signal switch_led.
+        # Explicit opt-in and full production qualification are both required.
+        [ "$#" -eq 1 ] || die "unexpected arguments"
+        acquire; read_conf
+        gf_led_bridge_enabled "$DATA/gateway-failover/wan-led.conf" || exit 0
+        [ "$mode" = auto ] && [ "$(cat "$MONITOR_REQUEST" 2>/dev/null)" = auto ] || exit 0
+        # This command is separate from the health/fencing decision. Never
+        # let an LED failure influence the network transition result.
+        gf_journal_stable "$JOURNAL" && auto_allowed && adapter_ok && gf_led_daemon_uses_shim || exit 0
+        rm -f "$RUN/ax53-wan-led.state" || exit 1
+        result=$(bounded_adapter 20 wan-indicator) || result=unknown
+        case "$result" in green|orange) ;; *) exit 0;; esac
+        boot=$(gf_boot_id_current) || exit 0
+        journal=$(gf_journal_read "$JOURNAL") || exit 0
+        gf_led_publish "$RUN/ax53-wan-led.state" "$boot" "$journal" "$(monotonic_now)" "$result" || exit 1
+        "$LIB/led-shim/ledcli" --refresh
+        ;;
     offload-boot-policy)
         acquire
         gf_offload_boot_read "$DATA/gateway-failover/offload-boot.conf" || die "invalid offload boot policy"
@@ -843,5 +892,5 @@ case "${1:-}" in
         load_state; reconcile
         ;;
     runner-policy) acquire; read_conf; printf '%s %s\n' "$mode" "$interval" ;;
-    *) die "usage: ax53-failover offload-boot-policy|set-offload-boot-policy stock|software-only --confirmed-local-lab|network-profile|set-network-profile REVISION_OR_NONE WAN_IP PREFIX UPSTREAM PRIMARY_WAN_OR_NONE PRIMARY_START PRIMARY_END FALLBACK_START FALLBACK_END DNS1 DNS2 ALIAS_OR_NONE|init|status|tick|run|run-auto|prepare-control-linux --confirmed-local-lab|remove-control-linux --confirmed-local-lab|recover-control-linux --confirmed-local-lab|restore-control-boot --confirmed-local-lab|cleanup-control-boot --confirmed-local-lab|restore-fallback-boot --confirmed-local-lab|prepare-ecm --confirmed-local-lab|wan-indicator|wan-led-plan|set-lab --confirmed-local-lab|authorize-auto --validated-local-lab|set-auto|set-auto-return 0|1|manual-takeover --confirmed-local-lab|manual-return|set-observe|set-disabled|reconcile-normal|reconcile-fallback|recover-isolated|recover-primary|diagnose-rtl --confirmed-local-lab ABI CONTROL_VID|diagnose-full-layout --confirmed-local-lab SECONDS|diagnostics|lock-status|recover-locks --confirmed-quiescent" ;;
+    *) die "usage: ax53-failover wan-led-policy|set-wan-led-policy stock|managed --confirmed-local-lab|wan-led-refresh|offload-boot-policy|set-offload-boot-policy stock|software-only --confirmed-local-lab|network-profile|set-network-profile REVISION_OR_NONE WAN_IP PREFIX UPSTREAM PRIMARY_WAN_OR_NONE PRIMARY_START PRIMARY_END FALLBACK_START FALLBACK_END DNS1 DNS2 ALIAS_OR_NONE|init|status|tick|run|run-auto|prepare-control-linux --confirmed-local-lab|remove-control-linux --confirmed-local-lab|recover-control-linux --confirmed-local-lab|restore-control-boot --confirmed-local-lab|cleanup-control-boot --confirmed-local-lab|restore-fallback-boot --confirmed-local-lab|prepare-ecm --confirmed-local-lab|wan-indicator|wan-led-plan|set-lab --confirmed-local-lab|authorize-auto --validated-local-lab|set-auto|set-auto-return 0|1|manual-takeover --confirmed-local-lab|manual-return|set-observe|set-disabled|reconcile-normal|reconcile-fallback|recover-isolated|recover-primary|diagnose-rtl --confirmed-local-lab ABI CONTROL_VID|diagnose-full-layout --confirmed-local-lab SECONDS|diagnostics|lock-status|recover-locks --confirmed-quiescent" ;;
 esac
