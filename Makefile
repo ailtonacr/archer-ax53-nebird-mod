@@ -39,6 +39,7 @@ test-firmware:
 	sh -n mods/020-managed-switch-files/etc/init.d/gateway-failover
 	for f in mods/020-managed-switch-files/usr/lib/gateway-failover/*.sh mods/020-managed-switch-files/usr/lib/gateway-failover/board-adapter mods/020-managed-switch-files/usr/lib/gateway-failover/qualified-platform scripts/test-gateway-transition.sh; do sh -n "$$f" || exit 1; done
 	sh scripts/test-gateway-failover.sh
+	sh scripts/test-gateway-journal.sh
 	for f in mods/020-managed-switch-files/usr/lib/gateway-failover/board-qualification mods/020-managed-switch-files/usr/lib/gateway-failover/rtl-readback mods/020-managed-switch-files/usr/lib/gateway-failover/rtl-getter-probe openwrt/gateway-failover/* scripts/test-gateway-control.sh; do sh -n "$$f" || exit 1; done
 	bash scripts/test-gateway-control.sh
 	bash scripts/test-health-auth-failures.sh

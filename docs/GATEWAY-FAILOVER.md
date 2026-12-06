@@ -206,3 +206,7 @@ A07: `scripts/collect-rtl-port-map.sh` is a standalone read-only diagnostic for 
 ### Remote failback readiness correction (A22/A26)
 
 Published atomically: signed peer readiness while fenced/fallback maps to ready, not healthy. Verified primary healthy still requires forwarding; ambiguous layouts are unknown. Only ready increments recovery counters and permits an isolated WAN trial. Old recovery counts marked healthy are discarded. The actual WAN trial and forwarding verification remain mandatory. CLI, Lua and SPA share the new state; UI refuses stale or unqualified return. Regression fixtures added; integrated execution pending. No hardware change or firmware build.
+
+### Durable journal hardening (A23/A24)
+
+Gateway journal decisions use an exact canonical record reader shared across CLI, switch, vendor guard and platform. Missing is distinct from malformed, nonregular, symlink or conflicting records. Writes use exclusive temporary files, mode 0600, sync before and after rename and verified readback. Corrupt evidence is preserved. Auto/lab reconciliation never infers NORMAL when durable journal is absent. Volatile control-resource reconstruction and hardware qualification remain pending. Unit and integration regression fixtures added. Failback pure policy: 17 cases passed in sandbox against Git blob 9438027221ccac74fc8bed4873427eebf62f65b4; full integrated run pending.

@@ -54,7 +54,7 @@ prepare_ecm() {
     gf_lock_owned_by_ancestor "$run/ax53-network.lock" || return 1
     mode=$(sed -n 's/^mode=//p' "$DATA/config") || return 1
     case "$mode" in disabled|observe) ;; *) return 1;; esac
-    if [ -f "$DATA/journal" ]; then grep -qx stable:NORMAL "$DATA/journal" || return 1; fi
+    gf_journal_normal_or_absent "$DATA/journal" || return 1
     firmware_matches && gf_managed_profile_matches "$DATA/../managed-switch/config" &&
         { layout_matches primary || layout_matches unarmed; } &&
         gf_l3_off && ax53_vendor_quiescent || return 1
@@ -160,7 +160,8 @@ preflight() {
     gf_health_key_ok "$KEY" && gf_hmac_selftest && control_matches && native_off || return 1
     # A partial probe lifecycle is allowed only during durable transition
     # recovery. Stable primary/fallback must have their exact route state.
-    if [ -f "$DATA/journal" ] && grep -Eq '^pending:(takeover|return)$' "$DATA/journal"; then
+    gf_journal_read "$DATA/journal" >/dev/null || return 1
+    if gf_journal_pending "$DATA/journal"; then
         gf_probe_partial_owned &&
         { layout_matches primary || layout_matches fenced || layout_matches fallback || layout_matches wan-test ||
           layout_matches wan-fenced || layout_matches lan-fenced || layout_matches wan-test-pvid; }
@@ -176,7 +177,7 @@ control_maintenance_gate() {
     [ -f "$run/gateway-failover.arm.pending" ] || return 1
     mode=$(sed -n 's/^mode=//p' "$DATA/config") || return 1
     case "$mode" in disabled|observe) ;; *) return 1;; esac
-    if [ -f "$DATA/journal" ]; then grep -qx stable:NORMAL "$DATA/journal" || return 1; fi
+    gf_journal_normal_or_absent "$DATA/journal" || return 1
     if [ "$1" = recover ]; then
         [ -f "$DATA/control.profile" ] && cmp -s "$DATA/board.conf" "$DATA/control.profile" || return 1
         if [ -e "$DATA/control.pending" ]; then

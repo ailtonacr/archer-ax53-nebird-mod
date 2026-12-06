@@ -164,6 +164,13 @@ printf '2147483647 1\n' > "$GF_RUN_ROOT/gateway-failover.arm.pending"
 sh "$CLI" recover-locks --confirmed-quiescent
 [ ! -e "$GF_RUN_ROOT/gateway-failover.arm.pending" ]
 grep -qx stable:NORMAL "$GF_DATA_ROOT/gateway-failover/journal"
+# A conflicting journal must block mutations, even with a valid line.
+printf 'stable:NORMAL\npending:takeover\n' > "$GF_DATA_ROOT/gateway-failover/journal"
+if sh "$CLI" set-disabled; then exit 1; fi
+if sh "$CLI" tick; then exit 1; fi
+[ "$(wc -l < "$GF_DATA_ROOT/gateway-failover/journal")" -eq 2 ]
+printf 'stable:NORMAL\n' > "$GF_DATA_ROOT/gateway-failover/journal"
+sh "$CLI" reconcile-normal
 # A boot-created observe runner cannot execute a tick under auto policy.
 sh "$CLI" tick-observe
 echo pending:takeover > "$GF_DATA_ROOT/gateway-failover/journal"

@@ -60,18 +60,18 @@ profile_matches() {
         cmp -s "$DATA/../managed-switch/config" "$DATA/transaction.managed"
 }
 journal_pending() {
-    [ -f "$DATA/journal" ] || return 1
-    case "$(cat "$DATA/journal")" in pending:takeover|pending:return) return 0;; *) return 1;; esac
+    gf_journal_pending "$DATA/journal"
 }
 record_step() {
     local step="$1" journal
     gf_lock_owned_by_ancestor "$RUN/ax53-network.lock" || return 1
-    journal=$(cat "$DATA/journal") || return 1
+    journal=$(gf_journal_read "$DATA/journal") || return 1
+    case "$journal" in pending:takeover|pending:return) ;; *) return 1;; esac
     printf '%s %s\n' "$journal" "$step" > "$DATA/transaction.step.tmp.$$" &&
         mv "$DATA/transaction.step.tmp.$$" "$DATA/transaction.step" && sync
 }
 require_intent() {
-    [ -f "$DATA/journal" ] && grep -qx "pending:$1" "$DATA/journal" &&
+    gf_journal_is "$DATA/journal" "pending:$1" &&
         profile_matches && "$QUAL" verify-native-services-off || return 1
     case "$2" in
         fence-primary|refence-primary) rtl_verify primary "$control" || return 1;;
@@ -83,7 +83,7 @@ require_intent() {
 }
 snapshot_profile() {
     gf_lock_owned_by_ancestor "$RUN/ax53-network.lock" || return 1
-    grep -qx 'pending:takeover' "$DATA/journal" || return 1
+    gf_journal_is "$DATA/journal" pending:takeover || return 1
     rules=$(gf_rules_read) && gf_policy_precedence "$rules" || return 1
     rtl_verify primary "$control" && gf_l3_off && gf_probe_verify &&
         "$QUAL" verify-native-services-off && "$QUAL" verify-l3-off || return 1

@@ -124,7 +124,7 @@ freeze_writers() {
 }
 verified_normal() {
     [ ! -f "$SWITCH_PENDING" ] || return 1
-    if [ -f "$JOURNAL" ]; then grep -qx 'stable:NORMAL' "$JOURNAL" || return 1; fi
+    gf_journal_normal_or_absent "$JOURNAL" || return 1
     adapter_ok && bounded_adapter 20 verify-return
 }
 monotonic_now() {
@@ -194,19 +194,19 @@ transition() {
     adapter_ok || die "board adapter not qualified"
     # Durable intent precedes any hardware mutation. Interrupted transitions
     # require explicit reconciliation; boot must never blindly retry.
-    atomic "$JOURNAL" "pending:$direction"
+    gf_journal_write "$JOURNAL" "pending:$direction" || die "cannot persist journal"
     sync || die "cannot sync transition intent"
     result=0
     bounded_adapter 180 "$direction" || result=$?
     if [ "$result" -eq 42 ] && [ "$direction" = return ] && bounded_adapter 25 verify-takeover; then
-        atomic "$JOURNAL" stable:FAILOVER; sync
+        gf_journal_write "$JOURNAL" stable:FAILOVER || die "cannot persist journal"
         phase=FAILOVER; reset_samples; save_state
         say "primary WAN trial failed; verified AX53 contingency restored"
         return 0
     fi
     if [ "$result" -eq 0 ] && bounded_adapter 25 "verify-$direction"; then
         case "$direction" in takeover) next=FAILOVER;; return) next=NORMAL;; esac
-        atomic "$JOURNAL" "stable:$next"
+        gf_journal_write "$JOURNAL" "stable:$next" || die "cannot persist journal"
         sync || die "cannot sync transition completion"
         phase=$next; reset_samples; save_state
         if [ "$mode" = lab ] && [ "$direction" = return ]; then
@@ -222,17 +222,16 @@ transition() {
 }
 reconcile() {
     [ "$phase" != ERROR ] || die "manual reconciliation required"
-    if [ -f "$JOURNAL" ]; then
-        IFS= read -r journal < "$JOURNAL" || block "unreadable journal"
-        case "$journal" in
-            pending:*) block "interrupted transition: $journal";;
-            stable:FAILOVER) physical=FAILOVER; verify=verify-takeover;;
-            stable:NORMAL) physical=NORMAL; verify=verify-return;;
-            *) block "invalid journal";;
-        esac
-    else
-        physical=NORMAL; verify=verify-return
-    fi
+    journal=$(gf_journal_read "$JOURNAL") || block "invalid durable journal"
+    case "$journal" in
+        pending:*) block "interrupted transition: $journal";;
+        stable:FAILOVER) physical=FAILOVER; verify=verify-takeover;;
+        stable:NORMAL) physical=NORMAL; verify=verify-return;;
+        none)
+            case "$mode" in auto|lab) block "owned mode has no durable journal";; esac
+            physical=NORMAL; verify=verify-return;;
+        *) block "invalid journal";;
+    esac
     if [ "$mode" = auto ] || [ "$mode" = lab ]; then
         [ ! -f "$SWITCH_PENDING" ] || block "switch transition pending"
         if [ "$mode" = auto ]; then auto_allowed || die "auto refused: commissioning invalid"; fi
@@ -259,7 +258,7 @@ tick() {
     fi
     if [ "$mode" = disabled ]; then
         # Disabled ticks cannot mutate hardware or discard unresolved evidence.
-        if [ ! -f "$JOURNAL" ]; then rm -f "$STATE"; fi
+        if gf_journal_is "$JOURNAL" none; then rm -f "$STATE"; fi
         return 0
     fi
     # Local lab has no scheduled transitions, even if a user calls tick.
@@ -380,7 +379,8 @@ status_snapshot() {
         printf 'running=%s\nauto_return=%s\n' "$running" "$auto_return"
         if adapter_ok; then echo adapter=qualified; else echo adapter=unqualified; fi
         if auto_allowed; then echo commissioned=yes; else echo commissioned=no; fi
-        if [ -f "$JOURNAL" ]; then printf 'journal='; cat "$JOURNAL"; else echo journal=none; fi
+        journal=$(gf_journal_read "$JOURNAL") || die "invalid durable journal"
+        printf 'journal=%s\n' "$journal"
 }
 case "${1:-}" in
     init) acquire; read_conf ;;
@@ -389,7 +389,7 @@ case "${1:-}" in
         acquire; read_conf
         case "$mode" in disabled|observe) ;; *) die "gateway owner must be disarmed";; esac
         [ ! -f "$SWITCH_PENDING" ] || die "switch transition pending"
-        if [ -f "$JOURNAL" ]; then grep -qx stable:NORMAL "$JOURNAL" || die "gateway transition pending"; fi
+        gf_journal_normal_or_absent "$JOURNAL" || die "gateway transition pending or invalid"
         freeze_writers
         # Invalidate receipts before mutation, including an interrupted attempt.
         rm -f "$LAB_RECEIPT" "$RECEIPT"; sync
@@ -401,7 +401,7 @@ case "${1:-}" in
         acquire; read_conf
         case "$mode" in disabled|observe) ;; *) die "gateway owner must be disarmed";; esac
         [ ! -f "$SWITCH_PENDING" ] && [ ! -e "$ARM" ] || die "unresolved network transition"
-        if [ -f "$JOURNAL" ]; then grep -qx stable:NORMAL "$JOURNAL" || die "gateway transition pending"; fi
+        gf_journal_normal_or_absent "$JOURNAL" || die "gateway transition pending or invalid"
         # Invalidate receipts before the native service may change state.
         rm -f "$LAB_RECEIPT" "$RECEIPT"; sync
         bounded_adapter 45 prepare-ecm || die "native ECM stop unverified; inspect diagnostics"
@@ -415,7 +415,7 @@ case "${1:-}" in
         freeze_writers
         verified_normal && [ "$(probe_primary)" = healthy ] || die "primary verification failed"
         rm -f "$LAB_RECEIPT" "$RECEIPT"
-        atomic "$JOURNAL" stable:NORMAL; sync
+        gf_journal_write "$JOURNAL" stable:NORMAL || die "cannot persist journal"
         mode=lab; auto_return=0; save_policy
         say "local manual lab mode; automatic transitions disabled"
         ;;
@@ -440,7 +440,7 @@ case "${1:-}" in
         freeze_writers
         verified_normal && auto_allowed && [ "$(probe_primary)" = healthy ] ||
             die "primary verification failed"
-        atomic "$JOURNAL" stable:NORMAL; sync
+        gf_journal_write "$JOURNAL" stable:NORMAL || die "cannot persist journal"
         mode=auto; save_policy
         ;;
     set-auto-return)
@@ -448,7 +448,7 @@ case "${1:-}" in
         case "$2" in 0|1) ;; *) die "invalid auto-return";; esac
         acquire; read_conf
         [ "$mode" = auto ] && auto_allowed || die "commissioned auto required"
-        [ ! -f "$JOURNAL" ] || grep -Eq '^stable:(NORMAL|FAILOVER)$' "$JOURNAL" || die "transition pending"
+        gf_journal_stable "$JOURNAL" || die "transition pending or invalid"
         auto_return=$2; save_policy
         ;;
     set-observe|set-disabled)
@@ -459,9 +459,7 @@ case "${1:-}" in
         if [ "$1" = set-observe ]; then
             [ ! -f "$SWITCH_PENDING" ] || die "switch transition pending"
         fi
-        if [ -f "$JOURNAL" ]; then
-            grep -qx 'stable:NORMAL' "$JOURNAL" || die "failover journal requires reconciliation"
-        fi
+        gf_journal_normal_or_absent "$JOURNAL" || die "failover journal requires reconciliation"
         case "$1" in
             set-observe)
                 [ -f "$DATA/managed-switch/config" ] &&
@@ -494,7 +492,7 @@ case "${1:-}" in
         # Readback-only reconciliation; never replay a half-complete transition.
         bounded_adapter 15 "$verification" || die "physical reconciliation failed"
         policy="$mode:$interval:$fail_samples:$recovery_samples:$auto_return"
-        atomic "$JOURNAL" "stable:$phase"
+        gf_journal_write "$JOURNAL" "stable:$phase" || die "cannot persist journal"
         sync
         reset_samples; save_state
         ;;
@@ -502,8 +500,7 @@ case "${1:-}" in
         acquire; read_conf
         [ "$mode" = auto ] || [ "$mode" = lab ] || die "recovery requires owned policy"
         [ ! -f "$SWITCH_PENDING" ] || die "managed-switch transition pending"
-        [ -f "$JOURNAL" ] || die "no unresolved gateway transition"
-        case "$(cat "$JOURNAL")" in pending:takeover|pending:return) ;; *) die "journal not pending";; esac
+        gf_journal_pending "$JOURNAL" || die "journal not pending or invalid"
         if [ "$mode" = auto ]; then auto_allowed || die "invalid commissioning"; fi
         adapter_ok || die "unqualified platform"
         if [ "$1" = recover-isolated ]; then
@@ -514,11 +511,11 @@ case "${1:-}" in
             bounded_adapter 15 verify-isolated || die "recover-isolated required"
             # Operator explicitly requests return; the adapter must freshly
             # verify isolated primary readiness before reconnecting.
-            atomic "$JOURNAL" "pending:return"; sync
+            gf_journal_write "$JOURNAL" "pending:return" || die "cannot persist journal"
             result=0
             bounded_adapter 180 recover-primary || result=$?
             if [ "$result" -eq 42 ] && bounded_adapter 25 verify-takeover; then
-                atomic "$JOURNAL" stable:FAILOVER; sync
+                gf_journal_write "$JOURNAL" stable:FAILOVER || die "cannot persist journal"
                 policy="$mode:$interval:$fail_samples:$recovery_samples:$auto_return"
                 phase=FAILOVER; reset_samples; save_state
                 say "primary recovery failed; verified AX53 contingency restored"
@@ -526,7 +523,7 @@ case "${1:-}" in
             fi
             [ "$result" -eq 0 ] && bounded_adapter 25 verify-return ||
                 die "primary recovery incomplete; journal retained"
-            atomic "$JOURNAL" "stable:NORMAL"; sync
+            gf_journal_write "$JOURNAL" "stable:NORMAL" || die "cannot persist journal"
             policy="$mode:$interval:$fail_samples:$recovery_samples:$auto_return"
             phase=NORMAL; reset_samples; save_state
             say "verified primary recovered"
@@ -537,7 +534,7 @@ case "${1:-}" in
         acquire; read_conf
         case "$mode" in disabled|observe) ;; *) die "disarm gateway owner first";; esac
         [ ! -e "$SWITCH_PENDING" ] && [ ! -e "$DATA/gateway-failover/control.pending" ] || die "pending network transition"
-        if [ -f "$JOURNAL" ]; then grep -qx stable:NORMAL "$JOURNAL" || die "gateway journal pending"; fi
+        gf_journal_normal_or_absent "$JOURNAL" || die "gateway journal pending or invalid"
         . "$LIB/managed-profile.sh"
         gf_managed_profile_matches "$DATA/managed-switch/config" || die "managed switch profile required for diagnostic writer leases"
         freeze_writers diagnostic
@@ -625,7 +622,7 @@ case "${1:-}" in
         if [ "$mode" = lab ]; then
             [ "$#" -eq 2 ] && [ "$2" = --confirmed-local-lab ] || die "local lab access required"
             load_state; reconcile
-            [ -f "$JOURNAL" ] && grep -qx stable:FAILOVER "$JOURNAL" || die "fallback not verified"
+            gf_journal_is "$JOURNAL" stable:FAILOVER || die "fallback not verified"
             [ "$(probe_primary)" = ready ] || die "primary not ready for isolated WAN trial"
             transition return
             exit $?
@@ -633,7 +630,7 @@ case "${1:-}" in
         [ "$mode" = auto ] || die "manual return requires owned mode"
         load_state; reconcile
         [ "$phase" = RECOVERY ] && [ "$count" -ge "$recovery_samples" ] || die "primary recovery not stable"
-        [ -f "$JOURNAL" ] && grep -qx "stable:FAILOVER" "$JOURNAL" || die "fallback journal not stable"
+        gf_journal_is "$JOURNAL" stable:FAILOVER || die "fallback journal not stable"
         now=$(monotonic_now)
         [ "$now" -ge "$last" ] && [ $((now-last)) -le $((interval*3)) ] && [ $((now-since)) -ge $((interval*recovery_samples)) ] || die "recovery samples stale or insufficient"
         if [ "$(probe_primary)" != ready ]; then

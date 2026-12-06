@@ -106,3 +106,51 @@ gf_lock_owned_by_ancestor() {
     done
     return 1
 }
+
+# Canonical one-line durable journal; missing is distinct from malformed.
+# Caller owns the network lock for writes. Never follow a symlink/FIFO.
+gf_journal_read() {
+    local file="$1" value size
+    [ -e "$file" ] || [ -L "$file" ] || { printf '%s\n' none; return 0; }
+    [ -f "$file" ] && [ ! -L "$file" ] || return 1
+    size=$(wc -c < "$file") || return 1
+    case "$size" in ''|*[!0-9]*) return 1;; esac
+    [ "$size" -le 32 ] || return 1
+    IFS= read -r value < "$file" || return 1
+    case "$value" in stable:NORMAL|stable:FAILOVER|pending:takeover|pending:return) ;; *) return 1;; esac
+    [ "$size" -eq $(("${#value}"+1)) ] || return 1
+    printf '%s\n' "$value"
+}
+gf_journal_is() {
+    local value
+    value=$(gf_journal_read "$1") || return 1
+    [ "$value" = "$2" ]
+}
+gf_journal_normal_or_absent() {
+    local value
+    value=$(gf_journal_read "$1") || return 1
+    case "$value" in none|stable:NORMAL) return 0;; *) return 1;; esac
+}
+gf_journal_pending() {
+    local value
+    value=$(gf_journal_read "$1") || return 1
+    case "$value" in pending:takeover|pending:return) return 0;; *) return 1;; esac
+}
+gf_journal_stable() {
+    local value
+    value=$(gf_journal_read "$1") || return 1
+    case "$value" in stable:NORMAL|stable:FAILOVER) return 0;; *) return 1;; esac
+}
+gf_journal_write() {
+    local file="$1" value="$2" tmp
+    case "$value" in stable:NORMAL|stable:FAILOVER|pending:takeover|pending:return) ;; *) return 1;; esac
+    # Preserve corrupt evidence for manual investigation.
+    gf_journal_read "$file" >/dev/null || return 1
+    tmp=$(mktemp "$file.tmp.XXXXXX") || return 1
+    if ! chmod 0600 "$tmp" || ! printf '%s\n' "$value" > "$tmp" || ! sync ||
+        ! mv "$tmp" "$file"; then
+        rm -f "$tmp"
+        return 1
+    fi
+    sync && gf_journal_is "$file" "$value"
+}
