@@ -21,17 +21,26 @@ Este runbook consolida o fechamento operacional dos **25 gates A/B abertos** (`A
 
 ## 2. Dependência circular identificada no processo (para decisão do operador)
 
-Quatro critérios atualmente em **A** exigem executar a imagem modificada instalada no roteador AX53:
-- **A21**: boot real com política `software-only` e rollback stock;
-- **A24**: cold boot real e `restore-fallback-boot` pós-reset do ASIC;
-- **A25**: daemon `switch_led` usando `led-shim/ledcli` com LED físico real;
+Quatro critérios atualmente na seção **A** exigem explicitamente executar a imagem modificada instalada no roteador AX53:
+- **A21**: cold boot real com política `software-only` (incluindo guarda em `etc/rc.d/S90nf-shortcut`) e rollback ao boot stock;
+- **A24**: cold boot real com recuperação pós-reset do ASIC (`restore-fallback-boot --confirmed-local-lab`);
+- **A25**: daemon `switch_led` real rodando sob o shim `led-shim/ledcli` com LED WAN físico;
 - **A26**: integração real da UI SPA/Lua/CSRF com o `uhttpd` stock.
 
-Por outro lado, a regra atual do [CHECKLIST.md](../CHECKLIST.md) (verificada por [check-build-gate.py](../scripts/check-build-gate.py)) proíbe gerar qualquer firmware intermediário ou final (`C01`) enquanto existir qualquer item **A** ou **B** em `Pendente` ou `Parcial`. Isso cria uma dependência circular real caso não se aceite ou validar esses 4 pontos via staging isolado sem flash ou mover sua verificação *on-target* para a seção **D** (`D01`/`D05`/`D06`).
+Além desses quatro, as verificações **integradas de runtime** dos novos scripts do failover (`A16`, `A19`, `A20`, `A22`, `A23`) só podem rodar de forma definitiva após os artefatos da imagem estarem presentes no roteador (`D01`–`D06`), enquanto em `B04` (pré-build) só é seguro validar componentes isolados e binários/interfaces stock sem alterar o trunk ativo. Em contraste, `A28` → `B06` → `C01` é sequencial e não circular.
 
-**Correção segura proposta (não aplicada unilateralmente):**
-1. Manter em `A21`/`A24`/`A25`/`A26` apenas os critérios de código, staging, empacotamento e testes offline/isolados pré-build (todos já aprovados).
-2. Mover explicitamente a prova *on-target* pós-boot desses quatro comportamentos para `D01` (UI/CSRF), `D05` (cold boot `software-only` e reset recovery) e `D06` (LED WAN supervisionado), preservando integralmente o bloqueio de produção até `D07`.
+Como a regra atual do [CHECKLIST.md](../CHECKLIST.md) (imposta por [check-build-gate.py](../scripts/check-build-gate.py)) proíbe gerar qualquer firmware (`C01`) enquanto existir qualquer item **A** ou **B** em `Pendente` ou `Parcial`, cria-se um bloqueio circular real para `A21`, `A24`, `A25` e `A26`.
+
+### Correção exata proposta no `CHECKLIST.md` (aguardando aprovação do operador — não aplicada)
+
+| Item | Escopo que permanece em A (pré-build) | Critério *on-target* movido para D (pós-build) |
+| --- | --- | --- |
+| `A21` | Política `software-only`, rollback stock, guards em `boot`/`qca-nss-ecm`/`shortcut-fe`/`S90nf-shortcut`/`lib/wifi/*`, detecção de `nf_sc`, staging e commission digest (`make test` RC0). | `D05`: boot real com `software-only`, verificação de `/proc/modules` sem ECM/SFE/`nf_sc`/MSCS e retorno ao stock. |
+| `A24` | `restore-fallback-boot`, auditoria full, retenção de intent VID1, re-fencing antes de L3 e suíte sintética completa (`make test` RC0). | `D05`: cold boot real, queda de energia e `restore-fallback-boot` em bancada isolada. |
+| `A25` | `wan-led-bridge.sh`, `led-shim/ledcli`, TTL 15s, fallback probe, testes de política/cache/ordem/timeout (`make test` RC0). | `D06`: LED físico verde/laranja/delegação stock e cadência real sob `switch_led`. |
+| `A26` | SPA/Lua/CAS, recuperação de erro, `init.d` wait-on-stop e testes Lua 5.1/JS (`make test` RC0). | `D01`: integração real com `uhttpd`/CSRF stock e concorrência na UI instalada. |
+
+Essa realocação mantém **inalterado** o bloqueio de produção até `D07` e permite que `B06` (`check-build-gate.py`) libere `C01`/`C02` assim que `A07, A10–A20, A22–A23, A28` e `B01–B05` forem legitimamente concluídos.
 
 ---
 
