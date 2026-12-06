@@ -42,6 +42,7 @@ test-firmware:
 	sh scripts/test-gateway-transition.sh
 	sh scripts/test-gateway-boot-identity.sh
 	sh scripts/test-gateway-journal.sh
+	sh scripts/test-vendor-guard.sh
 	for f in mods/020-managed-switch-files/usr/lib/gateway-failover/board-qualification mods/020-managed-switch-files/usr/lib/gateway-failover/rtl-readback mods/020-managed-switch-files/usr/lib/gateway-failover/rtl-getter-probe openwrt/gateway-failover/* scripts/test-gateway-control.sh; do sh -n "$$f" || exit 1; done
 	bash scripts/test-gateway-control.sh
 	bash scripts/test-health-auth-failures.sh
@@ -62,6 +63,7 @@ test-firmware:
 	$(PYTHON) scripts/test-package-timeout.py
 	sh scripts/test-timeout-contract.sh timeout
 	bash -n scripts/prepare-arm-timeout.sh
+	$(PYTHON) scripts/test-extract-timeout-source.py
 
 test-md5-fix: $(TARGET)
 	$(PYTHON) scripts/test-md5-fix.py $(TARGET)

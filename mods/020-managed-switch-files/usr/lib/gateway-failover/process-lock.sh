@@ -18,14 +18,17 @@ gf_identity() {
     printf '%s %s\n' "$1" "$start"
 }
 gf_lock_state() {
-    local dir="$1" pid start extra current
+    local dir="$1" pid start extra current bytes canonical
     [ -e "$dir" ] || [ -L "$dir" ] || { echo absent; return; }
     [ -d "$dir" ] && [ ! -L "$dir" ] && [ -f "$dir/owner" ] &&
         [ ! -L "$dir/owner" ] || { echo unknown; return; }
     read -r pid start extra < "$dir/owner" || { echo unknown; return; }
-    case "$pid" in ''|*[!0-9]*) echo unknown; return;; esac
-    case "$start" in ''|*[!0-9]*) echo unknown; return;; esac
-    [ -z "$extra" ] && [ "$pid" -gt 1 ] || { echo unknown; return; }
+    case "$pid" in ''|0*|*[!0-9]*) echo unknown; return;; esac
+    case "$start" in ''|0*|*[!0-9]*) echo unknown; return;; esac
+    [ -z "$extra" ] && [ "${#pid}" -le 10 ] && [ "$pid" -gt 1 ] && [ "$pid" -le 2147483647 ] && [ "${#start}" -le 20 ] || { echo unknown; return; }
+    bytes=$(wc -c < "$dir/owner") || { echo unknown; return; }
+    canonical=$(printf '%s %s\n' "$pid" "$start" | wc -c) || { echo unknown; return; }
+    [ "$bytes" -eq "$canonical" ] && [ "$(cat "$dir/owner")" = "$pid $start" ] || { echo unknown; return; }
     if current=$(gf_proc_start "$pid"); then
         if [ "$current" = "$start" ]; then echo live; else echo stale; fi
     elif [ ! -d "/proc/$pid" ]; then echo stale
@@ -35,19 +38,19 @@ gf_lock_state() {
 gf_lock_release() {
     local dir="$1" identity
     identity=$(gf_identity "$$") || return 1
-    [ "$(cat "$dir/owner" 2>/dev/null)" = "$identity" ] || return 1
+    [ "$(gf_lock_state "$dir")" = live ] && [ "$(cat "$dir/owner" 2>/dev/null)" = "$identity" ] || return 1
     rm -f "$dir/owner" && rmdir "$dir"
 }
 gf_lock_acquire() {
     local dir="$1" maintenance="$2" identity
-    [ ! -e "$maintenance" ] || return 75
+    [ ! -e "$maintenance" ] && [ ! -L "$maintenance" ] || return 75
     identity=$(gf_identity "$$") || return 1
     mkdir "$dir" 2>/dev/null || return 75
     if ! printf '%s\n' "$identity" > "$dir/owner"; then
         # Unknown lock is deliberately retained; do not delete another owner.
         return 1
     fi
-    if [ -e "$maintenance" ]; then
+    if [ -e "$maintenance" ] || [ -L "$maintenance" ]; then
         gf_lock_release "$dir" || return 1
         return 75
     fi

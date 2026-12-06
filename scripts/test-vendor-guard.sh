@@ -1,0 +1,62 @@
+#!/bin/sh
+# Synthetic paths only. No stock commands, real lock recovery or network writes.
+set -eu
+ROOT=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
+LIB="$ROOT/mods/020-managed-switch-files/usr/lib/gateway-failover"
+. "$LIB/process-lock.sh"
+. "$LIB/vendor-guard.sh"
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT INT TERM
+export GF_DATA_ROOT="$tmp/data" GF_RUN_ROOT="$tmp/run" GF_LIB_ROOT="$LIB"
+d="$GF_DATA_ROOT/gateway-failover"
+m="$GF_DATA_ROOT/managed-switch/config"
+r="$GF_RUN_ROOT/gateway-failover.vendor"
+mkdir -p "$d" "$GF_DATA_ROOT/managed-switch" "$GF_RUN_ROOT"
+ax53_vendor_allowed
+printf 'mode=disabled\n' > "$d/config"
+printf 'enabled=0\n' > "$m"
+ax53_vendor_allowed
+for f in "$d/control.profile" "$d/control.pending" "$d/config" "$m"; do
+    if [ -f "$f" ]; then mv "$f" "$f.saved"; fi
+    ln -s "$tmp/missing" "$f"
+    if [ "$f" = "$d/control.profile" ]; then
+        if ax53_vendor_vlan_allowed; then exit 1; fi
+    else
+        if ax53_vendor_allowed; then exit 1; fi
+    fi
+    rm "$f"
+    if [ -f "$f.saved" ]; then mv "$f.saved" "$f"; fi
+done
+printf 'enabled=0\nenabled=1\n' > "$m"
+if ax53_vendor_allowed; then exit 1; fi
+printf 'enabled=1\n' > "$m"
+ln -s "$tmp/missing" "$r"
+if ax53_vendor_allowed; then exit 1; fi
+if ax53_vendor_quiescent; then exit 1; fi
+rm "$r"
+mkdir "$r"
+ln -s "$tmp/missing" "$r/2147483647.1"
+if ax53_vendor_quiescent; then exit 1; fi
+rm "$r/2147483647.1"
+mkdir "$r/2147483647.1"
+ax53_vendor_quiescent
+mkdir "$r/123"
+if ax53_vendor_quiescent; then exit 1; fi
+rmdir "$r/123"
+ax53_vendor_allowed
+if ax53_vendor_quiescent; then exit 1; fi
+# Broken maintenance locks and malformed ownership records remain blocked.
+lock="$GF_RUN_ROOT/test.lock"
+maint="$GF_RUN_ROOT/maintenance.lock"
+ln -s "$tmp/missing" "$maint"
+if gf_lock_acquire "$lock" "$maint"; then exit 1; fi
+rm "$maint"
+gf_lock_acquire "$lock" "$maint"
+[ "$(gf_lock_state "$lock")" = live ]
+cp "$lock/owner" "$tmp/owner"
+printf 'extra\n' >> "$lock/owner"
+[ "$(gf_lock_state "$lock")" = unknown ]
+if gf_lock_release "$lock"; then exit 1; fi
+cp "$tmp/owner" "$lock/owner"
+gf_lock_release "$lock"
+echo 'OK: fail-closed vendor guards, lease records and lock ownership'

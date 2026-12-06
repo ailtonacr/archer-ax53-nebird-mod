@@ -24,19 +24,9 @@ done
 output=$(realpath -m "$output")
 mkdir -m 700 "$output"
 mkdir -m 700 "$output/source" "$output/build"
-# Source is hash-pinned externally. Reject escaping archive paths and links.
-python3 - "$archive" "$output/source" "$version" <<'PY'
-import sys
-import tarfile
-from pathlib import Path, PurePosixPath
-archive, dest, version = sys.argv[1:]
-with tarfile.open(archive, "r:*") as tar:
-    for member in tar.getmembers():
-        name = PurePosixPath(member.name)
-        if name.is_absolute() or not name.parts or ".." in name.parts or name.parts[0] != "coreutils-" + version:
-            raise SystemExit("unexpected source archive path")
-    tar.extractall(Path(dest), filter="data")
-PY
+# Source extraction is independently testable without invoking a compiler.
+root=$(cd "$(dirname "$0")/.." && pwd)
+python3 "$root/scripts/extract-timeout-source.py" "$archive" "$output/source" "$version" "$expected"
 src="$output/source/coreutils-$version"
 test -f "$src/COPYING" && test -f "$src/configure" || exit 1
 # Avoid inheriting arbitrary host configuration or using native libraries.
@@ -62,7 +52,6 @@ test -f "$src/COPYING" && test -f "$src/configure" || exit 1
         sha256sum "$output/timeout.armv7" "$output/COPYING"
     } > "$output/toolchain.log" 2>&1
 )
-root=$(cd "$(dirname "$0")/.." && pwd)
 python3 - "$root/scripts/package-timeout.py" "$output/timeout.armv7" <<'PY'
 import importlib.util
 import sys

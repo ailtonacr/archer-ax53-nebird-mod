@@ -61,26 +61,40 @@ MOCK_PREFIX=24
 if gf_routing_verify; then exit 1; fi
 # The CLI only edits private temp configuration, not network state.
 sh "$CLI" init
-[ "$(sh "$CLI" network-profile)" = configured=no ]
+[ "$(sh "$CLI" network-profile)" = "$(printf "configured=no\nrevision=none")" ]
 set -- 10.10.5.250 23 10.10.4.1 10.10.5.21 172.24.0.100 172.24.0.249 172.24.0.60 172.24.0.89 1.1.1.1 8.8.8.8 none
 d="$GF_DATA_ROOT/gateway-failover"
 touch "$d/commissioned.digest" "$d/lab-return.digest" "$GF_RUN_ROOT/gateway-failover.state"
-sh "$CLI" set-network-profile "$@" > "$tmp/saved"
+sh "$CLI" set-network-profile none "$@" > "$tmp/saved"
+revision=$(sed -n "s/^revision=//p" "$tmp/saved")
+[ "${#revision}" -eq 64 ]
 [ ! -e "$d/commissioned.digest" ] && [ ! -e "$d/lab-return.digest" ] && [ ! -e "$GF_RUN_ROOT/gateway-failover.state" ]
 cmp "$d/platform.conf" "$tmp/valid"
 [ "$(stat -c %a "$d/platform.conf")" = 600 ]
 sh "$CLI" network-profile > "$tmp/readback"
 cmp "$tmp/saved" "$tmp/readback"
-if sh "$CLI" set-network-profile 10.10.4.1 "${@:2}"; then exit 1; fi
+# A stale editor cannot overwrite a newly committed profile or invalidate receipts.
+touch "$d/commissioned.digest"
+if sh "$CLI" set-network-profile none "$@"; then exit 1; fi
+test -e "$d/commissioned.digest"
+cmp "$d/platform.conf" "$tmp/valid"
+sh "$CLI" set-network-profile "$revision" "${@:1:9}" 9.9.9.9 none > "$tmp/changed-save"
+new_revision=$(sed -n "s/^revision=//p" "$tmp/changed-save")
+[ "$new_revision" != "$revision" ]
+if sh "$CLI" set-network-profile "$revision" "$@"; then exit 1; fi
+sh "$CLI" set-network-profile "$new_revision" "$@" > "$tmp/restored"
+[ "$(sed -n "s/^revision=//p" "$tmp/restored")" = "$revision" ]
+
+if sh "$CLI" set-network-profile "$revision" 10.10.4.1 "${@:2}"; then exit 1; fi
 cmp "$d/platform.conf" "$tmp/valid"
 printf 'pending:takeover\n' > "$d/journal"
-if sh "$CLI" set-network-profile "$@"; then exit 1; fi
+if sh "$CLI" set-network-profile "$revision" "$@"; then exit 1; fi
 printf 'stable:NORMAL\n' > "$d/journal"
 sed -i 's/mode=disabled/mode=observe/' "$d/config"
-if sh "$CLI" set-network-profile "$@"; then exit 1; fi
+if sh "$CLI" set-network-profile "$revision" "$@"; then exit 1; fi
 sed -i 's/mode=observe/mode=disabled/' "$d/config"
 touch "$d/control.pending"
-if sh "$CLI" set-network-profile "$@"; then exit 1; fi
+if sh "$CLI" set-network-profile "$revision" "$@"; then exit 1; fi
 rm "$d/control.pending"
 cmp "$d/platform.conf" "$tmp/valid"
 echo 'OK: configurable upstream/pool/DNS, profile digest, /23 routing, overlap rejection and safe persistence'

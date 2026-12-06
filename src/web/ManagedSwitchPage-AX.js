@@ -283,7 +283,7 @@ export function openManagedSwitch() {
     e.preventDefault();
     if(busy || !networkProfile || !gateway || gateway.mode!=="disabled" || gateway.running!=="no" || pending() || !["none","stable:NORMAL"].includes(gateway.journal)) return;
     if(!confirm("Salvar somente o perfil? A homologação anterior será invalidada e o failover permanecerá desligado.")) return;
-    const payload={};qa("[data-n]").forEach(input=>{payload[input.dataset.n]=input.value.trim();});
+    const payload={revision:networkProfile.revision};qa("[data-n]").forEach(input=>{payload[input.dataset.n]=input.value.trim();});
     busy=true;syncControls();
     try {
       const data=unwrap(await req("gateway_network_save",payload));

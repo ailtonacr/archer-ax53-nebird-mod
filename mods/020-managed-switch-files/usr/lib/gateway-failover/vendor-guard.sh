@@ -7,7 +7,9 @@ ax53_vendor_policy_allows() {
         [ ! -e "$data/control.pending" ] && [ ! -L "$data/control.pending" ] || return 1
     . "${GF_LIB_ROOT:-/usr/lib/gateway-failover}/process-lock.sh" || return 1
     gf_journal_normal_or_absent "$data/journal" || return 1
-    if [ -f "$data/config" ]; then
+    [ ! -L "$data/config" ] || return 1
+    if [ -e "$data/config" ]; then
+        [ -f "$data/config" ] || return 1
         mode=$(sed -n 's/^mode=//p' "$data/config") || return 1
         case "$mode" in disabled|observe) ;; *) return 1;; esac
     fi
@@ -15,18 +17,27 @@ ax53_vendor_policy_allows() {
 }
 ax53_vendor_vlan_allowed() {
     local data="${GF_DATA_ROOT:-/tp_data}/gateway-failover"
-    [ ! -e "$data/control.profile" ] || return 1
-    ax53_vendor_allowed && [ ! -e "$data/control.profile" ]
+    [ ! -e "$data/control.profile" ] && [ ! -L "$data/control.profile" ] || return 1
+    ax53_vendor_allowed && [ ! -e "$data/control.profile" ] && [ ! -L "$data/control.profile" ]
+}
+ax53_vendor_managed_state() {
+    local managed="${GF_DATA_ROOT:-/tp_data}/managed-switch/config" value
+    [ ! -L "$managed" ] || return 1
+    [ -e "$managed" ] || { echo inactive; return 0; }
+    [ -f "$managed" ] || return 1
+    value=$(awk -F= '$1=="enabled"{n++;if(NF!=2||$2!~/^(0|1|"0"|"1")$/)bad=1;v=$2}
+        END{if(n!=1||bad)exit 1;gsub(/"/,"",v);print v}' "$managed") || return 1
+    case "$value" in 0) echo inactive;; 1) echo active;; *) return 1;; esac
 }
 ax53_vendor_managed_active() {
-    local managed="${GF_DATA_ROOT:-/tp_data}/managed-switch/config"
-    [ -f "$managed" ] && grep -Eq '^enabled=(1|"1")$' "$managed"
+    [ "$(ax53_vendor_managed_state)" = active ]
 }
 ax53_vendor_allowed() {
     local lib="${GF_LIB_ROOT:-/usr/lib/gateway-failover}" run="${GF_RUN_ROOT:-/var/run}"
-    local identity pid start lease
+    local identity pid start lease managed root
     ax53_vendor_policy_allows || return 1
-    ax53_vendor_managed_active || return 0
+    managed=$(ax53_vendor_managed_state) || return 1
+    [ "$managed" = active ] || return 0
     # Unit tests source this file from the repository; installed code uses
     # the fixed rootfs library. If unavailable, fail rather than mutate.
     . "$lib/process-lock.sh" || return 1
@@ -34,20 +45,33 @@ ax53_vendor_allowed() {
     set -- $identity
     [ "$#" -eq 2 ] || return 1
     pid=$1; start=$2
-    mkdir -p "$run/gateway-failover.vendor" || return 1
-    lease="$run/gateway-failover.vendor/$pid.$start"
+    root="$run/gateway-failover.vendor"
+    [ ! -L "$root" ] || return 1
+    mkdir -p "$root" || return 1
+    [ -d "$root" ] && [ ! -L "$root" ] || return 1
+    lease="$root/$pid.$start"
     # mkdir is atomic, including repeated nested calls in the same process.
+    [ ! -L "$lease" ] || return 1
     [ -d "$lease" ] || mkdir "$lease" || return 1
+    [ -d "$lease" ] && [ ! -L "$lease" ] || return 1
     # Close the arm race: a writer arriving after the freeze cannot enter.
     ax53_vendor_policy_allows
 }
 ax53_vendor_quiescent() {
-    local run="${GF_RUN_ROOT:-/var/run}" dir pid start current
-    for dir in "$run/gateway-failover.vendor/"*; do
-        [ -e "$dir" ] || continue
+    local run="${GF_RUN_ROOT:-/var/run}" root dir pid start current
+    root="$run/gateway-failover.vendor"
+    [ ! -L "$root" ] || return 1
+    [ -e "$root" ] || return 0
+    [ -d "$root" ] || return 1
+    for dir in "$root/"*; do
+        [ -e "$dir" ] || [ -L "$dir" ] || continue
         [ -d "$dir" ] && [ ! -L "$dir" ] || return 1
-        pid=${dir##*/};start=${pid#*.};pid=${pid%%.*}
-        case "$pid:$start" in *[!0-9:]*|:*|*:) return 1;; esac
+        pid=${dir##*/}
+        case "$pid" in *.*) ;; *) return 1;; esac
+        start=${pid#*.};pid=${pid%%.*}
+        case "$pid" in ""|0*|*[!0-9]*) return 1;; esac
+        case "$start" in ""|0*|*[!0-9]*) return 1;; esac
+        [ "${#pid}" -le 10 ] && [ "$pid" -gt 1 ] && [ "$pid" -le 2147483647 ] && [ "${#start}" -le 20 ] || return 1
         if current=$(gf_proc_start "$pid"); then
             [ "$current" != "$start" ] || return 1
         elif [ -d "/proc/$pid" ]; then return 1

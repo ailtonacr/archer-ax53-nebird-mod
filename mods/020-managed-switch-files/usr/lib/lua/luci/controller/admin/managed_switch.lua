@@ -252,18 +252,25 @@ local function network_value(key, value)
     return true
 end
 
+local function network_revision(value)
+    return type(value)=="string" and (value=="none" or (#value==64 and value:match("^[0-9a-f]+$")))
+end
+
 local function network_response(output)
-    local allowed, data = {configured=true}, {}
+    local allowed, data = {configured=true,revision=true}, {}
     for _,k in ipairs(network_keys) do allowed[k]=true end
     for line in output:gmatch("[^\r\n]+") do
         local k,v=line:match("^([%w_]+)=(.*)$")
         if not k or not allowed[k] or data[k]~=nil then return nil end
-        if k~="configured" and not network_value(k,v) then return nil end
+        if k=="revision" then
+            if not network_revision(v) then return nil end
+        elseif k~="configured" and not network_value(k,v) then return nil end
         data[k]=v
     end
-    if data.configured=="no" then
+    if not network_revision(data.revision) then return nil end
+    if data.configured=="no" and data.revision=="none" then
         for _,k in ipairs(network_keys) do if data[k]~=nil then return nil end end
-    elseif data.configured=="yes" then
+    elseif data.configured=="yes" and data.revision~="none" then
         for _,k in ipairs(network_keys) do if data[k]==nil then return nil end end
     else return nil end
     return data
@@ -272,6 +279,9 @@ end
 local function op_network_profile(body, save)
     local args = {save and "set-network-profile" or "network-profile"}
     if save then
+        local revision=request_value(body,"revision")
+        if not network_revision(revision) then return error_reply("bad_request","invalid profile revision") end
+        args[#args+1]=revision
         for _,k in ipairs(network_keys) do
             local value=request_value(body,k)
             if not network_value(k,value) then return error_reply("bad_request","invalid "..k) end
