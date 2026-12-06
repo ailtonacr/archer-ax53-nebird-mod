@@ -46,4 +46,8 @@ if gf_health_key_ok "$tmp/link"; then exit 1; fi
     [ "$(gf_hmac "$key" 'GF1 selftest')" = "$expected" ]
     [ ! -e "$key" ]
 )
+gf_hex_eq "$expected" "$expected"
+if gf_hex_eq "$expected" "f${expected#?}"; then exit 1; fi
+if gf_hex_eq "$expected" "${expected%?}f"; then exit 1; fi
+if gf_hex_eq "$expected" "${expected%?}"; then exit 1; fi
 echo 'OK: HMAC known vector, malformed inputs, producer failures and one validated key snapshot'

@@ -4,6 +4,14 @@ gf_hex_valid() {
     [ "${#1}" -eq "$2" ] || return 1
     case "$1" in *[!0-9a-f]*|'') return 1;; esac
 }
+gf_hex_eq() {
+    gf_hex_valid "${1:-}" 64 && gf_hex_valid "${2:-}" 64 || return 1
+    LC_ALL=C awk -v a="$1" -v b="$2" 'BEGIN{
+        diff=0
+        for(i=1;i<=64;i++) if(substr(a,i,1)!=substr(b,i,1)) diff++
+        exit (diff!=0)
+    }'
+}
 gf_health_key_read() (
     # Return the validated hex snapshot only to the caller's private shell.
     # Suppress shell tracing even when a caller enables it for diagnostics.
@@ -70,7 +78,7 @@ gf_health_reply() (
     [ "$line" = "GF2 $2 $3 $4" ] || return 1
     gf_hex_valid "$4" 64 || return 1
     expected=$(gf_hmac "$key" "GF2 response $2 $3 $context") || return 1
-    [ "$4" = "$expected" ] || return 1
+    gf_hex_eq "$4" "$expected" || return 1
     printf '%s\n' "$3"
 )
 gf_health_fetch() (

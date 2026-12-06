@@ -12,7 +12,7 @@ mac=${QUERY_STRING##*&mac=}
 gf_hex_valid "$nonce" 32 && gf_hex_valid "$mac" 64 || deny
 context=$(gf_network_context) || deny
 expected=$(gf_hmac "$KEY" "GF2 request $nonce $context") || deny
-[ "$mac" = "$expected" ] || deny
+gf_hex_eq "$mac" "$expected" || deny
 # Readiness is not proof of packet forwarding; WAN-test is separate.
 gf_owrt_control_ready || deny
 state=$(gf_owrt_primary_state) || exit 1

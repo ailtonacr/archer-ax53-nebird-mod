@@ -116,4 +116,50 @@ printf 'stable:FAILOVER\n' > "$DATA/journal"
 : > "$TRACE"
 if fallback_reset_rebuild; then exit 1; fi
 ! grep -q '^enable-wan$' "$TRACE"
+# Verify the real board-qualification gates without mocking vid1-maintenance-gate.
+python3 - "$ROOT/mods/020-managed-switch-files/usr/lib/gateway-failover/board-qualification" "$tmp/gates.sh" <<'PY'
+from pathlib import Path
+import sys
+text = Path(sys.argv[1]).read_text()
+start = text.index("vid1_maintenance_gate() {")
+end = text.index("\ncontrol_maintenance_gate() {", start)
+end2 = text.index("\nprepare_control_linux()", end)
+Path(sys.argv[2]).write_text(text[start:end2] + "\n")
+PY
+(
+    . "$tmp/gates.sh"
+    GF_RUN_ROOT="$tmp/gate-run" DATA="$tmp/gate-data" GF_CONTROL_VID=99
+    mkdir -p "$GF_RUN_ROOT/ax53-network.lock" "$DATA/../managed-switch" "$DATA"
+    printf '12345 999\n' > "$GF_RUN_ROOT/ax53-network.lock/owner"
+    printf '12345 999\n' > "$GF_RUN_ROOT/gateway-failover.arm.pending"
+    printf 'mode=lab\n' > "$DATA/config"
+    printf 'pending:takeover\n' > "$DATA/journal"
+    gf_lock_owned_by_ancestor() { :; }
+    gf_lock_state() { echo absent; }
+    gf_journal_normal_or_absent() { [ "$(cat "$1")" = stable:NORMAL ]; }
+    control_intent() { echo none; }
+    fallback_reset_gate() { :; }
+    firmware_matches() { :; }
+    gf_managed_profile_matches() { :; }
+    control_linux_absent() { :; }
+    gf_l3_off() { :; }
+    native_off() { :; }
+    ax53_vendor_quiescent() { :; }
+    gf_vid1_owner_matches() { :; }
+    gf_vid1_owner_current() { :; }
+    gf_vid1_profile_digest() { echo digest; }
+    layout_matches() { :; }
+    vid1_maintenance_gate restore-fallback
+    printf 'stable:FAILOVER\n' > "$DATA/journal"
+    if vid1_maintenance_gate restore-fallback; then exit 1; fi
+    printf 'mode=observe\n' > "$DATA/config"
+    printf 'stable:NORMAL\n' > "$DATA/journal"
+    control_maintenance_gate install
+    printf '99999 1\n' > "$GF_RUN_ROOT/gateway-failover.arm.pending"
+    if control_maintenance_gate install; then exit 1; fi
+    printf '12345 999\n' > "$GF_RUN_ROOT/gateway-failover.arm.pending"
+    : > "$GF_RUN_ROOT/gateway-failover.monitor-active"
+    if control_maintenance_gate install; then exit 1; fi
+    rm "$GF_RUN_ROOT/gateway-failover.monitor-active"
+)
 echo 'OK: reset-recovery ordering and fail-closed unknown/partial fences (synthetic callbacks only)'

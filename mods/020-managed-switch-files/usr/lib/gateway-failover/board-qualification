@@ -354,16 +354,26 @@ vid1_maintenance_gate() {
                 lab|auto)
                     gf_journal_is "$DATA/journal" stable:NORMAL && control_profile_matches || return 1;;
             esac;;
+        restore-fallback)
+            fallback_reset_gate &&
+                gf_journal_is "$DATA/journal" pending:takeover || return 1;;
         *) return 1;;
     esac
     firmware_matches && gf_managed_profile_matches "$DATA/../managed-switch/config" &&
         control_linux_absent && gf_l3_off && native_off && ax53_vendor_quiescent
 }
 control_maintenance_gate() {
-    local run="${GF_RUN_ROOT:-/var/run}" mode intent
+    local run="${GF_RUN_ROOT:-/var/run}" mode intent freeze pending
     [ ! -e "$DATA/vid1.pending" ] && [ ! -L "$DATA/vid1.pending" ] || return 1
     gf_lock_owned_by_ancestor "$run/ax53-network.lock" || return 1
     [ -f "$run/gateway-failover.arm.pending" ] && [ ! -L "$run/gateway-failover.arm.pending" ] || return 1
+    freeze=$(cat "$run/gateway-failover.arm.pending") || return 1
+    [ "$freeze" = "$(cat "$run/ax53-network.lock/owner")" ] || return 1
+    [ "$(gf_lock_state "$run/gateway-failover.runner")" = absent ] || return 1
+    for pending in "$run/gateway-failover.monitor-request" "$run/gateway-failover.monitor-active"; do
+        [ ! -e "$pending" ] && [ ! -L "$pending" ] || return 1
+    done
+    [ -f "$DATA/config" ] && [ ! -L "$DATA/config" ] || return 1
     mode=$(sed -n 's/^mode=//p' "$DATA/config") || return 1
     intent=$(control_intent) || return 1
     gf_vid1_owner_matches "$DATA/vid1.owner" "$GF_CONTROL_VID" "$(gf_vid1_profile_digest "$DATA")" || return 1
@@ -385,9 +395,6 @@ control_maintenance_gate() {
             gf_vid1_owner_current "$DATA/vid1.owner" "$GF_CONTROL_VID" "$(gf_vid1_profile_digest "$DATA")" || return 1
             if [ "$1" = install ]; then layout_matches primary || return 1
             else layout_matches primary unarmed || return 1; fi;;
-        restore-fallback)
-            fallback_reset_gate &&
-                gf_journal_is "$DATA/journal" pending:takeover || return 1;;
         *) return 1;;
     esac
     firmware_matches && gf_managed_profile_matches "$DATA/../managed-switch/config" &&
