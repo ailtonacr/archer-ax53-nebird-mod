@@ -45,49 +45,9 @@ primary-layout
 verify-primary-forwarding'
 : > "$tmp/log"; gf_takeover; expect "$takeover"
 : > "$tmp/log"; gf_return; expect "$ret"
-# A failed phase must prevent subsequent phases, especially gateway claim
-# and reconnection. Test every named failure in each direction.
-for direction in takeover return; do
-    case "$direction" in takeover) expected=$takeover;; return) expected=$ret;; esac
-    for step in $expected; do
-        : > "$tmp/log"
-        FAIL_STEP=$step
-        if "gf_$direction"; then echo "unexpected success: $step" >&2; exit 1; fi
-        expected_prefix=$(printf '%s\n' "$expected" | awk -v step="$step" '{print} $0 == step {exit}')
-        if [ "$step" = verify-primary-wan ]; then expected_prefix="$expected_prefix
-close-primary-wan-test
-verify-isolated-layout
-local-services-off
-restore-firewall
-restore-local-wan
-restore-gateway
-restore-routing
-restore-dns-dhcp
-verify-fenced
-verify-local-gateway"; fi
-        # After a failed reconnect, post-reconnect layout/service check
-        # or forwarding check, try to recover fencing. A persistent failure
-        # in the same named step may still prevent restoration.
-        if [ "$direction" = return ] || [ "$direction" = recover_primary ]; then
-            case "$step" in
-                reconnect-primary|primary-layout|verify-primary-forwarding)
-                    expected_prefix="$expected_prefix
-recover-return-fence
-verify-isolated-layout
-local-services-off
-restore-firewall
-restore-local-wan
-restore-gateway
-restore-routing
-restore-dns-dhcp
-verify-fenced
-verify-local-gateway";;
-            esac
-        fi
-        expect "$expected_prefix"
-    done
-done
-unset FAIL_STEP
+# Inject at each ordinal operation, including repeated verification names.
+# A successful compensation returns 42, not success; earlier failures
+# retain pending intent and never advance to the WAN trial.
 recovery='normalize-fence
 close-wan-test-if-open
 verify-fenced
@@ -95,7 +55,6 @@ recover-local-wan
 recover-l3
 local-services-off
 verify-isolated-layout'
-: > "$tmp/log"; gf_recover_isolated; expect "$recovery"
 primary_recovery='local-services-off
 verify-isolated-layout
 primary-ready-isolated
@@ -105,90 +64,63 @@ reconnect-primary
 local-services-off
 primary-layout
 verify-primary-forwarding'
+compensation='recover-return-fence
+verify-isolated-layout
+local-services-off
+restore-firewall
+restore-local-wan
+restore-gateway
+restore-routing
+restore-dns-dhcp
+verify-fenced
+verify-local-gateway'
+: > "$tmp/log"; gf_recover_isolated; expect "$recovery"
 : > "$tmp/log"; gf_recover_primary; expect "$primary_recovery"
-for direction in recover_isolated recover_primary; do
-    case "$direction" in recover_isolated) expected=$recovery;; *) expected=$primary_recovery;; esac
-    for step in $expected; do
-        : > "$tmp/log"; FAIL_STEP=$step
-        if "gf_$direction"; then exit 1; fi
-        expected_prefix=$(printf '%s\n' "$expected" | awk -v step="$step" '{print} $0 == step {exit}')
-        if [ "$step" = verify-primary-wan ]; then expected_prefix="$expected_prefix
-close-primary-wan-test
-verify-isolated-layout
-local-services-off
-restore-firewall
-restore-local-wan
-restore-gateway
-restore-routing
-restore-dns-dhcp
-verify-fenced
-verify-local-gateway"; fi
-        # After a failed reconnect, post-reconnect layout/service check
-        # or forwarding check, try to recover fencing. A persistent failure
-        # in the same named step may still prevent restoration.
-        if [ "$direction" = return ] || [ "$direction" = recover_primary ]; then
-            case "$step" in
-                reconnect-primary|primary-layout|verify-primary-forwarding)
-                    expected_prefix="$expected_prefix
-recover-return-fence
-verify-isolated-layout
-local-services-off
-restore-firewall
-restore-local-wan
-restore-gateway
-restore-routing
-restore-dns-dhcp
-verify-fenced
-verify-local-gateway";;
-            esac
+platform() {
+    echo "$1" >> "$tmp/log"
+    position=$((position+1))
+    [ "$position" -ne "$fail_at" ] && [ "$position" -ne "${second_failure:-0}" ]
+}
+cases=0
+for direction in takeover return recover_isolated recover_primary; do
+    case "$direction" in
+        takeover) expected=$takeover; trial=999;;
+        return) expected=$ret; trial=10;;
+        recover_isolated) expected=$recovery; trial=999;;
+        recover_primary) expected=$primary_recovery; trial=4;;
+    esac
+    total=$(printf '%s\n' "$expected" | wc -l)
+    fail_at=1
+    while [ "$fail_at" -le "$total" ]; do
+        : > "$tmp/log"; position=0; rc=0
+        "gf_$direction" || rc=$?
+        prefix=$(printf '%s\n' "$expected" | head -n "$fail_at")
+        if [ "$fail_at" -ge "$trial" ]; then
+            [ "$rc" -eq 42 ] || exit 1
+            expect "$prefix
+$compensation"
+            # A second failure at every compensation step must halt there;
+            # it must never be reported as a verified fallback.
+            n=1
+            comp_total=$(printf '%s\n' "$compensation" | wc -l)
+            while [ "$n" -le "$comp_total" ]; do
+                : > "$tmp/log"; position=0; rc=0
+                second_failure=$((fail_at+n))
+                "gf_$direction" || rc=$?
+                [ "$rc" -eq 1 ] || exit 1
+                expect "$prefix
+$(printf '%s\n' "$compensation" | head -n "$n")"
+                n=$((n+1)); cases=$((cases+1))
+            done
+            unset second_failure
+        else
+            [ "$rc" -eq 1 ] || exit 1
+            expect "$prefix"
         fi
-        expect "$expected_prefix"
+        fail_at=$((fail_at+1)); cases=$((cases+1))
     done
 done
-unset FAIL_STEP
-# Inject a one-shot failure AFTER reconnection and assert compensation.
-platform() {
-    echo "$1" >> "$tmp/log"
-    if [ "$1" = local-services-off ] &&
-        grep -qx reconnect-primary "$tmp/log" && [ ! -e "$tmp/injected" ]; then
-        : > "$tmp/injected"
-        return 1
-    fi
-    return 0
-}
-: > "$tmp/log"
-rc=0; gf_return || rc=$?
-[ "$rc" -eq 42 ]
-grep -qx recover-return-fence "$tmp/log"
-[ "$(tail -1 "$tmp/log")" = verify-local-gateway ]
-rm -f "$tmp/injected"
-# Unknown/failed fencing never reaches fallback restore.
-platform() {
-    echo "$1" >> "$tmp/log"
-    case "$1" in reconnect-primary|recover-return-fence) return 1;; esac
-}
-: > "$tmp/log"; rc=0; gf_return || rc=$?
-[ "$rc" -eq 1 ]
-! grep -qx restore-firewall "$tmp/log"
-platform() {
-    echo "$1" >> "$tmp/log"
-    [ "$1" != "${FAIL_STEP:-}" ]
-}
-# Failed WAN trial is a recoverable outcome only after every fallback step.
-: > "$tmp/log"
-FAIL_STEP=verify-primary-wan
-rc=0; gf_return || rc=$?
-[ "$rc" -eq 42 ]
-platform() {
-    echo "$1" >> "$tmp/log"
-    [ "$1" != verify-primary-wan ] && [ "$1" != restore-routing ]
-}
-: > "$tmp/log"
-rc=0; gf_return || rc=$?
-[ "$rc" -eq 1 ]
-! grep -qx restore-dns-dhcp "$tmp/log"
-! grep -qx reconnect-primary "$tmp/log"
-unset FAIL_STEP
+echo "OK: $cases ordinal transition/compensation failure injections"
 # VID 99 is only a test fixture, never a production allocation.
 [ "$(gf_layout primary 99)" = "$(printf '%s\n' '4094 3 1' '2 65566 28' '99 65538 0')" ]
 [ "$(gf_layout fenced 99)" = "$(printf '%s\n' '4094 1 1' '2 65564 28' '99 65538 0')" ]
