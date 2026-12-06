@@ -37,19 +37,19 @@ Fonte canônica da infraestrutura: Obsidian `Infraestrutura/Homelab/`; este chec
 | A19 | Parcial | Fencing e transferência do gateway | Transições, máscaras e lifecycle de probes implementados; remove probes antes de assumir gateway e restaura após liberar. Mocks passam; falta readback/ownership físico e segurança contra split-brain. |
 | A20 | Parcial | L3 de contingência | Parser agora protege VM100 .113 e DNS no bloco LAN futuro 172.24/13; testes de conflito passam. Falta comprovar pool, leases, ferramentas reais, IPv6 e ownership. |
 | A21 | Parcial | Offload e serviços nativos | ECM e Shortcut-FE reais ativos; existe prepare-ecm e gate conservador. Definir/validar quiescência e restauro sem remover NSS/Wi-Fi indiscriminadamente. |
-| A22 | Parcial | Política de observação e failover automático | Histerese, supervisor, commissioning, readiness de WAN cercada e probes dedicados; mocks passaram. Faltam deadlines ARM, temporização real de DHCP/retorno e validação de peer. |
+| A22 | Parcial | Política de observação e failover automático | Histerese, supervisor, commissioning e probes dedicados; mocks anteriores passaram. Auditoria remota identificou que ready/upstream-down em fallback vira healthy; correção proposta de estado explícito foi bloqueada antes da publicação, não implementada. Faltam deadlines ARM, temporização real de DHCP/retorno e validação de peer. |
 | A23 | Parcial | Journal e recuperação de transições interrompidas | Implementado e mockado; completar estados verificáveis, locks/filhos, restauração e precondições reais. |
 | A24 | Parcial | Cold boot e recuperação após energia | Supervisor e bloqueio fail-closed existem; reconstrução segura da configuração/recursos voláteis não implementada integralmente. Implementar e testar cenários de reboot em bancada/emulação antes da imagem final. |
 | A25 | Parcial | LED WAN / estado de saúde | Comandos LED stock testados manualmente; integrar sinal real de gateway/Internet, sem falsos positivos e sem interferir no fluxo stock. |
 | A26 | Parcial | UI de controle e integração stock | CLI/Lua/SPA existentes e testes offline; revisar estados, transporte/auth/CSRF, mensagens de falha e concorrência, manter autorização de lab/auto restrita. |
 | A27 | Concluído | Telemetria reutilizável de build | build-metrics.py, build.log, metrics.csv 1s e summary.json comprovados nos builds 4/5; CPU, RAM/cache, swap, I/O, PIDs e OOM. |
-| A28 | Parcial | Reprodutibilidade da toolchain | Makefile tools incorpora CFLAGS sys/sysmacros.h comprovado nos builds históricos; falta lock/proveniência integral e validação de preparação final, sem build intermediário. |
+| A28 | Parcial | Reprodutibilidade da toolchain | Makefile tools incorpora CFLAGS sys/sysmacros.h; manifesto de inputs implementado (commit/tree, tar exato, SHA256 stock, ID imutável Docker e número do build); 8 testes host passaram em ambiente isolado e blobs publicados conferidos. Falta integrar recibo obrigatório ao build final, identidade do firmware extraído e verificar toolchain/inputs reais. |
 
 ## B — Gates antes do build final
 
 | ID | Status | Trabalho | Evidência atual / critério para concluir |
 | --- | --- | --- | --- |
-| B01 | Parcial | Cobertura de testes | Suíte completa make test RC0 em Docker isolado; log ax53-offline-validation.DJwRDX/test.log. Repetir após fechar itens A restantes. |
+| B01 | Parcial | Cobertura de testes | Suíte completa anterior make test RC0 em Docker isolado; log ax53-offline-validation.DJwRDX/test.log. Novos 8 testes de proveniência executados isoladamente, RC0, blobs conferidos. Suite integral pós-alterações ainda não executada. |
 | B02 | Parcial | Revisão técnica ponta a ponta | Auditoria corrigiu wget stock, NIC access Proxmox, writers, VID1/porta17, colisão .113 e DNS, readiness sem lease, rotas de probe e gate de build. Faltam bloqueios físicos/dependências. |
 | B03 | Pendente | Plano e acesso de recovery independente | Confirmar operador/estação diretamente em LAN2–4, IP estático, backups e recuperação AX53/Proxmox, sem depender da VM100. |
 | B04 | Pendente | Validar bancada pré-build | Usar hardware/firmware já disponível ou testes isolados de componentes (sem novo build de firmware) para fechar evidências de A; não tocar trunk ativo sem recovery. |
