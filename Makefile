@@ -52,6 +52,8 @@ test-firmware:
 	$(PYTHON) scripts/test-build-context.py
 	bash scripts/test-build-stamp.sh
 	$(PYTHON) scripts/test-build-make-recipe.py
+	$(PYTHON) scripts/test-package-timeout.py
+	sh scripts/test-timeout-contract.sh timeout
 
 test-md5-fix: $(TARGET)
 	$(PYTHON) scripts/test-md5-fix.py $(TARGET)
@@ -75,6 +77,9 @@ firmware: check-build-gate test-md5-fix test-firmware
 		BUILD_METADATA="$$(mktemp)"; \
 		trap "rm -f -- \"$$BUILD_METADATA\"" EXIT; \
 		$(PYTHON) scripts/build-context.py verify --context "$$BUILD_CONTEXT_FILE" --archive "$$BUILD_SOURCE_ARCHIVE" --stock "$(STOCK)" --public-key "$$DEVSSH_AUTHORIZED_KEY_FILE" --image-id "$$BUILD_TOOLCHAIN_IMAGE_ID" --build-number "$$BUILD_NO" --workspace . > "$$BUILD_METADATA"; \
+		for value in "$$BUILD_TIMEOUT_RECEIPT" "$$BUILD_TIMEOUT_BINARY" "$$BUILD_TIMEOUT_SOURCE" "$$BUILD_TIMEOUT_LICENSE" "$$BUILD_TIMEOUT_REPORT"; do test -n "$$value" || { echo "Qualified ARM timeout inputs required" >&2; exit 1; }; done; \
+		timeout_artifact() { $(PYTHON) scripts/package-timeout.py "$$@" --receipt "$$BUILD_TIMEOUT_RECEIPT" --binary "$$BUILD_TIMEOUT_BINARY" --source "$$BUILD_TIMEOUT_SOURCE" --license "$$BUILD_TIMEOUT_LICENSE" --report "$$BUILD_TIMEOUT_REPORT"; }; \
+		timeout_artifact verify; \
 		mkdir -p "$(dir $(FIRMWARE_OUTPUT))"; \
 		echo "=== Managed Switch Build $$BUILD_NO ==="; \
 		echo "=== [1/6] Unpacking stock firmware ==="; \
@@ -82,6 +87,7 @@ firmware: check-build-gate test-md5-fix test-firmware
 		bash 01-unpack-ubi.sh "$(STOCK)" 2>&1; \
 		echo "=== [2/6] Applying SSH + managed-switch modifications ==="; \
 		ROOTFS_DIR=rootfs bash apply-mods.sh 2>&1; \
+		timeout_artifact stage --rootfs rootfs; \
 		echo "=== [3/6] Stamping build identity ==="; \
 		bash scripts/stamp-switch-build.sh stamp rootfs "$$BUILD_NO" "$$BUILD_METADATA"; \
 		STAMPED_VERSION="$$(sed -n "s/^soft_ver://p" rootfs/etc/partition_config/soft-version | head -n1)"; \
