@@ -1,7 +1,9 @@
 #!/bin/sh
-# The verified stock driver is command-only. The sampled diagnostic helper
-# is not a complete layout/ingress proof and may NEVER authorize transitions.
-# MODE CONTROL or classify CONTROL must return a fresh authoritative state.
-# Keep the strict synthetic verifier (require_full=1) for contract tests only.
-echo "rtl-readback: production qualification unavailable: complete inventory and ingress proof required" >&2
+# Operational contract: the seven configured/reserved VIDs, all seven
+# ports including PVID priority, and complete ingress/accept words.
+# Full inventory belongs to commissioning, cold-boot audit and explicit
+# investigation, not the watchdog. Scoped observations do NOT establish
+# ownership of omitted VIDs; no verified exclusive writer backend exists.
+# Until the independent ownership/physical gates are met, fail closed.
+echo "rtl-readback: production qualification unavailable: exclusive switch ownership and scoped ingress proof required" >&2
 exit 1

@@ -6,19 +6,29 @@ set -eu
 export PATH=/sbin:/usr/sbin:/bin:/usr/bin
 export LC_ALL=C
 umask 077
-[ "$#" -eq 2 ] || [ "$#" -eq 6 ] || exit 2
+[ "$#" -eq 2 ] || [ "$#" -eq 6 ] || [ "$#" -eq 7 ] || exit 2
 [ "$1" = --confirmed-local-lab ] || exit 2
 parser=$2
 [ -f "$parser" ] && [ ! -L "$parser" ] || exit 2
 full=0
-if [ "$#" -eq 6 ]; then
-    [ "$3" = --full-layout ] || exit 2
+scope=full
+if [ "$#" -ge 6 ]; then
+    case "$3:$#" in
+        --full-layout:6) ;;
+        --operational-layout:7)
+            scope=operational
+            control=$7
+            case "$control" in ''|0*|*[!0-9]*) exit 2;; esac
+            [ "${#control}" -le 4 ] && [ "$control" -ge 6 ] && [ "$control" -le 4093 ] || exit 2;;
+        *) exit 2;;
+    esac
     port_parser=$4 snapshot_parser=$5 deadline=$6
     for file in "$port_parser" "$snapshot_parser"; do
         [ -f "$file" ] && [ ! -L "$file" ] || exit 2
     done
     case "$deadline" in ""|0*|*[!0-9]*) exit 2;; esac
     [ "${#deadline}" -le 3 ] && [ "$deadline" -le 300 ] || exit 2
+    if [ "$scope" = operational ]; then [ "$deadline" -le 10 ] || exit 2; fi
     full=1
 fi
 module=/lib/modules/4.4.60/qca-ssdk.ko
@@ -57,22 +67,31 @@ query_port() {
     dmesg > "$tmp/after" || return 1
     awk -v kind="$kind" -f "$port_parser" "$tmp/before" "$tmp/after"
 }
-scan() {
-    local v=1 end id port pvid ptype value
-    printf 'vid\tmembers_hex\tuntag_hex\n'
-    while [ "$v" -le 4094 ]; do
-        within_budget || return 1
-        end=$((v+31)); [ "$end" -le 4094 ] || end=4094
-        dmesg > "$tmp/before" || return 1
-        id=$v
-        while [ "$id" -le "$end" ]; do
-            printf 'get %s' "$id" > "$node" || return 1
-            id=$((id+1))
-        done
-        dmesg > "$tmp/after" || return 1
-        awk -v first="$v" -v last="$end" -f "$parser" "$tmp/before" "$tmp/after" || return 1
-        v=$((end+1))
+scan_batch() {
+    local first="$1" last="$2" id
+    within_budget || return 1
+    dmesg > "$tmp/before" || return 1
+    id=$first
+    while [ "$id" -le "$last" ]; do
+        printf 'get %s' "$id" > "$node" || return 1
+        id=$((id+1))
     done
+    dmesg > "$tmp/after" || return 1
+    awk -v first="$first" -v last="$last" -f "$parser" "$tmp/before" "$tmp/after"
+}
+scan() {
+    local v=1 end port pvid ptype value
+    printf 'vid\tmembers_hex\tuntag_hex\n'
+    if [ "$scope" = operational ]; then
+        # Exactly seven known VIDs; never infer values of omitted entries.
+        scan_batch 1 5 && scan_batch "$control" "$control" && scan_batch 4094 4094 || return 1
+    else
+        while [ "$v" -le 4094 ]; do
+            end=$((v+31)); [ "$end" -le 4094 ] || end=4094
+            scan_batch "$v" "$end" || return 1
+            v=$((end+1))
+        done
+    fi
     if [ "$full" = 1 ]; then
         for port in 0 1 2 3 4 16 17; do
             pvid=$(query_port pvid "$port") || return 1
@@ -96,15 +115,20 @@ end=$(uptime_seconds) || exit 1
 cmp -s "$tmp/first" "$tmp/second" || { echo 'inventory changed between scans' >&2; exit 1; }
 if [ "$full" = 1 ]; then
     within_budget || exit 1
-    [ "$(wc -l < "$tmp/second")" -eq 4104 ] || exit 1
-    awk -f "$snapshot_parser" "$tmp/second" > "$tmp/layout" || exit 1
+    if [ "$scope" = operational ]; then
+        [ "$(wc -l < "$tmp/second")" -eq 17 ] || exit 1
+        awk -v scope=operational -v classify=1 -v control="$control" -f "$snapshot_parser" "$tmp/second" > "$tmp/layout" || exit 1
+    else
+        [ "$(wc -l < "$tmp/second")" -eq 4104 ] || exit 1
+        awk -f "$snapshot_parser" "$tmp/second" > "$tmp/layout" || exit 1
+    fi
     within_budget || exit 1
 else
     [ "$(wc -l < "$tmp/second")" -eq 4095 ] || exit 1
 fi
 awk -v start="$start" -v middle="$middle" -v end="$end" 'BEGIN{if(middle<start||end<middle)exit 1;printf "scan1_seconds=%.2f\nscan2_seconds=%.2f\ntotal_seconds=%.2f\nqualification=INCOMPLETE\n",middle-start,end-middle,end-start}' >&2 || exit 1
 if [ "$full" = 1 ]; then
-    printf '%s\n' 'layout_mapping=SDK_CANDIDATE' 'writer_exclusivity=UNPROVEN' >&2
+    printf '%s\n' "scope=$scope" 'layout_mapping=SDK_CANDIDATE' 'writer_exclusivity=UNPROVEN' >&2
     # Preserve all raw observations including priority and register words.
     # The validated canonical layout can be regenerated offline.
     cat "$tmp/second"

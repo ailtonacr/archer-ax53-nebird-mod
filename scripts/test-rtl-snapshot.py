@@ -85,10 +85,36 @@ class Snapshot(unittest.TestCase):
         wan_test_pvid = wan_test.replace("port\t1\t99\t0\t1", "port\t1\t2\t0\t1")
         def classify(raw, control=99):
             return run("-v","classify=1","-v",f"control={control}","-f",PARSER,data=raw)
+        def scoped(raw, control=99):
+            lines=raw.splitlines()
+            return "\n".join([lines[0],*([lines[v] for v in (1,2,3,4,5,control,4094)]),*lines[4095:]])+"\n"
+        def classify_scoped(raw, control=99):
+            return run("-v","scope=operational","-v","classify=1","-v",f"control={control}","-f",PARSER,data=raw)
         for mode,raw in zip(("stock","vid1-cleared","vid1-tagged","primary","wan-fenced","lan-fenced","fenced","fallback","wan-test","wan-test-pvid"),(stock,cleared,tagged,primary,wan_fenced,lan_fenced,fenced,fallback,wan_test,wan_test_pvid)):
             with self.subTest(mode=mode):
                 r=classify(raw)
                 self.assertEqual((r.returncode,r.stdout),(0,mode+"\n"),r.stderr)
+                short=scoped(raw)
+                self.assertEqual(len(short.splitlines()),17)
+                r=classify_scoped(short)
+                self.assertEqual((r.returncode,r.stdout),(0,mode+"\n"),r.stderr)
+                self.assertNotEqual(classify(short).returncode,0)
+                self.assertNotEqual(classify_scoped(raw).returncode,0)
+        # Omitted VLANs are NOT inferred to be empty. Only audit scope can
+        # see unexpected VID100; the seven-VID observation has no authority.
+        unexpected=primary.replace("\n100\t0\t0\n","\n100\t1\t1\n")
+        self.assertNotEqual(classify(unexpected).returncode,0)
+        self.assertEqual(classify_scoped(scoped(unexpected)).stdout,"primary\n")
+        short=scoped(primary)
+        for bad in (short.replace("3\t0\t0\n",""),short.replace("3\t0\t0\n","3\t1\t1\n"),
+                    short.replace("3\t0\t0\n","4\t0\t0\n"),short.replace("99\t10002\t0","100\t10002\t0"),
+                    short.replace("port\t16\t1\t0\t1","port\t16\t1\t1\t1"),
+                    short.replace("accept\t4100","accept\t4096"),short.replace("ingress\t223","ingress\t479"),
+                    short+"100\t0\t0\n"):
+            r=classify_scoped(bad)
+            self.assertEqual(r.stdout,"")
+            self.assertNotEqual(r.returncode,0)
+        self.assertNotEqual(run("-v","scope=operational","-v","control=99","-f",PARSER,data=short).returncode,0)
         for bad in (primary.replace("port\t16\t1\t0\t1","port\t16\t1\t1\t1"),
                     primary.replace("ingress\t223","ingress\t479"),
                     primary.replace("accept\t4100","accept\t5124"),

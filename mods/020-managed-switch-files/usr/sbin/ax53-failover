@@ -807,6 +807,9 @@ case "${1:-}" in
         budget=$3
         case "$budget" in ''|0*|*[!0-9]*) die "invalid diagnostic budget";; esac
         [ "${#budget}" -le 3 ] && [ "$budget" -ge 1 ] && [ "$budget" -le 300 ] || die "diagnostic budget must be 1..300 seconds"
+        if [ "$diagnostic_verb" = diagnose-vid1-state ]; then
+            [ "$budget" -le 10 ] || die "operational diagnostic budget must be 1..10 seconds"
+        fi
         acquire; read_conf
         [ "$mode" = disabled ] || die "disable gateway monitor first"
         [ "$(gf_lock_state "$RUNNER")" = absent ] || die "monitor runner not stopped"
@@ -818,7 +821,7 @@ case "${1:-}" in
         gf_managed_profile_matches "$DATA/managed-switch/config" || die "managed switch profile required"
         [ -x /usr/bin/timeout ] && [ ! -L /usr/bin/timeout ] || die "packaged timeout required"
         freeze_writers diagnostic
-        # Raw complete capture only. No layout/commissioning receipt or
+        # Raw full audit or bounded seven-VID observation. No commissioning receipt or
         # permission to activate production. Outer bound kills the process
         # group; collector also checks its own monotonic budget.
         if [ "$diagnostic_verb" = diagnose-full-layout ]; then
@@ -827,9 +830,9 @@ case "${1:-}" in
             # Never feed this result into the production reader. A temporal
             # diagnostic is not authority even when the state is recognized.
             set -o pipefail || die "pipefail required"
-            state=$(/usr/bin/timeout -k 2 "$budget" "$LIB/rtl-full-diagnostic" --confirmed-local-lab "$LIB/rtl-vlan-batch.awk" --full-layout /usr/lib/managed-switch/rtl-log.awk "$LIB/rtl-snapshot.awk" "$budget" |
-                awk -v classify=1 -v control="$control" -f "$LIB/rtl-snapshot.awk") || die "unrecognized or incomplete diagnostic state"
-            printf 'observed_state=%s\nqualification=INCOMPLETE\n' "$state"
+            state=$(/usr/bin/timeout -k 2 "$budget" "$LIB/rtl-full-diagnostic" --confirmed-local-lab "$LIB/rtl-vlan-batch.awk" --operational-layout /usr/lib/managed-switch/rtl-log.awk "$LIB/rtl-snapshot.awk" "$budget" "$control" |
+                awk -v scope=operational -v classify=1 -v control="$control" -f "$LIB/rtl-snapshot.awk") || die "unrecognized or incomplete operational observation"
+            printf 'observed_state=%s\nscope=operational\nqualification=INCOMPLETE\n' "$state"
         fi
         ;;
     diagnose-rtl)

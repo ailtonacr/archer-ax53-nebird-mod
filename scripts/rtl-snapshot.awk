@@ -1,4 +1,5 @@
-# Convert a complete raw diagnostic capture using the SDK candidate map.
+# Convert a full audit or exact seven-VID operational candidate capture.
+# Operational scope requires a valid control VID and classification only.
 # Never emits a qualification token; comparison and provenance are separate.
 function hex(s,i,n,d) {
     if(s!~/^[0-9a-fA-F]+$/||length(s)>8)return -1
@@ -13,25 +14,33 @@ BEGIN {
     split("0 1 2 3 4 16 17",order," ")
     for(i=1;i<=7;i++){p=order[i];physical[p]=(p<16?p:p-10)}
     names[0]="all";names[1]="tagged";names[2]="untagged"
+    if(scope==""||scope=="full")nv=4094
+    else if(scope=="operational"){
+        if(classify!=1||control!~/^[1-9][0-9]*$/||control+0<6||control+0>4093)bad=1
+        nv=7
+        split("1 2 3 4 5 " control " 4094",vid_order," ")
+    }else bad=1
+    if(nv==4094)for(i=1;i<=nv;i++)vid_order[i]=i
+
 }
 NR==1 {if($0!="vid\tmembers_hex\tuntag_hex")bad=1;next}
-NR<=4095 {
-    v=NR-1;m=hex($2);u=hex($3)
+NR<=nv+1 {
+    v=vid_order[NR-1];m=hex($2);u=hex($3)
     if(NF!=3||$1!=sprintf("%d",v)||$1!~/^[1-9][0-9]*$/||
         m<0||u<0||!subset(m,196639)||!subset(u,m))bad=1
     member[v]=m;untag[v]=u
     next
 }
-NR>=4096 && NR<=4102 {
-    p=order[NR-4095]
+NR>=nv+2 && NR<=nv+8 {
+    p=order[NR-nv-1]
     if(NF!=5||$1!="port"||$2!~/^(0|1|2|3|4|16|17)$/||$2!=p||$3!~/^[1-9][0-9]*$/||
         $3>4094||$4!~/^[0-7]$/||$5!~/^[012]$/)bad=1
     pvid[p]=$3;priority[p]=$4;ptype[p]=$5
     next
 }
-NR==4103||NR==4104 {
+NR==nv+9||NR==nv+10 {
     if(NF!=2||$2!~/^(0|[1-9][0-9]*)$/||$2>65535)bad=1
-    if(NR==4103){if($1!="ingress")bad=1;ingress=$2}
+    if(NR==nv+9){if($1!="ingress")bad=1;ingress=$2}
     else {if($1!="accept")bad=1;accept=$2}
     next
 }
@@ -39,7 +48,7 @@ NR==4103||NR==4104 {
 # Exact raw classification. Unlike the canonical display, this preserves
 # PVID priority and both complete register words. This is a comparison of
 # observations, NOT an assertion about acquisition atomicity or traffic.
-function matches(mode, v,m,u,p,pv,pt,stock,control_on,tagged,wan,lan) {
+function matches(mode, v,m,u,p,pv,pt,stock,control_on,tagged,wan,lan,j) {
     stock=(mode=="stock")
     tagged=(mode!="stock"&&mode!="vid1-cleared")
     control_on=(mode!="stock"&&mode!="vid1-cleared"&&mode!="vid1-tagged"&&mode!="unarmed")
@@ -48,8 +57,8 @@ function matches(mode, v,m,u,p,pv,pt,stock,control_on,tagged,wan,lan) {
     if(mode=="wan-fenced"||mode=="lan-fenced"||mode=="fenced")wan=1
     if(mode=="fallback")wan=65537
     if(mode=="lan-fenced"||mode=="fenced"||mode=="fallback"||mode=="wan-test"||mode=="wan-test-pvid")lan=65564
-    for(v=1;v<=4094;v++){
-        m=0;u=0
+    for(j=1;j<=nv;j++){
+        v=vid_order[j];m=0;u=0
         if(v==1&&stock){m=196639;u=196639}
         if(v==2){m=lan;u=28}
         if(v==4094){m=wan;u=1}
@@ -65,7 +74,7 @@ function matches(mode, v,m,u,p,pv,pt,stock,control_on,tagged,wan,lan) {
     return 1
 }
 END {
-    if(NR!=4104||ingress>2047)bad=1
+    if(NR!=nv+10||ingress>2047)bad=1
     for(i=1;i<=7;i++){
         p=order[i];b=physical[p]
         if(int(accept/2^(2*b))%4!=ptype[p])bad=1

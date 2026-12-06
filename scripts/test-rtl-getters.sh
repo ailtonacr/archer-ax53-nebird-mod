@@ -58,5 +58,8 @@ if parse ptype 1 < "$tmp/delta"; then exit 1; fi
 # Neither the probe nor its diagnostic output is a qualification path.
 # Never run the probe against /proc in a test environment.
 grep -Fq 'qualification=INCOMPLETE' "$LIB/rtl-getter-probe"
-grep -Fq 'require_full=1' "$LIB/rtl-readback"
+# The operational contract no longer requires a full audit per probe,
+# but production readback must still fail until ownership is qualified.
+if sh "$LIB/rtl-readback" primary 99 > "$tmp/qualification" 2> "$tmp/error"; then exit 1; fi
+[ ! -s "$tmp/qualification" ] && grep -Fq 'exclusive switch ownership' "$tmp/error"
 echo 'OK: source-derived getter grammar and conservative log correlation (synthetic fixtures)'

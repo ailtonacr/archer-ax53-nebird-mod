@@ -31,4 +31,24 @@ with tempfile.TemporaryDirectory() as tmp:
         assert r.returncode!=0 and r.stdout=="",(a,b,r)
     for first,last in ((0,1),(2,1),(1,33),(4094,4095)):
         assert run(anchor,anchor+valid,first,last).returncode!=0
+# Validate the actual scan() planning logic offline, with no driver, dmesg
+# or runtime file access: extract the function and substitute only getters.
+source=(root/"collect-rtl-vlan-batch.sh").read_text()
+scan=source[source.index("scan() {"):source.index('\nexec 9<>')]
+shell='''set -eu
+scope=operational
+full=1
+control="$1"
+scan_batch() { printf 'batch|%s|%s\n' "$1" "$2"; }
+query_port() {
+    case "$1" in pvid) echo '2|0';; ptype) echo 0;; ingress) echo 223;; accept) echo 4100;; esac
+}
+within_budget() { return 0; }
+'''+scan+"\nscan\n"
+for control in ("6","99","4093"):
+    result=subprocess.run(["sh","-c",shell,"fixture",control],text=True,capture_output=True,check=True)
+    assert [line for line in result.stdout.splitlines() if line.startswith("batch|")]==[
+        "batch|1|5",f"batch|{control}|{control}","batch|4094|4094"],result
+    assert len([line for line in result.stdout.splitlines() if line.startswith("port\t")])==7
+    assert result.stdout.endswith("ingress\t223\naccept\t4100\n")
 print("OK: strict ordered batch grammar, ring overlap, no partial output; synthetic fixtures only")
