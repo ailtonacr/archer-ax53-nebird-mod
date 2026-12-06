@@ -246,6 +246,34 @@ sh "$CLI" lock-status | grep -qx 'network=stale'
 if sh "$CLI" recover-locks; then exit 1; fi
 sh "$CLI" recover-locks --confirmed-quiescent
 [ ! -e "$GF_RUN_ROOT/ax53-network.lock" ]
+# Malformed freeze must preserve every other recoverable lock.
+lock="$GF_RUN_ROOT/ax53-network.lock"
+arm="$GF_RUN_ROOT/gateway-failover.arm.pending"
+mkdir "$lock"
+printf '2147483647 1\n' > "$lock/owner"
+for bad in '2147483647 1\nextra\n' '2147483647 1' '02147483647 1\n' '2147483648 1\n'; do
+    printf '%b' "$bad" > "$arm"
+    if sh "$CLI" recover-locks --confirmed-quiescent; then exit 1; fi
+    [ "$(cat "$lock/owner")" = '2147483647 1' ]
+    rm "$arm"
+done
+ln -s "$tmp/missing" "$arm"
+if sh "$CLI" recover-locks --confirmed-quiescent; then exit 1; fi
+[ -L "$arm" ] && [ -f "$lock/owner" ]
+rm "$arm"
+mkfifo "$arm"
+if sh "$CLI" recover-locks --confirmed-quiescent; then exit 1; fi
+[ -p "$arm" ] && [ -f "$lock/owner" ]
+rm "$arm"
+printf '%s %s\n' "$$" "$(awk '{print $22}' /proc/$$/stat)" > "$arm"
+if sh "$CLI" recover-locks --confirmed-quiescent; then exit 1; fi
+[ -f "$lock/owner" ]
+rm "$arm"
+# Unexpected lock-directory contents must not be discarded.
+: > "$lock/.evidence"
+if sh "$CLI" recover-locks --confirmed-quiescent; then exit 1; fi
+[ -f "$lock/owner" ] && [ -f "$lock/.evidence" ]
+rm "$lock/.evidence"
 printf '2147483647 1\n' > "$GF_RUN_ROOT/gateway-failover.arm.pending"
 sh "$CLI" recover-locks --confirmed-quiescent
 [ ! -e "$GF_RUN_ROOT/gateway-failover.arm.pending" ]

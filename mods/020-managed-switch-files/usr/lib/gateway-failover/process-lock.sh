@@ -17,23 +17,38 @@ gf_identity() {
     start=$(gf_proc_start "$1") || return 1
     printf '%s %s\n' "$1" "$start"
 }
-gf_lock_state() {
-    local dir="$1" pid start extra current bytes canonical
-    [ -e "$dir" ] || [ -L "$dir" ] || { echo absent; return; }
-    [ -d "$dir" ] && [ ! -L "$dir" ] && [ -f "$dir/owner" ] &&
-        [ ! -L "$dir/owner" ] || { echo unknown; return; }
-    read -r pid start extra < "$dir/owner" || { echo unknown; return; }
+# The same exact owner record is used for directory locks and arming freeze.
+# Never open a symlink, FIFO, device or unbounded malformed record.
+gf_owner_state() {
+    local file="$1" pid start extra current bytes canonical
+    [ -e "$file" ] || [ -L "$file" ] || { echo absent; return; }
+    [ -f "$file" ] && [ ! -L "$file" ] || { echo unknown; return; }
+    bytes=$(wc -c < "$file") || { echo unknown; return; }
+    [ "$bytes" -le 32 ] || { echo unknown; return; }
+    read -r pid start extra < "$file" || { echo unknown; return; }
     case "$pid" in ''|0*|*[!0-9]*) echo unknown; return;; esac
     case "$start" in ''|0*|*[!0-9]*) echo unknown; return;; esac
     [ -z "$extra" ] && [ "${#pid}" -le 10 ] && [ "$pid" -gt 1 ] && [ "$pid" -le 2147483647 ] && [ "${#start}" -le 20 ] || { echo unknown; return; }
-    bytes=$(wc -c < "$dir/owner") || { echo unknown; return; }
     canonical=$(printf '%s %s\n' "$pid" "$start" | wc -c) || { echo unknown; return; }
-    [ "$bytes" -eq "$canonical" ] && [ "$(cat "$dir/owner")" = "$pid $start" ] || { echo unknown; return; }
+    [ "$bytes" -eq "$canonical" ] && [ "$(cat "$file")" = "$pid $start" ] || { echo unknown; return; }
     if current=$(gf_proc_start "$pid"); then
         if [ "$current" = "$start" ]; then echo live; else echo stale; fi
     elif [ ! -d "/proc/$pid" ]; then echo stale
     else echo unknown
     fi
+}
+gf_lock_state() {
+    local dir="$1" entry state
+    [ -e "$dir" ] || [ -L "$dir" ] || { echo absent; return; }
+    [ -d "$dir" ] && [ ! -L "$dir" ] || { echo unknown; return; }
+    # A directory with unexpected objects is not a recoverable canonical
+    # lock. Preserve its owner and every extra object for investigation.
+    for entry in "$dir"/* "$dir"/.[!.]* "$dir"/..?*; do
+        [ -e "$entry" ] || [ -L "$entry" ] || continue
+        [ "$entry" = "$dir/owner" ] || { echo unknown; return; }
+    done
+    state=$(gf_owner_state "$dir/owner") || { echo unknown; return; }
+    case "$state" in live|stale) echo "$state";; *) echo unknown;; esac
 }
 gf_lock_release() {
     local dir="$1" identity

@@ -864,6 +864,7 @@ case "${1:-}" in
         bounded_adapter 25 diagnostics ;;
     lock-status)
         printf 'network=%s\nrunner=%s\nmaintenance=%s\n'             "$(gf_lock_state "$LOCK")" "$(gf_lock_state "$RUNNER")" "$(gf_lock_state "$MAINTENANCE")"
+        printf 'freeze=%s\n' "$(gf_owner_state "$ARM")"
         ;;
     recover-locks)
         [ "$#" -eq 2 ] && [ "$2" = --confirmed-quiescent ] ||
@@ -877,18 +878,18 @@ case "${1:-}" in
         for d in "$LOCK" "$RUNNER"; do
             case "$(gf_lock_state "$d")" in absent|stale) ;; *) die "live or unverifiable lock: $d";; esac
         done
+        # Validate all records before touching any. In particular, a
+        # dangling symlink or live/malformed freeze must not cause partial
+        # recovery of otherwise stale network/runner ownership.
+        freeze_state=$(gf_owner_state "$ARM") || die "arming freeze unverifiable"
+        case "$freeze_state" in absent|stale) ;; *) die "live or unverifiable arming freeze";; esac
         gf_lock_recover_stale "$LOCK" && gf_lock_recover_stale "$RUNNER" ||
             die "lock recovery failed"
-        if [ -e "$ARM" ]; then
-            read -r owner birth extra < "$ARM" || die "unreadable arming freeze"
-            case "$owner" in ''|*[!0-9]*) die "invalid arming owner";; esac
-            case "$birth" in ''|*[!0-9]*) die "invalid arming identity";; esac
-            [ -z "$extra" ] && [ "$owner" -gt 1 ] || die "invalid arming freeze"
-            if current=$(gf_proc_start "$owner"); then
-                [ "$current" != "$birth" ] || die "arming owner still active"
-            elif [ -d "/proc/$owner" ]; then die "arming owner unverifiable"; fi
-            rm -f "$ARM" || die "cannot remove stale arming freeze"
-        fi
+        case "$(gf_owner_state "$ARM")" in
+            absent) ;;
+            stale) rm -f "$ARM" || die "cannot remove stale arming freeze";;
+            *) die "arming freeze changed during recovery";;
+        esac
         # No durable journal or switch intent is erased.
         ;;
     supervise) supervise ;;
