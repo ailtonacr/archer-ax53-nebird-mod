@@ -69,13 +69,13 @@ Essa realocação mantém **inalterado** o bloqueio de produção até `D07` e p
    Confirmar `machine=armv7l`, `timeout_contract=2`, `timeout_sha256` idêntico ao ELF, preservação de exit code/stdout/stderr, `TERM` (124), `KILL` (137), encerramento de descendentes e ausência de órfãos.
 3. Gerar e verificar o recibo JSON:
    ```sh
-   python3 scripts/package-timeout.py receipt \
+   python3 scripts/package-timeout.py record \
      --binary /caminho/arm-timeout-out/timeout.armv7 \
      --source /caminho/coreutils-9.1.tar.xz \
      --license /caminho/arm-timeout-out/COPYING \
      --report /caminho/arm-timeout-out/timeout.report \
      --version 9.1 \
-     --output /caminho/arm-timeout-out/receipt.json
+     --receipt /caminho/arm-timeout-out/receipt.json
    python3 scripts/package-timeout.py verify \
      --receipt /caminho/arm-timeout-out/receipt.json \
      --binary /caminho/arm-timeout-out/timeout.armv7 \
@@ -193,3 +193,10 @@ Executar **somente em bancada isolada** com a estação do Bloco 1 conectada em 
 EVIDÊNCIA (06/12/2026, saídas somente leitura fornecidas pelo operador): AX53 VLANs Linux 2–5/4094, br-lan 172.24.0.2/24; VID99 ausente, ASIC 0/0 conforme captura anterior. Proxmox vmbr0 VLAN-aware 2–4094, nic0 e tap103i2 permitem VID99, net0 tag4094, net1 tag2, net2 sem tag explícita (trunk amplo), endereços/rotas sem sobreposição 192.168.250.0/30. OpenWrt 25.12.6: eth0 192.168.0.21/24 e default via 192.168.0.1, eth2 192.168.10.254/24 (gestão legada), br-lan 172.24.0.1/24 sobre eth1; UCI sem VID99 ou rede de controle configurada, rotas e regras mostradas sem colisão específica. BusyBox ip não suporta -d e emite aviso na base de nomes de tabelas (não comprova corrupção das rotas do kernel); nenhuma alegação de isolamento físico ou inventário completo de interfaces não configuradas. A18 concluído quanto à reserva e ausência de colisão observada; verificar novamente antes de implantar. A17/B04/D02 retêm staging e testes físicos. Preferência técnica ainda não implantada: NIC dedicada net3 com tag99 no Proxmox, eth3 access no OpenWrt após confirmar nome efetivo, sem modificar net0/net1/net2 ou gestão legada; alternativa trunk precisa revisão específica. Nenhuma mudança de rede autorizada por este fechamento.
 
 Gate pré-build agora com 15 abertos: A07, A10–A15, A17, A28, B01–B06. O firmware continua bloqueado; nenhum build ou flash.
+
+
+## A14 — qualificação ARM concluída (06/12/2026)
+
+06/12/2026: operador compilou GNU timeout 9.1 (fonte SHA256 61a1f410d78ba7e7f37a5a4f50e6d1320aca33375484a3255eddf17a38580423) com GCC ARM 15.2.0 após fixes 64e1760/e1c74fd; ELF estático ARMv7-A EABI5, 646 KiB, SHA256 838e749d11245b8623b25ba468dcd95262e63cb86b34a6dce83b98128c551337. Operador executou contrato v2 via SSH em /tmp privado no AX53 real: machine=armv7l, status/output, TERM, KILL, grace e encerramento de descendentes PASS; receipt.json gerado, verificado independentemente com package-timeout.py verify RC0. Artefatos em ~/projects/router_turbo/ax53-arm-timeout-v3/ (timeout.armv7, COPYING, toolchain.log, timeout.report, receipt.json SHA256 a94f2e6bfdae51ab9ed1c53153658f1017d9fdcc7198f474ae725dcaa295c8c0). Sem instalação persistente ou build de firmware. A14 concluído; A13 ainda depende dos contratos de mutação de rede e A28 do contexto final.
+
+Gate atual: 14 abertos (A07, A10–A13, A15, A17, A28, B01–B06). Estado anterior permanece histórico. Reorganização adicional de gates proposta, não aplicada nesta revisão.
