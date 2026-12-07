@@ -588,11 +588,11 @@ case "${1:-}" in
         }
         fo_wait_wan_trial;;
     wan-indicator)
-        if gf_journal_is "$DATA/journal" stable:NORMAL && layout_matches primary && gf_l3_off && native_off; then
+        if gf_journal_normal_or_absent "$DATA/journal" && control_matches && gf_l3_off && native_off; then
             result=$(health) || { echo unknown; exit 0; }
             rc=2
             if [ "$result" = healthy ]; then rc=0; primary_forwarding || rc=$?; fi
-            layout_matches primary && control_matches || { echo unknown; exit 0; }
+            control_matches || { echo unknown; exit 0; }
             fo_wan_indicator primary "$(fo_signed_probe primary "$result" "$rc")"
         elif gf_journal_is "$DATA/journal" stable:FAILOVER && layout_matches fallback && gf_probe_available && native_off && owned_rules && gf_l3_verify; then
             # Confirm the selected source's FIB path before testing either

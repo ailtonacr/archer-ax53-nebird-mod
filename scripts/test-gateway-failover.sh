@@ -394,3 +394,41 @@ MOCK
     [ "$sleeps" -eq 20 ]
     rm "$GF_RUN_ROOT/gateway-failover.monitor-active"
 )
+
+# Decoupled L2 observe mode: supervised tick publishes WAN LED health from
+# wan-indicator (GF2/Internet) without auto_allowed, commissioning receipt,
+# or network mutations, and tolerates LED renderer failures.
+rm -f "$GF_DATA_ROOT/gateway-failover/journal" \
+    "$GF_DATA_ROOT/gateway-failover/commissioned.digest" \
+    "$GF_DATA_ROOT/gateway-failover/lab-return.digest" \
+    "$GF_RUN_ROOT/ax53-wan-led.state" \
+    "$GF_RUN_ROOT/gateway-failover.state"
+cat > "$GF_DATA_ROOT/gateway-failover/config" <<'CONF'
+mode=disabled
+interval=5
+fail_samples=6
+recovery_samples=24
+auto_return=0
+CONF
+printf 'enabled=1\n' > "$GF_DATA_ROOT/managed-switch/config"
+: > "$GF_DATA_ROOT/wan-calls"
+: > "$GF_DATA_ROOT/led-calls"
+echo local-reachable > "$GF_DATA_ROOT/probe"
+echo green > "$GF_DATA_ROOT/wan-color"
+printf 'enabled\n' > "$GF_DATA_ROOT/gateway-failover/wan-led.conf"
+sh "$CLI" set-observe
+sh "$CLI" request-monitor observe
+advance; sh "$CLI" tick-observe supervised
+grep -q ' none [0-9]* green$' "$GF_RUN_ROOT/ax53-wan-led.state"
+[ "$(wc -l < "$GF_DATA_ROOT/wan-calls")" -eq 1 ]
+[ "$(wc -l < "$GF_DATA_ROOT/led-calls")" -eq 1 ]
+[ ! -e "$GF_DATA_ROOT/gateway-failover/journal" ]
+echo orange > "$GF_DATA_ROOT/wan-color"
+advance; sh "$CLI" tick-observe supervised
+grep -q ' none [0-9]* orange$' "$GF_RUN_ROOT/ax53-wan-led.state"
+touch "$GF_DATA_ROOT/led-fail"
+advance; sh "$CLI" tick-observe supervised
+[ ! -e "$GF_RUN_ROOT/ax53-wan-led.state" ]
+rm "$GF_DATA_ROOT/led-fail"
+sh "$CLI" stop-monitor
+sh "$CLI" set-disabled

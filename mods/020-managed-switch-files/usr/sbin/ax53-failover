@@ -278,17 +278,23 @@ reconcile() {
 publish_supervised_led_sample() {
     local color boot journal stamp
     gf_led_bridge_enabled "$DATA/gateway-failover/wan-led.conf" || return 0
-    [ "$(cat "$MONITOR_REQUEST" 2>/dev/null)" = auto ] || return 0
+    case "$mode" in observe|auto) ;; *) return 0;; esac
+    [ "$(cat "$MONITOR_REQUEST" 2>/dev/null)" = "$mode" ] || return 0
     gf_led_daemon_uses_shim || return 0
     journal=$(gf_journal_read "$JOURNAL") || return 0
     case "$journal" in
-        stable:NORMAL)
-            color=$(fo_wan_indicator primary "$1") || return 0
-            stamp=$2;;
+        none|stable:NORMAL)
+            if [ "$mode" = observe ] && [ "$interval" -ge 5 ] && case "$1" in healthy|down|upstream-down) false;; *) true;; esac; then
+                color=$(timeout -k 1 4 "$ADAPTER" wan-indicator 2>/dev/null) || return 0
+                stamp=$(monotonic_now) || return 1
+            else
+                color=$(fo_wan_indicator primary "$1") || return 0
+                stamp=$2
+            fi;;
         stable:FAILOVER)
             # At shorter intervals, the optional probe could consume an
             # entire cycle. Leave LED health unknown rather than delay it.
-            [ "$interval" -ge 5 ] || return 0
+            [ "$mode" = auto ] && [ "$interval" -ge 5 ] || return 0
             color=$(timeout -k 1 2 "$ADAPTER" wan-indicator 2>/dev/null) || return 0
             stamp=$(monotonic_now) || return 1;;
         *) return 0;;
@@ -326,7 +332,7 @@ tick() {
     fi
     # Drop previous indication before live reconciliation. Failed
     # preflight or a hung sample must not preserve old WAN health.
-    if [ "$mode" = auto ]; then
+    if [ "$mode" = observe ] || [ "$mode" = auto ]; then
         rm -f "$RUN/ax53-wan-led.state" || :
     fi
     reconcile
@@ -358,16 +364,22 @@ tick() {
         return) [ $((now-since)) -ge $((interval*recovery_samples)) ] || action=none;;
     esac
     save_state
-    if [ "$mode" = auto ]; then
-        case "$action" in
-            takeover|return) transition "$action";;
-            none)
-                if [ "$tick_source" = supervised ]; then
-                    publish_supervised_led_sample "$probe" "$last" ||
-                        { rm -f "$RUN/ax53-wan-led.state" || :; logger -t ax53-failover "WAN LED refresh failed" 2>/dev/null || :; }
-                fi;;
-        esac
-    fi
+    case "$mode" in
+        observe)
+            if [ "$tick_source" = supervised ]; then
+                publish_supervised_led_sample "$probe" "$last" ||
+                    { rm -f "$RUN/ax53-wan-led.state" || :; logger -t ax53-failover "WAN LED refresh failed" 2>/dev/null || :; }
+            fi;;
+        auto)
+            case "$action" in
+                takeover|return) transition "$action";;
+                none)
+                    if [ "$tick_source" = supervised ]; then
+                        publish_supervised_led_sample "$probe" "$last" ||
+                            { rm -f "$RUN/ax53-wan-led.state" || :; logger -t ax53-failover "WAN LED refresh failed" 2>/dev/null || :; }
+                    fi;;
+            esac;;
+    esac
 }
 monitor_active() {
     local pid birth selected extra current requested
@@ -497,8 +509,10 @@ case "${1:-}" in
         sync || die "cannot sync"
         if [ "$2" = managed ]; then
             tmp=$(mktemp "$f.tmp.XXXXXX") || die "cannot stage policy"
-            trap 'rm -f "$tmp"; gf_lock_release "$LOCK" || :' EXIT
+            trap 'rm -f "${tmp:-}"; gf_lock_release "$LOCK" || :' EXIT
             printf 'enabled\n' > "$tmp" && sync && mv "$tmp" "$f" && sync || die "cannot save LED policy"
+            tmp=""
+            trap 'gf_lock_release "$LOCK" || :' EXIT
         else
             rm -f "$f" && sync || die "cannot restore stock LED policy"
         fi
@@ -506,14 +520,20 @@ case "${1:-}" in
         ;;
     wan-led-refresh)
         # Candidate local integration. Does not replace or signal switch_led.
-        # Explicit opt-in and full production qualification are both required.
+        # Works in L2 observe mode (no auto-failover commissioning required) as
+        # well as auto mode whenever explicit opt-in and GF2 control are ready.
         [ "$#" -eq 1 ] || die "unexpected arguments"
         acquire; read_conf
         gf_led_bridge_enabled "$DATA/gateway-failover/wan-led.conf" || exit 0
-        [ "$mode" = auto ] && [ "$(cat "$MONITOR_REQUEST" 2>/dev/null)" = auto ] || exit 0
+        case "$mode" in observe|auto) ;; *) exit 0;; esac
+        [ "$(cat "$MONITOR_REQUEST" 2>/dev/null)" = "$mode" ] || exit 0
         # This command is separate from the health/fencing decision. Never
         # let an LED failure influence the network transition result.
-        gf_journal_stable "$JOURNAL" && auto_allowed && adapter_ok && gf_led_daemon_uses_shim || exit 0
+        if [ "$mode" = auto ]; then
+            gf_journal_stable "$JOURNAL" && auto_allowed && adapter_ok && gf_led_daemon_uses_shim || exit 0
+        else
+            gf_journal_normal_or_absent "$JOURNAL" && [ -x "$ADAPTER" ] && gf_led_daemon_uses_shim || exit 0
+        fi
         rm -f "$RUN/ax53-wan-led.state" || exit 1
         result=$(bounded_adapter 20 wan-indicator) || result=unknown
         case "$result" in green|orange) ;; *) exit 0;; esac
@@ -912,10 +932,14 @@ case "${1:-}" in
         ;;
     wan-indicator)
         # Read-only diagnostic; do not compete with the stock switch_led
-        # daemon (which also owns LAN/link indicators). No green without
-        # live qualification and a verified stable gateway.
+        # daemon (which also owns LAN/link indicators). In observe mode,
+        # check GF2 health via control link without requiring auto-failover.
         acquire; read_conf
-        gf_journal_stable "$JOURNAL" && adapter_ok || { echo unknown; exit 0; }
+        if [ "$mode" = observe ]; then
+            gf_journal_normal_or_absent "$JOURNAL" && [ -x "$ADAPTER" ] || { echo unknown; exit 0; }
+        else
+            gf_journal_stable "$JOURNAL" && adapter_ok || { echo unknown; exit 0; }
+        fi
         result=$(bounded_adapter 20 wan-indicator) || result=unknown
         case "$result" in green|orange|unknown) echo "$result";; *) echo unknown;; esac
         ;;

@@ -22,6 +22,9 @@ sh "$CLI" wan-led-refresh
 [ ! -e "$d/wan-led.conf" ]
 boot=12345678-1234-1234-1234-123456789abc
 f="$tmp/observation"
+gf_led_publish "$f" "$boot" none 100 green
+[ "$(gf_led_observation "$f" none "$boot" 115)" = green ]
+reject gf_led_observation "$f" none "$boot" 116
 gf_led_publish "$f" "$boot" stable:NORMAL 100 green
 [ "$(gf_led_observation "$f" stable:NORMAL "$boot" 115)" = green ]
 reject gf_led_observation "$f" stable:NORMAL "$boot" 116
@@ -42,4 +45,48 @@ rc=0; result=$(gf_led_render green) || rc=$?
 [ "$rc" -ne 0 ] && [ "$result" = WAN0_OFF ]
 printf 'stable:FAILOVER\n' > "$d/journal"
 reject sh "$CLI" set-wan-led-policy managed --confirmed-local-lab
-echo 'OK: opt-in LED bridge policy, fresh same-boot/phase observation, native action order and no renderer on failure'
+
+# Test led-shim/ledcli decoupled observe mode (no auto/commissioning) + stale & stock rollback
+. "$LIB/process-lock.sh"
+shim="$LIB/led-shim/ledcli"
+real_led="$tmp/real_ledcli"
+: > "$tmp/led_out"
+cat > "$real_led" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$tmp/led_out"
+EOF
+chmod 0755 "$real_led"
+rm -f "$d/journal"
+cat > "$d/config" <<'CONF'
+mode=observe
+interval=5
+fail_samples=6
+recovery_samples=24
+auto_return=0
+CONF
+printf 'observe\n' > "$GF_RUN_ROOT/gateway-failover.monitor-request"
+printf 'enabled\n' > "$d/wan-led.conf"
+printf '100.00 50.00\n' > "$tmp/uptime"
+real_boot=$(gf_boot_id_current)
+gf_led_publish "$GF_RUN_ROOT/ax53-wan-led.state" "$real_boot" none 100 green
+GF_REAL_LEDCLI="$real_led" GF_CLOCK_FILE="$tmp/uptime" sh "$shim" --refresh
+[ "$(cat "$tmp/led_out")" = "$(printf '%s\n' WAN0_OFF WAN1_ON)" ]
+
+: > "$tmp/led_out"
+gf_led_publish "$GF_RUN_ROOT/ax53-wan-led.state" "$real_boot" none 100 orange
+GF_REAL_LEDCLI="$real_led" GF_CLOCK_FILE="$tmp/uptime" sh "$shim" WAN1_ON
+[ "$(cat "$tmp/led_out")" = "$(printf '%s\n' WAN1_OFF WAN0_ON)" ]
+
+# Stale (>15s), disabled policy, or rolled-back wan-led.conf falls back cleanly to stock
+: > "$tmp/led_out"
+printf '116.00 60.00\n' > "$tmp/uptime"
+GF_REAL_LEDCLI="$real_led" GF_CLOCK_FILE="$tmp/uptime" sh "$shim" WAN0_ON
+[ "$(cat "$tmp/led_out")" = "WAN0_ON" ]
+
+: > "$tmp/led_out"
+printf '100.00 50.00\n' > "$tmp/uptime"
+rm -f "$d/wan-led.conf"
+GF_REAL_LEDCLI="$real_led" GF_CLOCK_FILE="$tmp/uptime" sh "$shim" WAN0_ON
+[ "$(cat "$tmp/led_out")" = "WAN0_ON" ]
+
+echo 'OK: opt-in LED bridge policy, observe L2 support, fresh same-boot/phase observation, native action order and stock rollback'
