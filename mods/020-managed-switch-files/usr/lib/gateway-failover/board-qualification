@@ -133,7 +133,7 @@ native_off() {
             dnsmasq)
                 [ "$(gf_l3_dns_pid 2>/dev/null || :)" = "$pid" ] ||
                     { reject "unauthorized dnsmasq process running (pid=$pid)"; return 1; };;
-            odhcpd|udhcpd|dhcpd|dhcp6s|radvd|dnsproxy)
+            odhcpd|udhcpd|dhcpd|dhcp6s|radvd|dnsproxy|udhcpc|dhcp6c)
                 { reject "native L3 daemon running: $name (pid=$pid)"; return 1; };;
         esac
     done

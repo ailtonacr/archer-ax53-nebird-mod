@@ -18,6 +18,7 @@ DRIVER=/proc/driver/rtl8367s
 . "$LIB/process-lock.sh"
 . "$LIB/transaction-profile.sh"
 . "$LIB/managed-profile.sh"
+. "$LIB/transition.sh"
 
 fail() { echo "AX53 platform: $*" >&2; exit 1; }
 # The production qualification contract is intentionally not satisfied by
@@ -159,11 +160,9 @@ vid1_maintenance() {
     vid1_gate "$migration_vid" || return 1
     case "$migration_direction" in
         install)
-            [ "$(vid1_read "$migration_vid")" = primary ] &&
-                gf_vid1_publish_owner "$pending" "$owner" "$migration_vid" "$migration_digest" "$migration_boot";;
+            gf_vid1_publish_owner "$pending" "$owner" "$migration_vid" "$migration_digest" "$migration_boot";;
         remove)
-            [ "$(vid1_read "$migration_vid")" = stock ] &&
-                gf_vid1_release_owner "$pending" "$owner" "$migration_vid" "$migration_digest" "$migration_boot";;
+            gf_vid1_release_owner "$pending" "$owner" "$migration_vid" "$migration_digest" "$migration_boot";;
     esac
 }
 profile_matches() { gf_transaction_matches "$DATA"; }
@@ -301,6 +300,41 @@ require_recovery() {
         "$QUAL" verify-recovery-ownership "$DATA/transaction.profile" &&
         record_step "$1"
 }
+# Narrow recovery cleanup for a proven stock udhcpc lease on eth1.4094 when
+# a pending transition was interrupted by stock WAN interference. Never flushes
+# unknown/foreign addresses or touches br-lan.
+cleanup_stock_wan_lease() {
+    local pidfile="/var/run/udhcpc-$GF_WAN.pid" ipfile="/var/run/udhcpc-$GF_WAN.ip" pid ipaddr
+    gf_lock_owned_by_ancestor "$RUN/ax53-network.lock" &&
+        journal_pending && profile_matches || return 1
+    if [ -f "$pidfile" ] && [ ! -L "$pidfile" ]; then
+        pid=$(cat "$pidfile" 2>/dev/null) || pid=""
+        case "$pid" in ''|*[!0-9]*) pid="";; esac
+        if [ -n "$pid" ] && [ -r "/proc/$pid/comm" ] &&
+            [ "$(cat "/proc/$pid/comm" 2>/dev/null)" = udhcpc ] &&
+            [ -r "/proc/$pid/cmdline" ] &&
+            tr '\000' '\n' < "/proc/$pid/cmdline" | awk -v dev="$GF_WAN" '$0==dev{found=1}END{exit !found}'; then
+            kill "$pid" 2>/dev/null || :
+            sleep 1
+        fi
+        rm -f "$pidfile" 2>/dev/null || :
+    fi
+    if [ -f "$ipfile" ] && [ ! -L "$ipfile" ]; then
+        ipaddr=$(cat "$ipfile" 2>/dev/null) || ipaddr=""
+        case "$ipaddr" in
+            ''|*[!0-9.]*) ipaddr="";;
+        esac
+        if [ -n "$ipaddr" ] && [ "$ipaddr" != "$GF_WAN_IP" ]; then
+            ip -4 route show dev "$GF_WAN" 2>/dev/null | awk '$1=="default" && $2=="via"{print $3; exit}' | while IFS= read -r gw; do
+                [ -n "$gw" ] && ip -4 route del default via "$gw" dev "$GF_WAN" 2>/dev/null || :
+            done
+            ip -4 addr show dev "$GF_WAN" 2>/dev/null | awk -v ip="$ipaddr" '$1=="inet"{split($2,a,"/");if(a[1]==ip)print $2}' | while IFS= read -r cidr; do
+                [ -n "$cidr" ] && ip -4 addr del "$cidr" dev "$GF_WAN" 2>/dev/null || :
+            done
+        fi
+        rm -f "$ipfile" 2>/dev/null || :
+    fi
+}
 case "${1:-}" in
     control-plan) "$QUAL" control-plan; exit $?;;
     verify-fallback-boot)
@@ -322,6 +356,10 @@ case "${1:-}" in
     commission-token) boot_recovery_profile && "$QUAL" commission-token; exit $?;;
     wan-indicator) boot_recovery_profile && "$QUAL" wan-indicator; exit $?;;
     preflight) preflight || fail "board/readback/control/L3 qualification incomplete"; exit 0;;
+    recover-isolated)
+        if boot_recovery_profile; then
+            cleanup_stock_wan_lease >/dev/null 2>&1 || :
+        fi ;;
     diagnostics)
         printf '%s\n' 'Platform dispatcher present; qualification required.'
         [ -x "$QUAL" ] || printf '%s\n' 'Missing qualified board readback/health contract.'
@@ -331,6 +369,7 @@ case "${1:-}" in
         exit 0;;
 esac
 preflight || fail "unqualified board"
+dispatch_step() {
 case "$1" in
     rebuild-fallback-l3)
         # Explicitly distinguish completely applied, clean off, partially
@@ -448,4 +487,14 @@ case "$1" in
             "$QUAL" verify-native-services-off && "$QUAL" verify-l3-off &&
             gf_probe_verify && "$QUAL" verify-primary-wan-final && rtl_reconnect "$control";;
     *) fail "unknown platform operation";;
+esac
+}
+platform() { dispatch_step "$@"; }
+case "$1" in
+    takeover) gf_takeover;;
+    return) gf_return;;
+    recover-isolated) gf_recover_isolated;;
+    recover-primary) gf_recover_primary;;
+    verify-isolated) gf_verify_isolated;;
+    *) dispatch_step "$@";;
 esac

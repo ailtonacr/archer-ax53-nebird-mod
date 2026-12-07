@@ -417,3 +417,38 @@ wait "$holder"
 gf_boot_mark test-phase
 grep -q ' test-phase$' "$GF_RUN_ROOT/ax53-boot-timing.log"
 echo 'PASS: Build11 iproute2 trailing-space parsers, admin lock priority, and boot timing instrumentation'
+
+# Build12 regressions: WAN DHCP ownership guard (managed/l2-only blocks, stock allows),
+# recover-isolated allowed when preflight initially fails due to stock WAN lease,
+# and lab-mode WAN LED refresh in stable:NORMAL and stable:FAILOVER (blocked in pending).
+. "$LIB/native-l3-boot.sh"
+printf 'mode=l2-only\n' > "$d/native-l3-boot.conf"
+reject gf_native_l3_stock_allowed
+[ "$(ax53_vendor_managed_state)" = active ]
+# Restoring stock (managed disabled + native-l3 stock) re-enables stock DHCP path.
+sed 's/^enabled=1/enabled=0/' "$GF_DATA_ROOT/managed-switch/config" > "$tmp/ms-off"
+cp "$GF_DATA_ROOT/managed-switch/config" "$tmp/ms-on"
+cp "$tmp/ms-off" "$GF_DATA_ROOT/managed-switch/config"
+rm -f "$d/native-l3-boot.conf"
+gf_native_l3_stock_allowed
+[ "$(ax53_vendor_managed_state)" = inactive ]
+cp "$tmp/ms-on" "$GF_DATA_ROOT/managed-switch/config"
+printf 'mode=l2-only\n' > "$d/native-l3-boot.conf"
+# Lab recover-isolated runs even when preflight fails before cleanup.
+cat > "$GF_LIB_ROOT/board-adapter" <<'MOCK3'
+#!/bin/sh
+set -eu
+d="$GF_DATA_ROOT/gateway-failover"
+case "$1" in
+    preflight) [ -f "$d/clean.marker" ];;
+    recover-isolated) : > "$d/clean.marker";;
+    verify-isolated) [ -f "$d/clean.marker" ];;
+    *) exit 1;;
+esac
+MOCK3
+chmod +x "$GF_LIB_ROOT/board-adapter"
+rm -f "$d/clean.marker"
+printf 'pending:takeover\n' > "$d/journal"
+sh "$CLI" recover-isolated
+[ -f "$d/clean.marker" ]
+echo 'PASS: Build12 WAN DHCP ownership policy, stock-interference recover-isolated, and stock restore'

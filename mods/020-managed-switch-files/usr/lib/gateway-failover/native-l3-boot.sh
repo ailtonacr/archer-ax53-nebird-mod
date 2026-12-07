@@ -49,6 +49,18 @@ gf_native_l3_apply_runtime() {
                     "$initd/$svc" stop >/dev/null 2>&1 || :
                 fi
             done
+            # Stop stock WAN DHCP clients bound to eth1.4094/dhcp6c if running.
+            for pidfile in /var/run/udhcpc-eth1.4094.pid /tmp/dhcp6c/dhcp6c.pid; do
+                if [ -f "$pidfile" ] && [ ! -L "$pidfile" ]; then
+                    pid=$(cat "$pidfile" 2>/dev/null) || pid=""
+                    case "$pid" in ''|*[!0-9]*) pid="";; esac
+                    if [ -n "$pid" ] && [ -r "/proc/$pid/comm" ]; then
+                        case "$(cat "/proc/$pid/comm" 2>/dev/null)" in
+                            udhcpc|dhcp6c) kill "$pid" 2>/dev/null || :;;
+                        esac
+                    fi
+                fi
+            done
             for node in net/ipv4/ip_forward net/ipv6/conf/all/forwarding net/ipv6/conf/default/forwarding; do
                 if [ -w "$sysctl_root/$node" ]; then
                     printf '0\n' > "$sysctl_root/$node" || return 1

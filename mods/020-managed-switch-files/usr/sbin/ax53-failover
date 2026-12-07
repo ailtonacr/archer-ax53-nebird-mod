@@ -479,8 +479,21 @@ supervise() {
             sleep 1; continue
         fi
         requested=$(cat "$MONITOR_REQUEST" 2>/dev/null) || requested=none
-        case "$requested" in observe|auto|lab-recover) ;; *)
-            rm -f "$MONITOR_ACTIVE"; selected=none; sleep 1; continue;;
+        case "$requested" in
+            observe|auto|lab-recover) ;;
+            *)
+                rm -f "$MONITOR_ACTIVE"; selected=none
+                # Keep managed WAN LED fresh in stable lab mode without ever
+                # starting automatic monitoring or gateway transitions.
+                if [ -f "$DATA/gateway-failover/wan-led.conf" ] &&
+                    snapshot=$("$0" runner-policy 2>/dev/null); then
+                    set -- $snapshot
+                    if [ "$1" = lab ]; then
+                        "$0" wan-led-refresh >/dev/null 2>&1 || :
+                        sleep 10; continue
+                    fi
+                fi
+                sleep 1; continue;;
         esac
         if snapshot=$("$0" runner-policy); then
             set -- $snapshot
@@ -676,7 +689,7 @@ case "${1:-}" in
         if [ "$mode" = auto ]; then
             gf_journal_stable "$JOURNAL" && auto_allowed && adapter_ok && gf_led_daemon_uses_shim || exit 0
         elif [ "$mode" = lab ]; then
-            gf_journal_is "$JOURNAL" stable:FAILOVER && adapter_ok && gf_led_daemon_uses_shim || exit 0
+            gf_journal_stable "$JOURNAL" && adapter_ok && gf_led_daemon_uses_shim || exit 0
         else
             gf_journal_normal_or_absent "$JOURNAL" && [ -x "$ADAPTER" ] && gf_led_daemon_uses_shim || exit 0
             freeze_writers diagnostic
@@ -1332,13 +1345,15 @@ case "${1:-}" in
         [ ! -f "$SWITCH_PENDING" ] || die "managed-switch transition pending"
         gf_journal_pending "$JOURNAL" || die "journal not pending or invalid"
         if [ "$mode" = auto ]; then auto_allowed || die "invalid commissioning"; fi
-        adapter_ok || die "unqualified platform"
         if [ "$1" = recover-isolated ]; then
-            bounded_adapter 90 recover-isolated && bounded_adapter 15 verify-isolated ||
+            # Allow recover-isolated to clean up a proven stock WAN udhcpc
+            # lease before running full preflight + isolated recovery.
+            bounded_adapter 90 recover-isolated && bounded_adapter 25 verify-isolated ||
                 die "isolated recovery incomplete; journal retained"
             say "verified isolated state; journal retained, primary not reconnected"
         else
-            bounded_adapter 15 verify-isolated || die "recover-isolated required"
+            adapter_ok || die "unqualified platform"
+            bounded_adapter 25 verify-isolated || die "recover-isolated required"
             # Operator explicitly requests return; the adapter must freshly
             # verify isolated primary readiness before reconnecting.
             gf_journal_write "$JOURNAL" "pending:return" || die "cannot persist journal"

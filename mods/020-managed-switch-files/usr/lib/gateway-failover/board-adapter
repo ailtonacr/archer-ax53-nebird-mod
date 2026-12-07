@@ -59,9 +59,9 @@ case "${1:-}" in
 esac
 [ -x "$PLATFORM" ] || { echo "board platform not qualified" >&2; exit 1; }
 # These entrypoints already run the platform's own complete qualification
-# checks. Do not repeat the same ASIC scan before every read-only sample.
+# checks once at entry. Do not repeat the same ASIC scan on every sub-step.
 case "${1:-}" in
-    preflight|probe-primary|wan-indicator|commission-token|verify-return|verify-takeover) platform "$1"; exit $?;;
+    preflight|probe-primary|wan-indicator|commission-token|verify-return|verify-takeover|takeover|return|recover-isolated|recover-primary|verify-isolated) platform "$1"; exit $?;;
 esac
 # Mutating transition orchestration retains the original outer gate.
 platform preflight || exit 1

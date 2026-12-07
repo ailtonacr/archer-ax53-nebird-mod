@@ -125,7 +125,7 @@ sed -i 's/mode=observe/mode=disabled/' "$d/config"
 # 2. Patched vendor anchors: monit, sysctl, dnsmasq, radvd, dhcp6s, 01-ipv6, 03-lanv6
 patch_root="$tmp/patch_root"
 mkdir -p "$patch_root/etc/init.d" "$patch_root/etc/rc.d" "$patch_root/etc/hotplug.d/switch" "$patch_root/etc/hotplug.d/iface" \
-    "$patch_root/lib/iptv" "$patch_root/lib/wifi" "$patch_root/sbin" "$patch_root/usr/sbin"
+    "$patch_root/lib/iptv" "$patch_root/lib/wifi" "$patch_root/lib/netifd/proto" "$patch_root/usr/share/udhcpc" "$patch_root/sbin" "$patch_root/usr/sbin"
 for stock_file in \
     etc/hotplug.d/switch/65-iptv \
     etc/init.d/switch \
@@ -145,6 +145,11 @@ for stock_file in \
     etc/hotplug.d/iface/08-switch_lut \
     etc/hotplug.d/iface/25-dnsproxy \
     etc/hotplug.d/iface/99-set_vlanid \
+    lib/netifd/proto/dhcp.sh \
+    lib/netifd/dhcp.script \
+    usr/share/udhcpc/default.script \
+    lib/netifd/proto/dhcp6c.sh \
+    lib/netifd/dhcp6c.script \
     sbin/giga_lite sbin/jumbo_frame sbin/switch_link_up sbin/switch_link_down sbin/portset usr/sbin/port_flow_control \
     lib/wifi/tplink.sh lib/wifi/qcawificfg80211.sh \
     etc/init.d/switch_led \

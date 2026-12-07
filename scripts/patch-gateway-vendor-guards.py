@@ -246,5 +246,36 @@ patch("etc/init.d/switch_led", [
      '\t(export PATH=/usr/lib/gateway-failover/led-shim:$PATH; service_start /usr/bin/switch_led) # AX53_WAN_LED_BRIDGE'),
 ])
 
+# Native WAN DHCPv4/DHCPv6 client ownership guards: prevent stock netifd
+# proto handlers and udhcpc/dhcp6c callbacks from claiming eth1.4094 or
+# installing default routes/DNS when managed-switch or l2-only is active.
+# Stock router mode (managed inactive + native-l3 stock) is preserved.
+wan_dhcp_guard = (
+    'if ! { ' + native_l3_gate + '; } || ! { ' + source +
+    ' && [ "$(ax53_vendor_managed_state)" = inactive ]; }; then # AX53_WAN_DHCP_OWNERSHIP_GUARD\n'
+)
+patch("lib/netifd/proto/dhcp.sh", [
+    ("\tlocal config=\"$1\"\n\tlocal iface=\"$2\"\n",
+     "\tlocal config=\"$1\"\n\tlocal iface=\"$2\"\n\t" + wan_dhcp_guard +
+     "\t\tproto_block_restart \"$config\"\n\t\treturn 0\n\tfi\n"),
+])
+patch("lib/netifd/dhcp.script", [
+    ("[ -z \"$1\" ] && echo \"Error: should be run by udhcpc\" && exit 1\n",
+     "[ -z \"$1\" ] && echo \"Error: should be run by udhcpc\" && exit 1\n" +
+     wan_dhcp_guard + "\texit 0\nfi\n"),
+])
+patch("usr/share/udhcpc/default.script", [
+    ("[ -z \"$1\" ] && echo \"Error: should be run by udhcpc\" && exit 1\n",
+     "[ -z \"$1\" ] && echo \"Error: should be run by udhcpc\" && exit 1\n" +
+     wan_dhcp_guard + "\texit 0\nfi\n"),
+])
+patch("lib/netifd/proto/dhcp6c.sh", [
+    ("\t[ \"$mode\" = \"ap\" ] && exit 0\n",
+     "\t[ \"$mode\" = \"ap\" ] && exit 0\n\t" + wan_dhcp_guard + "\t\texit 0\n\tfi\n"),
+])
+patch("lib/netifd/dhcp6c.script", [
+    ("#!/bin/sh\n", "#!/bin/sh\n" + wan_dhcp_guard + "\texit 0\nfi\n"),
+])
+
 for target, text in planned.items():
     target.write_text(text)

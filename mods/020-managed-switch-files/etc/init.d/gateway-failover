@@ -28,23 +28,31 @@ boot() {
         "$CLI" boot-policy-resume ||
             logger -t ax53-failover "saved policy retained; effective observation continues"
     fi
-    start
+    start boot
     rc=$?
     gf_boot_mark S99zzgateway-failover:done
     return "$rc"
 }
 start() {
+    local boot_mode="${1:-}"
     "$CLI" init || return 1
     snapshot=$("$CLI" runner-policy) || return 1
     mode=${snapshot%% *}
     case "$mode" in
         observe|auto) ;;
-        disabled|lab) stop; return $?;;
+        lab)
+            stop || return $?
+            "$CLI" wan-led-refresh >/dev/null 2>&1 || :
+            return 0;;
+        disabled) stop; return $?;;
         *) return 1;;
     esac
     "$CLI" observer-running "$mode" && return 0
     "$CLI" observer-stop || return 1
     "$CLI" request-monitor "$mode" || return 1
+    # During rcS boot, do not block boot completion waiting up to 20s for
+    # supervise; the init-respawned supervisor picks up MONITOR_REQUEST within 1s.
+    [ "$boot_mode" != boot ] || return 0
     n=0
     while ! "$CLI" observer-running "$mode"; do
         [ "$n" -lt 20 ] || return 1
