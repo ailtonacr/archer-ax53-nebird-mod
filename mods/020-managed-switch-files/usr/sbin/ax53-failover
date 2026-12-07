@@ -1438,6 +1438,7 @@ case "${1:-}" in
                 policy="$mode:$interval:$fail_samples:$recovery_samples:$auto_return"
                 phase=FAILOVER; reset_samples; save_state
                 say "primary recovery failed; verified AX53 contingency restored"
+                [ "$1" != recover-normal ] || exit 42
                 exit 0
             fi
             [ "$result" -eq 0 ] && bounded_adapter 25 verify-return ||
