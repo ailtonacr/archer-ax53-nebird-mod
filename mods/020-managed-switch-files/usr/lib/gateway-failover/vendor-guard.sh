@@ -34,15 +34,16 @@ ax53_vendor_policy_allows() {
 ax53_vendor_fallback_netifd_boot_allowed() {
     local data="${GF_DATA_ROOT:-/tp_data}/gateway-failover"
     local lib="${GF_LIB_ROOT:-/usr/lib/gateway-failover}"
-    local run="${GF_RUN_ROOT:-/var/run}" mode journal current ready f
+    local run="${GF_RUN_ROOT:-/var/run}" mode current ready f
     [ "$(ax53_vendor_managed_state)" = active ] || return 1
     for f in "$run/ax53-lock-recovery.lock" "$run/gateway-failover.arm.pending" \
         "$run/gateway-failover.monitor-request" "$run/gateway-failover.monitor-active" \
-        "$data/../managed-switch/transition.pending" \
-        "$data/control.pending" "$data/vid1.pending" "$data/control-boot.intent"; do
+        "$data/../managed-switch/transition.pending" "$data/control-boot.intent"; do
         [ ! -e "$f" ] && [ ! -L "$f" ] || return 1
     done
     . "$lib/process-lock.sh" || return 1
+    . "$lib/control-profile.sh" || return 1
+    . "$lib/vid1-transition.sh" || return 1
     . "$lib/transaction-profile.sh" || return 1
     . "$lib/native-l3-boot.sh" || return 1
     . "$lib/offload-boot.sh" || return 1
@@ -54,10 +55,10 @@ ax53_vendor_fallback_netifd_boot_allowed() {
     [ -f "$data/config" ] && [ ! -L "$data/config" ] || return 1
     mode=$(sed -n 's/^mode=//p' "$data/config") || return 1
     case "$mode" in auto|lab) ;; *) return 1;; esac
-    journal=$(gf_journal_read "$data/journal") || return 1
-    case "$journal" in stable:FAILOVER|pending:takeover|pending:return) ;; *) return 1;; esac
+    gf_control_load "$data/board.conf" || return 1
     gf_transaction_matches "$data" && gf_boot_id_changed "$data/transaction.boot" || return 1
     current=$(gf_boot_id_current) || return 1
+    gf_fallback_pending_state_valid "$data" "$current" pre-phy || return 1
     for f in "$run/ax53-managed-switch.boot-ready" "$run/ax53-phy.boot-ready"; do
         if [ -e "$f" ] || [ -L "$f" ]; then
             ready=$(gf_boot_id_read "$f" 2>/dev/null) || return 1

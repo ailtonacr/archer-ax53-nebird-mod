@@ -685,3 +685,31 @@ Limites: não há prova física de port link, isolamento desde power-on, GF2/LED
    - `ax53-failover` (`boot-fallback-l3` e `restore-fallback-boot`) verifica `verify-takeover` antes de gravar `stable:FAILOVER` e só então atualiza `transaction.boot` com `sync`. Interrupções antes, durante ou depois de qualquer gravação (inclusive reboots consecutivos) retomam de forma idempotente sem jamais confiar apenas na presença do arquivo de journal.
 
 4. **Validação:** `python3 scripts/check-build-gate.py CHECKLIST.md` PASS; suíte completa `make test-md5-fix test` em Docker offline (`ax53-recovery-toolchain:562548a`, `--network=none`) RC=0. Homologação física (`B03`, `B04`, `D01–D07`) e congelamento/compilação do `.bin` (`B06`/`C01`/`C02`) permanecem separados da conclusão do software.
+
+## 2026-12-07 — Revisão sistemática de quedas consecutivas de energia (3+ UUIDs)
+
+**Validador compartilhado (`gf_fallback_pending_state_valid` em `transaction-profile.sh`):**
+- Fonte única de verdade (DRY) reutilizada por `ax53_vendor_fallback_netifd_boot_allowed` (`vendor-guard.sh`), `fallback_reset_gate` (`board-qualification`) e `boot-policy-stage` (`ax53-failover`).
+- Permite `vid1.pending` somente quando é arquivo regular não-symlink, operação `install`, VID/digest idênticos ao perfil atual, `journal=pending:takeover`, boot anterior (em `pre-phy`) e `transaction.step` em `pending:takeover reset-*`. Rejeita `remove`, digest divergente, step incompatível ou symlink.
+- Permite `control.pending` somente quando é arquivo regular não-symlink com conteúdo exato `boot\n` (5 bytes), `control.profile == board.conf` e `journal` em `pending:takeover|stable:FAILOVER`. Rejeita `install`, `remove`, lixo ou symlink.
+- Admite divergência de 3 UUIDs (`transaction.boot=A`, `vid1.owner=B`, `current=C`) somente quando `journal=pending:takeover` com step `reset-*|rebuild-fallback-l3` **ou** `journal=stable:FAILOVER` com step exato `pending:takeover rebuild-fallback-l3` e `vid1.pending` ausente.
+- Correções adicionais descobertas na matriz de interrupção:
+  - `ax53-failover` `acquire()` não bloqueia mais prematuramente `boot-policy-stage`, `boot-fallback-fence` e `restore-fallback-boot` na presença de `vid1.pending` (delegando a validação estrita a `gf_fallback_pending_state_valid`/`fallback_reset_gate`).
+  - `board-qualification` `vid1_maintenance_gate` aceita `control.pending=boot` para `restore-fallback`/`restore-fallback-l2` (com `control_linux_absent` verificado) antes de `cleanup-control-boot`.
+  - `qualified-platform` `reset` fast-path consome atomicamente um `vid1.pending` validado de boot anterior em `vid1.owner` via `gf_vid1_publish_owner` após confirmar `rtl_verify fallback`.
+
+**Matriz de janelas de interrupção (Boot A -> Boot B -> Boot C):**
+
+| Fronteira de interrupção | Estado persistente em `/tp_data` | Recuperação automática? | Comportamento |
+| --- | --- | --- | --- |
+| Reconstrução ASIC / instalação VLAN 99 (`vid1.pending`) | `journal=pending:takeover`, `transaction.boot=A`, `step=reset-*`, `vid1.pending=install <digest> B` | Sim | `netifd` pré-PHY liberado; `boot-fallback-fence` refaz `reset -> fallback` e consome `vid1.pending` atomicamente em `vid1.owner=C` |
+| Reconstrução controle Linux (`control.pending=boot`) | `journal=pending:takeover`, `vid1.owner=B`, `control.pending=boot`, `control.profile=board.conf` | Sim | `netifd` pré-PHY liberado; `vid1_maintenance_gate` admite `boot`; `cleanup-control-boot` + `restore-control-boot` restauram `eth1.99` |
+| Atualização de ownership / pré-PHY / ativação PHY | `journal=pending:takeover`, `transaction.boot=A`, `vid1.owner=B`, `step=reset-*` | Sim | Boot C refaz fencing pré-PHY, controle e `owned_boot` |
+| Espera DHCP (360s) | Mesmo estado acima; `/var/run` perdido no reboot | Sim | Boot C reinicia janela monotônica de 360s (fail-closed sem RTC) |
+| Reconstrução L3 (`rebuild-fallback-l3`) | `journal=pending:takeover`, `transaction.boot=A`, `vid1.owner=B`, `step=rebuild-fallback-l3` | Sim | Mesmo boot: `gf_l3_recover` em L3 parcial próprio + rebuild; reboot consecutivo: fencing pré-PHY + 360s + rebuild |
+| Após `rebuild-fallback-l3`, antes de `stable:FAILOVER` | `journal=pending:takeover`, `transaction.boot=A`, L3 completo ativo | Sim | Mesmo boot: `verify-takeover` -> no-op L3 -> grava `stable:FAILOVER` + `transaction.boot`; reboot: fluxo normal pré-PHY |
+| Após `stable:FAILOVER`, antes de `transaction.boot` (3 UUIDs) | `journal=stable:FAILOVER`, `transaction.boot=A`, `vid1.owner=B`, `step=rebuild-fallback-l3` | Sim | Mesmo boot: `verify-takeover` -> grava `transaction.boot`; Boot C: admitido via 3-UUID + `rebuild-fallback-l3` -> refaz fencing pré-PHY e L3 |
+| Após `transaction.boot=B` | `journal=stable:FAILOVER`, `transaction.boot=B`, `vid1.owner=B` | Sim | Recuperação padrão de 2 UUIDs no Boot C |
+| Estado ambíguo/adulterado (`remove`, symlink, selo/digest inválido, `stable:FAILOVER` 3-UUID sem `rebuild-fallback-l3`, recibo inválido em `auto`) | Inconsistente ou estrangeiro | Não (fail-closed) | Bloqueia `netifd`, fencing e PHY; preserva evidências para intervenção explícita |
+
+**Validação:** `sh scripts/test-control-autostart.sh` (regressões 3-UUID + wipe de `/var/run`) PASS; `python3 scripts/check-build-gate.py CHECKLIST.md --phase build` PASS; `make test-md5-fix test` em Docker offline RC=0 (50s).

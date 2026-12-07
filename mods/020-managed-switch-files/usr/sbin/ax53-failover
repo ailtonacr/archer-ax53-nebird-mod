@@ -91,7 +91,7 @@ acquire() {
     # An unresolved physical migration blocks configuration and ownership
     # changes, but not inspection or stopping a monitor.
     case "${requested_command:-}" in
-        status|diagnostics|lock-status|diagnose-full-layout|diagnose-vid1-state|diagnose-rtl|stop-monitor|observer-stop|install-vid1|remove-vid1|restore-vid1-normal-boot) ;;
+        status|diagnostics|lock-status|diagnose-full-layout|diagnose-vid1-state|diagnose-rtl|stop-monitor|observer-stop|install-vid1|remove-vid1|restore-vid1-normal-boot|boot-policy-stage|boot-fallback-fence|restore-fallback-boot) ;;
         *) [ ! -e "$DATA/gateway-failover/vid1.pending" ] && [ ! -L "$DATA/gateway-failover/vid1.pending" ] ||
             die "VID1 migration pending; preserve local recovery state";;
     esac
@@ -786,7 +786,8 @@ case "${1:-}" in
                 say "desired gateway policy preserved; restoring effective L2 first"
                 ;;
             stable:FAILOVER|pending:takeover|pending:return)
-                gf_transaction_matches "$d" && gf_boot_id_changed "$d/transaction.boot" ||
+                gf_transaction_matches "$d" && gf_boot_id_changed "$d/transaction.boot" &&
+                    gf_fallback_pending_state_valid "$d" "$(gf_boot_id_current)" pre-phy ||
                     die "armed non-NORMAL boot lacks verified prior-boot transaction"
                 say "armed fallback/interrupted boot deferred to pre-PHY fenced recovery"
                 ;;

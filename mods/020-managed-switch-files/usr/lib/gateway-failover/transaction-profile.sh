@@ -139,3 +139,71 @@ gf_transaction_step_record() (
         [ "$(cat "$file")" = "$journal $step" ]
     }
 )
+
+# Shared fail-closed validator for multi-boot fallback recovery state across
+# vendor-guard (pre-PHY netifd) and board-qualification (fallback_reset_gate).
+# Validates vid1.owner, 2-UUID vs 3-UUID boot transitions against journal and
+# transaction.step, and distinguishes legitimate interrupted vid1.pending /
+# control.pending records from obsolete, foreign, or tampered files.
+# Caller must have loaded board.conf (GF_CONTROL_VID) and verified
+# gf_transaction_matches + gf_boot_id_changed(transaction.boot).
+gf_fallback_pending_state_valid() {
+    local d="$1" current="$2" mode="${3:-reset-gate}"
+    local journal previous_boot digest owner pending step cbytes cval
+    journal=$(gf_journal_read "$d/journal") || return 1
+    case "$journal" in stable:FAILOVER|pending:takeover|pending:return) ;; *) return 1;; esac
+    previous_boot=$(gf_boot_id_read "$d/transaction.boot") || return 1
+    [ "$previous_boot" != "$current" ] || return 1
+    gf_txn_regular "$d/control.profile" && cmp -s "$d/board.conf" "$d/control.profile" || return 1
+    digest=$(gf_vid1_profile_digest "$d") || return 1
+    owner=$(gf_vid1_intent_read "$d/vid1.owner") || return 1
+    set -- $owner
+    [ "$#" -eq 5 ] && [ "$1" = "$GF_CONTROL_VID" ] &&
+        [ "$2" = install ] && [ "$3" = primary ] && [ "$4" = "$digest" ] || return 1
+    if [ "$5" = "$current" ]; then
+        [ "$mode" = reset-gate ] && [ "$journal" = pending:takeover ] || return 1
+    elif [ "$5" != "$previous_boot" ]; then
+        # Three distinct boot UUIDs: transaction.boot=A, vid1.owner=B, current=C.
+        # Admit ONLY with an exact recorded recovery step from Boot B.
+        step=$(cat "$d/transaction.step" 2>/dev/null) || step=""
+        case "$journal:$step" in
+            'pending:takeover:pending:takeover reset-vid1-start'|\
+            'pending:takeover:pending:takeover reset-normalize-fence'|\
+            'pending:takeover:pending:takeover reset-fence'|\
+            'pending:takeover:pending:takeover reset-enable-local-wan'|\
+            'pending:takeover:pending:takeover reset-direct-fallback'|\
+            'pending:takeover:pending:takeover reset-close-wan-test'|\
+            'pending:takeover:pending:takeover rebuild-fallback-l3') ;;
+            'stable:FAILOVER:pending:takeover rebuild-fallback-l3')
+                [ "$(gf_vid1_intent_read "$d/vid1.pending")" = none ] || return 1;;
+            *) return 1;;
+        esac
+    fi
+    pending=$(gf_vid1_intent_read "$d/vid1.pending") || return 1
+    if [ "$pending" != none ]; then
+        [ "$journal" = pending:takeover ] || return 1
+        set -- $pending
+        [ "$#" -eq 5 ] && [ "$1" = "$GF_CONTROL_VID" ] &&
+            [ "$2" = install ] && [ "$4" = "$digest" ] || return 1
+        case "$3" in stock|vid1-cleared|vid1-tagged|primary) ;; *) return 1;; esac
+        if [ "$mode" = pre-phy ]; then
+            [ "$5" != "$current" ] || return 1
+        fi
+        if [ "$5" != "$current" ] && [ "$5" != "$previous_boot" ]; then
+            case "$(cat "$d/transaction.step" 2>/dev/null)" in
+                'pending:takeover reset-vid1-start'|'pending:takeover reset-direct-fallback'|\
+                'pending:takeover reset-normalize-fence'|'pending:takeover reset-fence'|\
+                'pending:takeover reset-enable-local-wan'|'pending:takeover reset-close-wan-test') ;;
+                *) return 1;;
+            esac
+        fi
+    fi
+    if [ -e "$d/control.pending" ] || [ -L "$d/control.pending" ]; then
+        gf_txn_regular "$d/control.pending" || return 1
+        cbytes=$(wc -c < "$d/control.pending") || return 1
+        [ "$cbytes" -eq 5 ] || return 1
+        IFS= read -r cval < "$d/control.pending" || return 1
+        [ "$cval" = boot ] || return 1
+        case "$journal" in pending:takeover|stable:FAILOVER) ;; *) return 1;; esac
+    fi
+}

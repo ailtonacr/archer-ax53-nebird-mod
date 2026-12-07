@@ -244,7 +244,18 @@ fallback_reset_rebuild() {
             rtl_write vlan set "$GF_CONTROL_VID" 65538 0 || return 1
         rtl_verify fallback "$GF_CONTROL_VID" || return 1
         digest=$(gf_vid1_profile_digest "$DATA") && boot=$(gf_boot_id_current) || return 1
-        if ! gf_vid1_owner_current "$DATA/vid1.owner" "$GF_CONTROL_VID" "$digest"; then
+        # If an interrupted prior boot left a validated vid1.pending, consume it
+        # atomically into vid1.owner after live fallback readback succeeded.
+        if [ "$(gf_vid1_intent_read "$DATA/vid1.pending")" != none ]; then
+            gf_vid1_intent_rebind_boot "$DATA/vid1.pending" "$GF_CONTROL_VID" install primary "$digest" "$boot" 2>/dev/null || {
+                tmp_v=$(mktemp "$DATA/vid1.pending.tmp.XXXXXX") || return 1
+                if ! printf '%s install primary %s %s\n' "$GF_CONTROL_VID" "$digest" "$boot" > "$tmp_v" ||
+                    ! sync || ! mv "$tmp_v" "$DATA/vid1.pending" || ! sync; then
+                    rm -f "$tmp_v"; return 1
+                fi
+            }
+            gf_vid1_publish_owner "$DATA/vid1.pending" "$DATA/vid1.owner" "$GF_CONTROL_VID" "$digest" "$boot" || return 1
+        elif ! gf_vid1_owner_current "$DATA/vid1.owner" "$GF_CONTROL_VID" "$digest"; then
             gf_vid1_rebind_owner "$DATA/vid1.pending" "$DATA/vid1.owner" "$GF_CONTROL_VID" "$digest" "$boot" || return 1
         fi
         return 0

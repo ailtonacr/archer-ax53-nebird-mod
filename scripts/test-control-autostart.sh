@@ -171,7 +171,7 @@ d="$GF_DATA_ROOT/gateway-failover"
 . "$GF_LIB_ROOT/transaction-profile.sh"
 case "$1" in
     preflight)
-        [ -f "$d/control.profile" ] && [ -f "$d/fenced.marker" ] ;;
+        [ -f "$d/control.profile" ] && [ -f "$d/control-linux.marker" ] && [ -f "$d/fenced.marker" ] ;;
     rebuild-fallback-reset-prephy)
         [ -f "$GF_RUN_ROOT/gateway-failover.arm.pending" ] || exit 1
         gf_control_load "$d/board.conf"
@@ -182,6 +182,7 @@ case "$1" in
     restore-control-boot)
         [ -f "$d/fenced.marker" ] || exit 1
         cp "$d/board.conf" "$d/control.profile"
+        : > "$d/control-linux.marker"
         printf 'control-boot\n' >> "$GF_DATA_ROOT/fb-trace";;
     cleanup-control-boot) exit 0;;
     verify-fenced) [ -f "$d/fenced.marker" ];;
@@ -203,7 +204,8 @@ chmod +x "$GF_LIB_ROOT/board-adapter"
 . "$LIB/vendor-guard.sh"
 sed 's/^mode=.*/mode=lab/' "$d/config" > "$tmp/lab-policy"
 cp "$tmp/lab-policy" "$d/config"
-rm -f "$d/control.profile" "$d/fenced.marker" "$d/l3.marker" "$GF_DATA_ROOT/fb-trace" \
+cp "$d/board.conf" "$d/control.profile"
+rm -f "$d/control-linux.marker" "$d/fenced.marker" "$d/l3.marker" "$GF_DATA_ROOT/fb-trace" \
     "$GF_RUN_ROOT/ax53-managed-switch.boot-ready" "$GF_RUN_ROOT/ax53-phy.boot-ready"
 printf 'pending:return\n' > "$d/journal"
 printf '99 install primary %s %s\n' "$(gf_vid1_profile_digest "$d")" 12345678-1234-1234-1234-123456789abc > "$d/vid1.owner"
@@ -285,3 +287,86 @@ reject env GF_CLOCK_FILE="$tmp/clock" sh "$CLI" boot-fallback-l3
 cp "$tmp/plat-orig" "$d/platform.conf"
 cmp -s "$tmp/key-before" "$d/control.key"
 echo 'PASS: P0 pre-PHY netifd separation, P1 lab fallback recovery, and P1 transactional journal/boot consistency'
+
+# Multi-boot 3-UUID consecutive power-loss regressions (Boot A -> Boot B -> Boot C),
+# wiping volatile /var/run state between boots and exercising real vendor-guard
+# and transaction-profile validators.
+boot_a=11111111-1111-1111-1111-111111111111
+boot_b=22222222-2222-2222-2222-222222222222
+boot_c=$(gf_boot_id_current)
+digest=$(gf_vid1_profile_digest "$d")
+cp "$d/board.conf" "$d/control.profile"
+cp "$d/platform.conf" "$d/transaction.profile"
+cp "$d/board.conf" "$d/transaction.board"
+cp "$GF_DATA_ROOT/managed-switch/config" "$d/transaction.managed"
+gf_txn_digest "$d" > "$d/transaction.seal"
+# Scenario 1: Boot B interrupted mid-ASIC rebuild leaving vid1.pending.
+rm -rf "$GF_RUN_ROOT"/*
+printf '%s\n' "$boot_a" > "$d/transaction.boot"
+printf 'pending:takeover\n' > "$d/journal"
+printf 'pending:takeover reset-vid1-start\n' > "$d/transaction.step"
+printf '99 install primary %s %s\n' "$digest" "$boot_a" > "$d/vid1.owner"
+printf '99 install vid1-cleared %s %s\n' "$digest" "$boot_b" > "$d/vid1.pending"
+rm -f "$d/control.pending" "$d/control-linux.marker" "$d/fenced.marker" "$d/l3.marker"
+ax53_vendor_fallback_netifd_boot_allowed
+reject ax53_vendor_allowed
+reject ax53_vendor_vlan_allowed
+gf_fallback_pending_state_valid "$d" "$boot_c" pre-phy
+gf_fallback_pending_state_valid "$d" "$boot_c" reset-gate
+sh "$CLI" boot-policy-stage
+# Reject invalid/foreign vid1.pending (remove, bad digest, bad step, symlink).
+printf '99 remove primary %s %s\n' "$digest" "$boot_b" > "$d/vid1.pending"
+reject ax53_vendor_fallback_netifd_boot_allowed
+reject gf_fallback_pending_state_valid "$d" "$boot_c" reset-gate
+printf '99 install vid1-cleared %064d %s\n' 9 "$boot_b" > "$d/vid1.pending"
+reject ax53_vendor_fallback_netifd_boot_allowed
+printf '99 install vid1-cleared %s %s\n' "$digest" "$boot_b" > "$d/vid1.pending"
+printf 'pending:takeover snapshot-profile\n' > "$d/transaction.step"
+reject ax53_vendor_fallback_netifd_boot_allowed
+rm -f "$d/vid1.pending"
+ln -s "$d/vid1.owner" "$d/vid1.pending"
+reject ax53_vendor_fallback_netifd_boot_allowed
+rm -f "$d/vid1.pending"
+# Scenario 2: Boot B interrupted mid-control restore leaving control.pending=boot.
+rm -rf "$GF_RUN_ROOT"/*
+printf 'pending:takeover reset-direct-fallback\n' > "$d/transaction.step"
+printf '99 install primary %s %s\n' "$digest" "$boot_b" > "$d/vid1.owner"
+printf 'boot\n' > "$d/control.pending"
+ax53_vendor_fallback_netifd_boot_allowed
+reject ax53_vendor_allowed
+gf_fallback_pending_state_valid "$d" "$boot_c" pre-phy
+gf_fallback_pending_state_valid "$d" "$boot_c" reset-gate
+sh "$CLI" boot-policy-stage
+# Reject non-boot or symlink control.pending.
+printf 'install\n' > "$d/control.pending"
+reject ax53_vendor_fallback_netifd_boot_allowed
+printf 'remove\n' > "$d/control.pending"
+reject ax53_vendor_fallback_netifd_boot_allowed
+rm -f "$d/control.pending"
+ln -s "$d/board.conf" "$d/control.pending"
+reject ax53_vendor_fallback_netifd_boot_allowed
+rm -f "$d/control.pending"
+# Scenario 3: 3-UUID Boot B wrote stable:FAILOVER then lost power before transaction.boot update.
+rm -rf "$GF_RUN_ROOT"/*
+printf '%s\n' "$boot_a" > "$d/transaction.boot"
+printf 'stable:FAILOVER\n' > "$d/journal"
+printf 'pending:takeover rebuild-fallback-l3\n' > "$d/transaction.step"
+printf '99 install primary %s %s\n' "$digest" "$boot_b" > "$d/vid1.owner"
+ax53_vendor_fallback_netifd_boot_allowed
+reject ax53_vendor_allowed
+gf_fallback_pending_state_valid "$d" "$boot_c" pre-phy
+gf_fallback_pending_state_valid "$d" "$boot_c" reset-gate
+sh "$CLI" boot-policy-stage
+# Reject 3-UUID stable:FAILOVER without exact rebuild-fallback-l3 step or with stray vid1.pending.
+printf 'pending:takeover reset-direct-fallback\n' > "$d/transaction.step"
+reject ax53_vendor_fallback_netifd_boot_allowed
+reject gf_fallback_pending_state_valid "$d" "$boot_c" reset-gate
+printf 'pending:takeover rebuild-fallback-l3\n' > "$d/transaction.step"
+printf '99 install primary %s %s\n' "$digest" "$boot_b" > "$d/vid1.pending"
+reject ax53_vendor_fallback_netifd_boot_allowed
+rm -f "$d/vid1.pending"
+# Complete Boot C pre-PHY fencing from the 3-UUID stable:FAILOVER state.
+sh "$CLI" boot-fallback-fence
+[ "$(cat "$d/journal")" = pending:takeover ]
+cmp -s "$tmp/key-before" "$d/control.key"
+echo 'PASS: 3-UUID consecutive power-loss regressions (vid1.pending, control.pending=boot, stable:FAILOVER pre-commit)'
