@@ -9,6 +9,18 @@ key="$tmp/key"
 fixture=000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f
 printf '%s\n' "$fixture" > "$key"
 gf_hmac_selftest
+# Independent Python reference, all 256 repeated-byte keys. Includes NUL
+# in the pads and inner hash, not just printable ASCII.
+python3 - "$tmp" <<'PYV'
+import hashlib, hmac, pathlib, sys
+p = pathlib.Path(sys.argv[1]) / "vectors"
+p.write_text("".join(f"{(bytes([b])*32).hex()} {hmac.new(bytes([b])*32, b'GF2 diagnostic key check', hashlib.sha256).hexdigest()}\n" for b in range(256)))
+PYV
+while read -r vector digest; do
+    printf '%s\n' "$vector" > "$key"
+    [ "$(gf_hmac "$key" 'GF2 diagnostic key check')" = "$digest" ]
+done < "$tmp/vectors"
+printf '%s\n' "$fixture" > "$key"
 expected=a14355ea35517f700449d671620036445c207ef92e83a7ab9514f388287b935c
 [ "$(gf_hmac "$key" 'GF1 selftest')" = "$expected" ]
 printf '%s' "$fixture" > "$key"

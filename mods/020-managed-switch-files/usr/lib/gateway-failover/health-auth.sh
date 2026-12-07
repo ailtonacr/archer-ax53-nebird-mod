@@ -28,18 +28,30 @@ gf_health_key_read() (
         END{if(NR!=1||!ok)exit 1; print key}' "$1"
 )
 gf_health_key_ok() { gf_health_key_read "$1" >/dev/null; }
-gf_hex_bytes() {
-    LC_ALL=C awk 'function nib(c){return index("0123456789abcdef",c)-1}
-        NR==1 && length($0)==64 && $0~/^[0-9a-f]+$/ {hex=$0;ok=1}
-        END{if(NR!=1||!ok)exit 1;for(i=1;i<=64;i+=2)printf "%c",16*nib(substr(hex,i,1))+nib(substr(hex,i+1,1))}'
+# BusyBox 1.19.4 awk truncates printf %c at NUL. Generate only ASCII
+# octal escapes, then emit binary with the shell printf format. Never
+# store the binary in a shell variable or use the incompatible %b path.
+gf_emit_octal() {
+    [ "${#1}" -eq "$2" ] || return 1
+    case "$1" in *[!\\0-7]*) return 1;; esac
+    printf "$1"
 }
-gf_hmac_pad() {
-    LC_ALL=C awk -v pad="$1" '
+gf_hex_bytes() (
+    local escaped
+    escaped=$(LC_ALL=C awk 'function nib(c){return index("0123456789abcdef",c)-1}
+        NR==1 && length($0)==64 && $0~/^[0-9a-f]+$/ {hex=$0;ok=1}
+        END{if(NR!=1||!ok)exit 1;for(i=1;i<=64;i+=2)printf "\\%03o",16*nib(substr(hex,i,1))+nib(substr(hex,i+1,1))}') || return 1
+    gf_emit_octal "$escaped" 128
+)
+gf_hmac_pad() (
+    local escaped
+    escaped=$(LC_ALL=C awk -v pad="$1" '
         function nib(c){return index("0123456789abcdef",c)-1}
         function bxor(a,b,r,m){r=0;m=1;while(a||b){if(a%2!=b%2)r+=m;a=int(a/2);b=int(b/2);m*=2};return r}
         NR==1 && length($0)==64 && $0~/^[0-9a-f]+$/ {hex=$0;ok=1}
-        END{if(NR!=1||!ok)exit 1;for(i=1;i<=64;i++){v=0;if(i<=32)v=16*nib(substr(hex,i*2-1,1))+nib(substr(hex,i*2,1));printf "%c",bxor(v,pad)}}'
-}
+        END{if(NR!=1||!ok)exit 1;for(i=1;i<=64;i++){v=0;if(i<=32)v=16*nib(substr(hex,i*2-1,1))+nib(substr(hex,i*2,1));printf "\\%03o",bxor(v,pad)}}') || return 1
+    gf_emit_octal "$escaped" 256
+)
 gf_hmac() (
     # The stock BusyBox ash supports pipefail. Without it, a broken pad
     # producer could be mistaken for a valid digest of incomplete bytes.
@@ -111,5 +123,10 @@ gf_hmac_selftest() (
     trap 'rm -f "$file"' EXIT
     trap 'exit 1' HUP INT TERM
     printf '%s\n' '000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f' > "$file"
-    [ "$(gf_hmac "$file" 'GF1 selftest')" = 'a14355ea35517f700449d671620036445c207ef92e83a7ab9514f388287b935c' ]
+    [ "$(gf_hmac "$file" 'GF1 selftest')" = 'a14355ea35517f700449d671620036445c207ef92e83a7ab9514f388287b935c' ] || return 1
+    # Force NUL bytes in both HMAC pads, unlike the original fixture.
+    printf '%s\n' '3636363636363636363636363636363636363636363636363636363636363636' > "$file"
+    [ "$(gf_hmac "$file" 'GF2 diagnostic key check')" = '1cac4520bbb12afab47718d59bb06e3eb29b555d5be77a78eb3182bff2c65aa9' ] || return 1
+    printf '%s\n' '5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c' > "$file"
+    [ "$(gf_hmac "$file" 'GF2 diagnostic key check')" = 'ced4bb8bb98296c11e2ff5bafd3a718fa1d944fc5e15056af511566563e26322' ]
 )
