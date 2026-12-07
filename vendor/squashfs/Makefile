@@ -22,7 +22,7 @@ patch: extract
 
 build: patch
 	@echo "Compiling squashfs tools..."
-	$(MAKE) -C $(TOOLS_DIR)
+	$(MAKE) -C $(TOOLS_DIR) CFLAGS="-I. -D_FILE_OFFSET_BITS=64 -D_LARGEFILE_SOURCE -O2 -fcommon -include sys/sysmacros.h"
 
 install: build
 	@echo "Installing squashfs tools to $(BIN_DIR)..."
