@@ -86,12 +86,17 @@ acquire() {
         rc=0
         gf_lock_acquire "$LOCK" "$MAINTENANCE" || rc=$?
         [ "$rc" -eq 0 ] && break
-        if [ -n "$admin_wait" ] && [ "$rc" -eq 75 ] && [ "$attempts" -lt 15 ] &&
-            [ ! -e "$MAINTENANCE" ] && [ ! -L "$MAINTENANCE" ] &&
-            [ "$(gf_lock_state "$LOCK")" = live ]; then
-            attempts=$((attempts + 1))
-            sleep 1
-            continue
+        if [ -n "$admin_wait" ] && [ "$rc" -eq 75 ] && [ "$attempts" -lt 45 ] &&
+            [ ! -e "$MAINTENANCE" ] && [ ! -L "$MAINTENANCE" ]; then
+            # mkdir and owner publication/removal are separate operations.
+            # A transient absent/unknown observation is not proof of a stale
+            # lock. Retry acquisition, never remove or take over that lock.
+            case "$(gf_lock_state "$LOCK")" in
+                live|absent|unknown)
+                    attempts=$((attempts + 1))
+                    sleep 1
+                    continue;;
+            esac
         fi
         if [ -n "$admin_wait" ]; then rm -f "$admin_wait"; admin_wait=""; fi
         echo "network controller busy or lock recovery required" >&2
@@ -611,7 +616,11 @@ status_snapshot() {
         else
             printf 'desired_mode=%s\n' "$mode"
         fi
-        status_qualification || printf '%s\n' adapter=unqualified commissioned=no
+        if [ "${1:-}" = unverified ]; then
+            printf '%s\n' adapter=unverified commissioned=unknown snapshot=unverified
+        else
+            status_qualification || printf '%s\n' adapter=unqualified commissioned=no
+        fi
         journal=$(gf_journal_read "$JOURNAL") || die "invalid durable journal"
         printf 'journal=%s\n' "$journal"
         for record in vid1.pending vid1.owner; do
@@ -643,7 +652,6 @@ network_revision() {
 requested_command=${1:-}
 case "${1:-}" in
     wan-led-policy)
-        acquire
         gf_led_bridge_policy "$DATA/gateway-failover/wan-led.conf" || die "invalid WAN LED policy"
         ;;
     set-wan-led-policy)
@@ -1317,11 +1325,25 @@ case "${1:-}" in
         if [ "$mode" = disabled ]; then rm -f "$MONITOR_REQUEST"; fi
         ;;
     status)
-        acquire; read_conf; load_state
-        snapshot=$(status_snapshot) || die "cannot collect status"
-        gf_lock_release "$LOCK" || die "cannot release network lock"
-        trap - EXIT
-        printf '%s\n' "$snapshot" ;;
+        # Never queue or freeze writers merely to inspect a busy controller.
+        # Atomic policy/state/journal files remain readable during transitions.
+        mkdir -p "$RUN"
+        rc=0
+        gf_lock_acquire "$LOCK" "$MAINTENANCE" || rc=$?
+        case "$rc" in
+            0)
+                trap 'gf_lock_release "$LOCK" || :' EXIT
+                trap 'exit 1' HUP INT TERM PIPE
+                read_conf; load_state
+                snapshot=$(status_snapshot) || die "cannot collect status"
+                gf_lock_release "$LOCK" || die "cannot release network lock"
+                trap - EXIT
+                printf '%s\n' "$snapshot";;
+            75)
+                read_conf; load_state
+                status_snapshot unverified;;
+            *) die "cannot inspect controller lock";;
+        esac ;;
     reconcile-normal|reconcile-fallback)
         acquire; read_conf
         [ "$mode" = auto ] || [ "$mode" = lab ] || die "reconciliation requires owned policy"
@@ -1586,6 +1608,6 @@ case "${1:-}" in
         [ "$mode" = auto ] && auto_allowed && adapter_ok || die "auto not qualified for boot"
         load_state; reconcile
         ;;
-    runner-policy) acquire; read_conf; printf '%s %s\n' "$mode" "$interval" ;;
+    runner-policy) read_conf; printf '%s %s\n' "$mode" "$interval" ;;
     *) die "usage: ax53-failover control-boot-policy|set-control-boot-policy managed|manual|boot-control|wan-led-policy|set-wan-led-policy stock|managed --confirmed-local-lab|wan-led-refresh|offload-boot-policy|set-offload-boot-policy stock|software-only --confirmed-local-lab|native-l3-boot-policy|set-native-l3-boot-policy stock|l2-only --confirmed-local-lab|network-profile|set-network-profile REVISION_OR_NONE WAN_IP PREFIX UPSTREAM PRIMARY_WAN_OR_NONE PRIMARY_START PRIMARY_END FALLBACK_START FALLBACK_END DNS1 DNS2 ALIAS_OR_NONE|init|status|tick|run|run-auto|install-vid1 --confirmed-local-lab|remove-vid1 --confirmed-local-lab|restore-vid1-normal-boot --confirmed-local-lab|prepare-control-linux --confirmed-local-lab|remove-control-linux --confirmed-local-lab|recover-control-linux --confirmed-local-lab|restore-control-boot --confirmed-local-lab|cleanup-control-boot --confirmed-local-lab|restore-fallback-boot --confirmed-local-lab|prepare-ecm --confirmed-local-lab|wan-indicator|wan-led-plan|set-lab --confirmed-local-lab|authorize-auto --validated-local-lab|set-auto|set-auto-return 0|1|manual-takeover --confirmed-local-lab|manual-return|set-observe|set-disabled|reconcile-normal|reconcile-fallback|recover-isolated|recover-primary|diagnose-rtl --confirmed-local-lab ABI CONTROL_VID|diagnose-full-layout --confirmed-local-lab SECONDS|diagnose-vid1-state --confirmed-local-lab SECONDS CONTROL_VID|diagnostics|lock-status|recover-locks --confirmed-quiescent" ;;
 esac
