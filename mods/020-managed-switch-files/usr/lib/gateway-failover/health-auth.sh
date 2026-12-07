@@ -63,38 +63,15 @@ gf_hmac_pad() (
 
 gf_hmac() (
     set +x
-    if (set -o pipefail) 2>/dev/null; then set -o pipefail; fi
-    local key inner outer pad_in pad_out inner_bytes
+    # Both pad producers feed sha256sum; a failed producer must never be
+    # mistaken for a valid digest of truncated input. Stock ash supports it.
+    (set -o pipefail) 2>/dev/null && set -o pipefail || return 1
+    local key inner outer
     key=$(gf_health_key_read "$1") || return 1
     gf_hex_valid "$key" 64 || return 1
-    pad_in=$(LC_ALL=C awk -v pad=54 '
-        function nib(c){return index("0123456789abcdef",c)-1}
-        function bxor(a,b,r,m){r=0;m=1;while(a||b){if(a%2!=b%2)r+=m;a=int(a/2);b=int(b/2);m*=2};return r}
-        NR==1 && length($0)==64 && $0~/^[0-9a-f]+$/ {hex=$0;ok=1}
-        END{if(NR!=1||!ok)exit 1;for(i=1;i<=64;i++){v=0;if(i<=32)v=16*nib(substr(hex,i*2-1,1))+nib(substr(hex,i*2,1));printf "\\%03o",bxor(v,pad)}}' <<EOF
-$key
-EOF
-    ) || return 1
-    [ "${#pad_in}" -eq 256 ] || return 1
-    inner=$({ gf_emit_octal "$pad_in" 256 && printf '%s' "$2"; } | sha256sum) || return 1
+    inner=$({ printf '%s\n' "$key" | gf_hmac_pad 54 && printf '%s' "$2"; } | sha256sum) || return 1
     inner=${inner%% *}; gf_hex_valid "$inner" 64 || return 1
-    pad_out=$(LC_ALL=C awk -v pad=92 '
-        function nib(c){return index("0123456789abcdef",c)-1}
-        function bxor(a,b,r,m){r=0;m=1;while(a||b){if(a%2!=b%2)r+=m;a=int(a/2);b=int(b/2);m*=2};return r}
-        NR==1 && length($0)==64 && $0~/^[0-9a-f]+$/ {hex=$0;ok=1}
-        END{if(NR!=1||!ok)exit 1;for(i=1;i<=64;i++){v=0;if(i<=32)v=16*nib(substr(hex,i*2-1,1))+nib(substr(hex,i*2,1));printf "\\%03o",bxor(v,pad)}}' <<EOF
-$key
-EOF
-    ) || return 1
-    [ "${#pad_out}" -eq 256 ] || return 1
-    inner_bytes=$(LC_ALL=C awk 'function nib(c){return index("0123456789abcdef",c)-1}
-        NR==1 && length($0)==64 && $0~/^[0-9a-f]+$/ {hex=$0;ok=1}
-        END{if(NR!=1||!ok)exit 1;for(i=1;i<=64;i+=2)printf "\\%03o",16*nib(substr(hex,i,1))+nib(substr(hex,i+1,1))}' <<EOF
-$inner
-EOF
-    ) || return 1
-    [ "${#inner_bytes}" -eq 128 ] || return 1
-    outer=$({ gf_emit_octal "$pad_out" 256 && gf_emit_octal "$inner_bytes" 128; } | sha256sum) || return 1
+    outer=$({ printf '%s\n' "$key" | gf_hmac_pad 92 && printf '%s\n' "$inner" | gf_hex_bytes; } | sha256sum) || return 1
     outer=${outer%% *}; gf_hex_valid "$outer" 64 || return 1
     printf '%s\n' "$outer"
 )
@@ -113,18 +90,15 @@ gf_health_nonce() {
     printf '%s\n' "$nonce"
 }
 
-# Validate canonical peer identity tokens: <control_vid>:<ax53_ip>:<peer_ip>
+# Protocol identity is the fixed, role-specific AX53/OpenWrt pairing. The
+# existing shared secret authenticates that pairing; control addresses and VID
+# are transport authorization, never identity material.
 gf_peer_id_valid() {
-    printf '%s\n' "${1:-}" | LC_ALL=C awk -F: '
-        function ipv4(s,a,n,i){n=split(s,a,".");if(n!=4)return 0;for(i=1;i<=4;i++)if(a[i]!~/^(0|[1-9][0-9]?[0-9]?)$/||a[i]+0>255)return 0;return 1}
-        NF==3 && $1~/^[1-9][0-9]?[0-9]?[0-9]?$/ && $1+0>=6 && $1+0<=4093 && ipv4($2) && ipv4($3) && $2!=$3 {ok=1}
-        END{exit !(NR==1 && ok)}'
+    [ "${1:-}" = ax53-openwrt-v1 ]
 }
 
 gf_peer_id_build() {
-    local id="${GF_CONTROL_VID:-}:${GF_CONTROL_IP:-}:${GF_PEER_IP:-}"
-    gf_peer_id_valid "$id" || return 1
-    printf '%s\n' "$id"
+    printf '%s\n' ax53-openwrt-v1
 }
 
 # Validate operational info payload token (alphanumeric, dots, slashes, commas, hyphens, equals, underscore; no spaces).
@@ -170,7 +144,7 @@ gf_health_classify_peer() {
     esac
 }
 
-# Verify a GF3 (decoupled) or GF2 (rolling-migration fallback) response.
+# Verify a GF3 response, or explicitly requested legacy GF2 response.
 # Explicit diagnostic exit codes:
 #   0: authenticated; stdout emits "<state>" (or "<class> <state> <info>" when detailed=1)
 #  10: invalid-credential (key missing/unreadable/bad permissions or HMAC mismatch)
@@ -229,7 +203,7 @@ gf_health_reply() {
     if gf_peer_id_valid "$arg4"; then
         gf_health_reply_ex "$line" "$nonce" "$key" "$arg4" "$arg5" 0
     elif gf_hex_valid "$arg4" 64; then
-        gf_health_reply_ex "$line" "$nonce" "$key" "99:192.168.250.1:192.168.250.2" "$arg4" 0
+        gf_health_reply_ex "$line" "$nonce" "$key" "$(gf_peer_id_build)" "$arg4" 0
     else
         return 1
     fi
@@ -256,28 +230,12 @@ gf_health_fetch_ex() (
     url="http://$peer_ip:18765/cgi-bin/health?proto=GF3&nonce=$nonce&mac=$mac"
     if ! (ulimit -f 1 && timeout --foreground -k 1 7 wget -Y off -q -O "$tmp/response" "$url" 2>"$tmp/err"); then
         hdr_status=$(cat "$tmp/err" 2>/dev/null || :)
-        # Rolling migration fallback: if peer is still running un-upgraded GF2
-        # (returns 403 on proto=GF3 query string) and caller provided a legacy
-        # context, try one authenticated GF2 request with a fresh nonce.
-        if [ -n "$legacy_ctx" ] && gf_hex_valid "$legacy_ctx" 64 &&
-            printf '%s\n' "$hdr_status" | grep -Eq '403|Forbidden'; then
-            rm -f "$tmp/response" "$tmp/err"
-            nonce=$(gf_health_nonce) || exit 11
-            mac=$(gf_hmac "$key" "GF2 request $nonce $legacy_ctx") || exit 10
-            url="http://$peer_ip:18765/cgi-bin/health?nonce=$nonce&mac=$mac"
-            if ! (ulimit -f 1 && timeout --foreground -k 1 7 wget -Y off -q -O "$tmp/response" "$url" 2>"$tmp/err"); then
-                hdr_status=$(cat "$tmp/err" 2>/dev/null || :)
-                if printf '%s\n' "$hdr_status" | grep -Eq '403|Forbidden'; then
-                    exit 10
-                fi
-                exit 12
-            fi
-        else
-            if printf '%s\n' "$hdr_status" | grep -Eq '403|Forbidden'; then
-                exit 10
-            fi
-            exit 12
+        # A 403 cannot prove the peer is old: never turn an authentication
+        # failure into an automatic protocol downgrade.
+        if printf '%s\n' "$hdr_status" | grep -Eq '403|Forbidden'; then
+            exit 10
         fi
+        exit 12
     fi
 
     [ -f "$tmp/response" ] || exit 12
@@ -286,7 +244,7 @@ gf_health_fetch_ex() (
     body=$(cat "$tmp/response") || exit 12
     canonical=$(printf '%s\n' "$body" | wc -c) || exit 11
     [ "$size" -eq "$canonical" ] || exit 11
-    gf_health_reply_ex "$body" "$nonce" "$key" "$peer_id" "$legacy_ctx" "$detailed" || rc=$?
+    gf_health_reply_ex "$body" "$nonce" "$key" "$peer_id" "" "$detailed" || rc=$?
     exit "$rc"
 )
 
@@ -298,7 +256,8 @@ gf_health_fetch() {
         peer_id="$arg3"
         legacy_ctx="$arg4"
     else
-        peer_id=$(gf_peer_id_build 2>/dev/null || printf '99:192.168.250.1:%s' "$peer_ip")
+        [ -z "$arg3" ] || gf_hex_valid "$arg3" 64 || return 11
+        peer_id=$(gf_peer_id_build) || return 11
         if gf_hex_valid "$arg3" 64; then
             legacy_ctx="$arg3"
         fi

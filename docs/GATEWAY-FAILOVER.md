@@ -777,3 +777,23 @@ Open: full offline test suite, exact stock ARMv7 runtime validation, independent
    - Preservadas integralmente todas as correções `71fe76e..704f7fe` (`dispatch_step`, `status` não bloqueante, `recover-normal --confirmed-local-lab`, prioridade administrativa) e a espera conservadora de 360s após reboot em contingência (sem RTC no AX53).
 
 3. **Validação e artefato Build13:** `make test-md5-fix test` em Docker offline (`ax53-recovery-toolchain:562548a`, `--network=none`) RC=0 (55s); `python3 scripts/check-build-gate.py CHECKLIST.md --phase build` PASS. Artefato congelado/compilado em `~/projects/router_turbo/ax53-final-build13-ab18f76/output/Archer-AX53-Failover-final.bin` (commit `ab18f7614b6a6aea608ff183b288e22acaee81d1`, `39981842` bytes, SHA256 `fa31030d1a2a88b08e69a1551cb70a8cb249c4397d4d65b01d64b25235c39d82`, `133.56s`, `OOM=0`); reextração independente `BUILD13_INDEPENDENT_VERIFY_PASS` (kernel e `qca-ssdk.ko` stock preservados bitwise, UBI `39976960/44040192`, folga `4063232` bytes, `wan-dhcp.script` e 5 guardas `AX53_WAN_DHCP_OWNERSHIP_GUARD` presentes). Homologação física (`B03`, `B04`, `D01–D07`) continua pendente no AX53 real.
+# Revisão GF3 pós-2cab267 (07/12/2026; candidato não compilado)
+
+O GF3 usa o identificador de protocolo fixo `ax53-openwrt-v1` nas duas
+mensagens HMAC, com a chave compartilhada existente e nonce novo por consulta.
+VID99, IPs do canal de controle, perfil WAN, gateway e DNS não fazem parte da
+identidade. A origem IP e o canal físico são verificações separadas de
+autorização de transporte; `ready`/`healthy` e o pool DHCP são informações
+operacionais autenticadas, não credenciais. GF2 permanece no handler OpenWrt
+para clientes antigos com contexto GF2 idêntico. O cliente GF3 nunca tenta GF2
+após 403: uma falha de autenticação não é negociação de versão; atualizar o
+servidor primeiro. O GF3 não deve aceitar resposta GF2 mesmo que o chamador
+possua um contexto legado.
+
+O callback WAN DHCP agora exige que o pai real corresponda a PID e início
+do `udhcpc` registrado; `client_identity` ausente ou divergente é descartado
+na reconciliação. A identidade via ambiente não é confiável. Esses controles
+reduzem replays de callbacks atrasados, mas não provam por si só a segurança
+de todas as gerações e falhas parciais. Não implantar esta revisão sem concluir
+os testes integrais e a revisão independente; a bancada continua bloqueada
+por B03/D01–D07.

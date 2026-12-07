@@ -32,7 +32,9 @@ if gf_health_reply "GF2 $nonce healthy $mac" 00000000000000000000000000000000 "$
 if gf_health_reply "$(printf 'GF2 %s\nhealthy %s' "$nonce" "$mac")" "$nonce" "$tmp/key" "$context"; then exit 1; fi
 # Stock wget contract: never use -T or a proxy; bounded response file.
 (
-    fixed_nonce=$nonce; reply_mac=$mac
+    fixed_nonce=$nonce
+    peer_id=$(gf_peer_id_build)
+    reply_mac=$(gf_hmac "$tmp/key" "GF3 response $fixed_nonce $peer_id healthy -")
     gf_health_nonce() { printf '%s\n' "$fixed_nonce"; }
     timeout() {
         [ "$1 $2 $3 $4" = "--foreground -k 1 7" ] || return 90
@@ -42,20 +44,20 @@ if gf_health_reply "$(printf 'GF2 %s\nhealthy %s' "$nonce" "$mac")" "$nonce" "$t
     wget() {
         [ "$1 $2 $3 $4" = "-Y off -q -O" ] || return 91
         [ "$#" -eq 6 ] || return 92
-        case "$6" in http://192.168.250.2:18765/cgi-bin/health?nonce=*) ;; *) return 93;; esac
+        case "$6" in http://192.168.250.2:18765/cgi-bin/health?proto=GF3\&nonce=*) ;; *) return 93;; esac
         case "$FETCH" in
-            good) printf 'GF2 %s healthy %s\n' "$fixed_nonce" "$reply_mac" > "$5";;
-            no-newline) printf 'GF2 %s healthy %s' "$fixed_nonce" "$reply_mac" > "$5";;
-            wrong-state) printf 'GF2 %s not-ready %s\n' "$fixed_nonce" "$reply_mac" > "$5";;
+            good) printf 'GF3 %s healthy - %s\n' "$fixed_nonce" "$reply_mac" > "$5";;
+            no-newline) printf 'GF3 %s healthy - %s' "$fixed_nonce" "$reply_mac" > "$5";;
+            wrong-state) printf 'GF3 %s not-ready - %s\n' "$fixed_nonce" "$reply_mac" > "$5";;
             too-long) printf '%0200d\n' 0 > "$5";;
             failed) return 1;;
             *) return 94;;
         esac
     }
     FETCH=good
-    [ "$(gf_health_fetch "$tmp/key" 192.168.250.2 "$context")" = healthy ]
+    [ "$(gf_health_fetch "$tmp/key" 192.168.250.2 "$peer_id")" = healthy ]
     for FETCH in no-newline wrong-state too-long failed; do
-        if gf_health_fetch "$tmp/key" 192.168.250.2 "$context"; then exit 1; fi
+        if gf_health_fetch "$tmp/key" 192.168.250.2 "$peer_id"; then exit 1; fi
     done
 )
 chmod 644 "$tmp/key"

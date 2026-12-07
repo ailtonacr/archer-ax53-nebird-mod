@@ -550,7 +550,7 @@ gf_wan_process_events() {
         rm -f "$evf"
 
         # Ignore delayed callbacks from a previous/terminated udhcpc instance.
-        if [ -n "$cid" ] && [ "$cid" != "$active_id" ]; then
+        if [ -z "$cid" ] || [ "$cid" != "$active_id" ]; then
             continue
         fi
         [ "$iface" = "$GF_WAN" ] || continue

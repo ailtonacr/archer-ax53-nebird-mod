@@ -480,7 +480,7 @@ gf_wan_lease_save 192.168.0.77 24 192.168.0.1 "1.1.1.1"
 gf_wan_lease_load
 [ "$GF_WAN_IP" = 192.168.0.77 ]
 [ "$(gf_network_context)" = "$ctx_before" ]
-gf_dns_config | grep -qx 'server=1.1.1.1'
+gf_dns_config | grep -qx 'server=1.1.1.1@eth1.4094'
 # Reject overlapping/invalid dynamic WAN leases (LAN 172.24.0.0/13, control 192.168.250.0/30, loopback, gw==ip).
 reject gf_wan_lease_validate 172.24.0.50 24 172.24.0.1
 reject gf_wan_lease_validate 192.168.250.2 30 192.168.250.1

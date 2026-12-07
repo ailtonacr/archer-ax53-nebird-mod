@@ -662,11 +662,9 @@ status_snapshot() {
             printf 'desired_mode=%s\n' "$mode"
         fi
         if [ "${1:-}" = unverified ]; then
-            if [ -f "$RUN/gateway-failover.qualification" ] && [ ! -L "$RUN/gateway-failover.qualification" ]; then
-                cat "$RUN/gateway-failover.qualification"
-            else
-                printf '%s\n' adapter=unqualified commissioned=no
-            fi
+            # Never report a cached qualification while the lock is held by
+            # somebody else: its producer may be mid-transition.
+            printf '%s\n' adapter=unverified commissioned=no
             printf '%s\n' snapshot=unverified
         else
             if qual_out=$(status_qualification); then

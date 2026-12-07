@@ -16,6 +16,7 @@ profile=text[text.index("boot_recovery_profile() {"):start]
 Path(sys.argv[2]).write_text(profile+text[start:end]+"\n")
 PY
 . "$tmp/functions.sh"
+reject() { printf 'rejected: %s\n' "$*" >&2; return 1; }
 LIB="$tmp/lib" RUN="$tmp/run" DATA="$tmp/data" GF_CONTROL_VID=99
 QUAL="$tmp/qual"
 export LIB RUN DATA GF_CONTROL_VID

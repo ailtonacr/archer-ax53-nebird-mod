@@ -248,15 +248,15 @@ primary_forwarding() {
     return 2
 }
 
-# Authenticated GF3 health exchange (with optional GF2 rolling-upgrade fallback).
+# Authenticated GF3 health exchange. GF2 is accepted only by the OpenWrt
+# handler for older clients; the AX53 must never downgrade on a 403.
 # Peer remains authenticated regardless of WAN configuration; incompatible operational
 # payloads (e.g. overlapping LAN DHCP pools) classify as not-ready, never auth failure.
 health() {
-    local peer_id legacy_ctx detailed cls state info
+    local peer_id detailed cls state info
     control_matches || return 1
     peer_id=$(gf_peer_id_build) || return 1
-    legacy_ctx=$(gf_network_context 2>/dev/null || echo "")
-    detailed=$(gf_health_fetch_ex "$KEY" "$GF_PEER_IP" "$peer_id" "$legacy_ctx" 1) || return 1
+    detailed=$(gf_health_fetch_ex "$KEY" "$GF_PEER_IP" "$peer_id" "" 1) || return 1
     set -- $detailed
     cls="${1:-}" state="${2:-}" info="${3:--}"
     if [ "$cls" = "incompatible-config" ]; then
@@ -267,11 +267,10 @@ health() {
 }
 
 health_detailed() {
-    local peer_id legacy_ctx out rc=0
+    local peer_id out rc=0
     control_matches || { echo "comm-failure control-unverified -"; return 12; }
     peer_id=$(gf_peer_id_build) || { echo "invalid-message peer-id -"; return 11; }
-    legacy_ctx=$(gf_network_context 2>/dev/null || echo "")
-    out=$(gf_health_fetch_ex "$KEY" "$GF_PEER_IP" "$peer_id" "$legacy_ctx" 1) || rc=$?
+    out=$(gf_health_fetch_ex "$KEY" "$GF_PEER_IP" "$peer_id" "" 1) || rc=$?
     case "$rc" in
         0) printf '%s\n' "$out"; return 0;;
         10) echo "invalid-credential none -"; return 10;;

@@ -2,6 +2,23 @@
 
 Atualizado: 2026-12-07. Branch: feat/managed-switch-router-on-a-stick. Build9 instalado, baseline/LED físico validados; Build10 código de persistência e boot automático desarmado implementado/testado offline, sem novo artefato.
 
+**Reabertura pós-2cab267 (candidato Build14):** refatoração GF3/DHCP do
+commit publicado não recebeu aceite integrado. A15, A12 e A13 continuam
+Parciais; B01/B02/B05/B06 exigem revalidação da revisão presente. Build13
+permanece artefato histórico verificado, NÃO contém as correções GF3. C01/C02
+não são evidência do Build14. A execução local de `make test-md5-fix test`
+falhou inicialmente porque o `rootfs` de desenvolvimento é esparso; em Docker
+offline (`ax53-recovery-toolchain:562548a`, `--network none`), com o
+`rootfs` completo preservado do Build13 montado somente para leitura,
+**`make test-md5-fix test` passou RC0** após corrigir uma expectativa de DNS
+de teste obsoleta (`server=1.1.1.1` versus `server=1.1.1.1@eth1.4094`),
+status sob contenção e regressões GF3/GF2. Log:
+`/tmp/opencode/ax53-suite-fullroot.log`. O status Concluído de B01/B02/B05/
+B06/C01/C02 nas tabelas abaixo é **histórico do Build13**, não aceite da
+revisão atual: para Build14 B01/B02/B05 são Parcial, B06/C01/C02 Pendente.
+Não converter mock em qualificação ARM nem gerar firmware enquanto os gates
+A/B exigidos em AGENTS.md permanecerem abertos.
+
 ## Regras obrigatórias
 
 Somente três status: **Pendente**, **Parcial**, **Concluído**. Parcial significa implementação em andamento, inclusive quando existe código mas falta a validação exigida na própria linha. Concluído requer evidência do critério de aceite; testes mock não equivalem a testes físicos. Atualizar este arquivo ao concluir cada item, preservar IDs estáveis, registrar evidência e próximo passo. Não inventar percentuais ou marcar tarefas por estimativa.

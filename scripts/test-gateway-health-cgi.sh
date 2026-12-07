@@ -29,7 +29,12 @@ board_abi=ax53-v1-rtl8367s-1
 BOARD
 gf_control_load "$fixture/board.conf"
 peer_id=$(gf_peer_id_build)
-[ "$peer_id" = "99:192.168.250.1:192.168.250.2" ]
+[ "$peer_id" = "ax53-openwrt-v1" ]
+(
+    GF_CONTROL_VID=123 GF_CONTROL_IP=10.10.10.1 GF_PEER_IP=10.10.10.2
+    [ "$(gf_peer_id_build)" = "$peer_id" ]
+)
+! gf_peer_id_valid "99:192.168.250.1:192.168.250.2"
 
 # AX53 has dynamic DHCP WAN profile; OpenWrt has NO platform.conf at all!
 cat > "$fixture/ax53-profile" <<'PROFILE'
@@ -62,7 +67,10 @@ serve_gf3() (
     . "$peer/control-profile.sh"
     . "$peer/control-runtime.sh"
     . "$peer/health-handler.sh"
-    gf_control_load "$fixture/board.conf" || exit 1
+    gf_control_load "$fixture/${BOARD_FILE:-board.conf}" || exit 1
+    if [ -n "${LEGACY_CTX:-}" ]; then
+        gf_network_context() { printf '%s\n' "$LEGACY_CTX"; }
+    fi
     export REQUEST_METHOD REMOTE_ADDR QUERY_STRING
     count="$fixture/control-count"
     printf '0\n' > "$count"
@@ -96,6 +104,23 @@ PY
     )
     [ "$line" = "GF3 $nonce $STATE wan=100.64.12.9/22,gw=100.64.12.1,pool=172.24.0.100-172.24.0.249 $ref" ]
 done
+
+# Moving the control VLAN and both transport addresses cannot rotate identity
+# or invalidate a request signed with the unchanged key and nonce.
+cat > "$fixture/new-board.conf" <<'BOARD'
+control_vid=123
+control_ip=192.168.251.1
+peer_ip=192.168.251.2
+board_abi=ax53-v1-rtl8367s-1
+BOARD
+gf_control_load "$fixture/new-board.conf"
+[ "$(gf_peer_id_build)" = "$peer_id" ]
+STATE=healthy
+export BOARD_FILE=new-board.conf REMOTE_ADDR=192.168.251.1
+serve_gf3 > "$fixture/response"
+[ "$(gf_health_reply "$(body "$fixture/response")" "$nonce" "$fixture/key" "$peer_id")" = healthy ]
+export BOARD_FILE=board.conf REMOTE_ADDR=192.168.250.1
+gf_control_load "$fixture/board.conf"
 
 # Authentication remains 100% valid across arbitrary WAN IP, prefix, gateway, and DNS changes on BOTH sides!
 STATE=healthy
@@ -142,6 +167,18 @@ CONTROL=bad deny
 CONTROL=drift deny
 unset CONTROL
 
+# Server-first rollout: the upgraded OpenWrt handler still verifies an old
+# GF2 client with the existing key and matching legacy context.
+legacy_ctx=$(gf_network_context)
+legacy_mac=$(gf_hmac "$fixture/key" "GF2 request $nonce $legacy_ctx")
+export LEGACY_CTX="$legacy_ctx" QUERY_STRING="nonce=$nonce&mac=$legacy_mac"
+STATE=healthy
+serve_gf3 > "$fixture/response"
+[ "$(gf_health_reply "$(body "$fixture/response")" "$nonce" "$fixture/key" "$legacy_ctx")" = healthy ]
+LEGACY_CTX=$(printf '%064d' 0) deny
+unset LEGACY_CTX
+QUERY_STRING="proto=GF3&nonce=$nonce&mac=$mac"
+
 # Full client fetch over simulated transport + rolling GF2 migration test
 (
     timeout() { shift 4; "$@"; }
@@ -162,7 +199,7 @@ unset CONTROL
     [ "$rc" -eq 10 ]
 )
 
-# Rolling migration compatibility: new AX53 client talking to an older GF2-only OpenWrt server
+# Old GF2-only OpenWrt cannot force a GF3 client to downgrade on HTTP 403.
 (
     legacy_ctx=$(gf_network_context)
     serve_legacy_gf2() (
@@ -191,7 +228,9 @@ unset CONTROL
         fi
         body "$fixture/cgi" > "$output"
     }
-    [ "$(gf_health_fetch "$fixture/key" 192.168.250.2 "$peer_id" "$legacy_ctx")" = healthy ]
+    rc=0
+    gf_health_fetch "$fixture/key" 192.168.250.2 "$peer_id" "$legacy_ctx" >/dev/null 2>&1 || rc=$?
+    [ "$rc" -eq 10 ]
 )
 
-echo 'OK: decoupled GF3 handler/client across different WAN profiles, credential/replay/tamper checks, pool classification, and GF2 rolling migration'
+echo 'OK: stable GF3 identity, WAN independence, credential/replay/tamper checks, pool classification, and downgrade rejection'
