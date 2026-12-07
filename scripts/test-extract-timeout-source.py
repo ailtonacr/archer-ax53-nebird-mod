@@ -41,6 +41,19 @@ class Extraction(unittest.TestCase):
         self.assertEqual(p.read_bytes(), b"x")
         self.assertEqual(p.stat().st_mode & 0o7777, 0o755)
 
+    def test_release_dependency_mtimes(self):
+        with tarfile.open(self.archive, "w") as tar:
+            for name, mtime in [("configure", 1000000200), ("configure.ac", 1000000100), ("Makefile.in", 1000000200), ("Makefile.am", 1000000100)]:
+                t = tarfile.TarInfo("coreutils-9.1/" + name)
+                t.size, t.mtime, t.mode = 1, mtime, 0o755
+                tar.addfile(t, io.BytesIO(b"x"))
+        h = hashlib.sha256(self.archive.read_bytes()).hexdigest()
+        m.extract(self.archive, self.dest, "9.1", h)
+        root = self.dest / "coreutils-9.1"
+        for generated, source in [("configure", "configure.ac"), ("Makefile.in", "Makefile.am")]:
+            self.assertEqual((root / generated).stat().st_mtime, 1000000200)
+            self.assertEqual((root / source).stat().st_mtime, 1000000100)
+
     def test_bad_digest(self):
         self.fixture([("coreutils-9.1/configure", tarfile.REGTYPE)])
         with self.assertRaises(ValueError):

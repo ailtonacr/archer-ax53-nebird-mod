@@ -4,6 +4,7 @@ No compiler, network access or firmware operation; Python 3.11 compatible.
 """
 import argparse
 import hashlib
+import os
 from pathlib import Path, PurePosixPath
 import re
 import shutil
@@ -48,6 +49,9 @@ def extract(archive, destination, version, expected):
                     with tar.extractfile(member) as src, path.open("xb") as out:
                         shutil.copyfileobj(src, out)
                     path.chmod(0o755 if member.mode & 0o111 else 0o644)
+                    # Preserve release dependency ordering (configure/Makefile.in).
+                    # Extraction time would trigger unwanted Autotools regeneration.
+                    os.utime(path, (member.mtime, member.mtime))
             for name in directories:
                 destination.joinpath(*name.parts).chmod(0o755)
 
