@@ -2,17 +2,17 @@
 
 Atualizado: 2026-12-06. Branch: `feat/managed-switch-router-on-a-stick` (`HEAD` de referência de código: `d44d304`).
 
-Este runbook consolida o fechamento operacional dos **16 gates A/B abertos** (`A07, A10–A15, A17–A18, A28, B01–B06`), o procedimento autorizado para a dependência `timeout` ARM (`A14`), o perfil candidato final de rede (`A18`), o plano de recovery independente (`B03`), o agrupamento de testes em bancada (`B04`), o congelamento/build (`C01–C02`) e a homologação pós-build (`D01–D07`).
+Este runbook consolida o fechamento operacional dos **15 gates A/B abertos** (`A07, A10–A15, A17, A28, B01–B06`), o procedimento autorizado para a dependência `timeout` ARM (`A14`), o perfil candidato final de rede (`A18`), o plano de recovery independente (`B03`), o agrupamento de testes em bancada (`B04`), o congelamento/build (`C01–C02`) e a homologação pós-build (`D01–D07`).
 
 ---
 
-## 1. Classificação dos 16 gates A/B abertos
+## 1. Classificação dos 15 gates A/B abertos
 
 | Categoria | Itens | O que falta exatamente |
 | --- | --- | --- |
 | Executável offline agora | **0** | Nenhuma pendência de código ou teste offline restante (`make test` RC0 em `ax53-recovery-toolchain:562548a`, log `ax53-final-sw-validation.l3Q6IV/test.log`). |
 | Dependência externa bloqueada | `A14` | Binário ELF ARMv7 estático oficial do GNU `timeout` (coreutils 9.1, SHA256 da fonte `61a1f410d78ba7e7f37a5a4f50e6d1320aca33375484a3255eddf17a38580423`), relatório `armv7l` e recibo JSON. `arm-linux-gnueabi-gcc` e `qemu-arm` estão ausentes no host e na toolchain Docker; cross-build prévio foi bloqueado e não deve ser contornado. |
-| Confirmação do operador | `A18` | Reservas WAN/pool e DNS confirmados pelo operador; WAN primária observada .21 via DHCP; falta verificar colisões no Proxmox/OpenWrt. Perfil já validado offline sem conflito via `gf_l3_load` e `gf_control_load`. |
+| Confirmação do operador | `A18` | Reservas WAN/pool e DNS confirmados pelo operador; WAN primária observada .21 via DHCP; colisões verificadas por saídas do operador, sem conflito observado (A18 concluído). Perfil já validado offline sem conflito via `gf_l3_load` e `gf_control_load`. |
 | Validação ARM / emulação | `A13`, `A15`, `A28` | Contratos `vconfig`/`arping`/`timeout` e HMAC/peer no ARM (`A13`/`A15`); anexar recibo ARM validado e `coreutils-9.1.tar.xz` ao `prepare-final-build.py` (`A28`). |
 | Validação física em bancada | `A07`, `A10`–`A12`, `A17`, `B03`, `B04` | Estação de recovery independente (`B03`), bancada pré-build (`B04`), mapa Linux e `accept-frame`, invariância de VIDs omitidos, isolamento VLAN1, inventário de escritores binários/descendentes, provas independentes pré-build; runtime integrado da imagem em D01–D06. |
 | Fechamento e documentação | `B01`, `B02`, `B05` | Consolidação das provas pré-build restantes; não confundir com os critérios on-target transferidos. |
@@ -41,7 +41,7 @@ Como a regra atual do [CHECKLIST.md](../CHECKLIST.md) (imposta por [check-build-
 | `A25` | `wan-led-bridge.sh`, `led-shim/ledcli`, TTL 15s, fallback probe, testes de política/cache/ordem/timeout (`make test` RC0). | `D06`: LED físico verde/laranja/delegação stock e cadência real sob `switch_led`. |
 | `A26` | SPA/Lua/CAS, recuperação de erro, `init.d` wait-on-stop e testes Lua 5.1/JS (`make test` RC0). | `D01`: integração real com `uhttpd`/CSRF stock e concorrência na UI instalada. |
 
-Essa realocação mantém **inalterado** o bloqueio de produção até `D07` e permite que `B06` (`check-build-gate.py`) libere `C01`/`C02` assim que `A07, A10–A15, A17–A18, A28` e `B01–B05` forem legitimamente concluídos.
+Essa realocação mantém **inalterado** o bloqueio de produção até `D07` e permite que `B06` (`check-build-gate.py`) libere `C01`/`C02` assim que `A07, A10–A15, A17, A28` e `B01–B05` forem legitimamente concluídos.
 
 ---
 
@@ -120,9 +120,9 @@ firmware_sha256=<SHA256_SOFT_VERSION_DA_IMAGEM_C01>
 
 ### Confirmações A18 — estado atualizado
 (Nota: `VID 99` + `192.168.250.0/30` já aprovados pelo operador; artefatos prontos em `~/projects/router_turbo/ax53-vlan99-staging-kit/`.)
-DECISÃO do operador (2026-12-06): aprovou reorganização A16 e A19–A26 para D01–D06 exclusivamente no escopo on-target dependente da imagem; confirmou reserva/exclusão WAN 192.168.0.250 sem conflito, ausência de estáticos no pool 172.24.0.60–89 e DNS 1.1.1.1/8.8.8.8 sem alias legado. VLAN99 e controle 192.168.250.0/30 já aprovados. WAN primária observada em captura LuCI de 06/12/2026 20:43: eth0 DHCP 192.168.0.21/24 via 192.168.0.1 (lease dinâmico, não IP fixo); verificar também colisões no Proxmox/OpenWrt antes de ativar. Não implica autorização de implantação.
+DECISÃO do operador (2026-12-06): aprovou reorganização A16 e A19–A26 para D01–D06 exclusivamente no escopo on-target dependente da imagem; confirmou reserva/exclusão WAN 192.168.0.250 sem conflito, ausência de estáticos no pool 172.24.0.60–89 e DNS 1.1.1.1/8.8.8.8 sem alias legado. VLAN99 e controle 192.168.250.0/30 já aprovados. WAN primária observada em captura LuCI de 06/12/2026 20:43: eth0 DHCP 192.168.0.21/24 via 192.168.0.1 (lease dinâmico, não IP fixo); colisões no Proxmox/OpenWrt verificadas por captura do operador, sem conflito observado; revalidar antes de ativar. Não implica autorização de implantação.
 
-WAN primária confirmada na captura LuCI (eth0 DHCP 192.168.0.21/24 via 192.168.0.1); pendente verificar ausência de colisões no Proxmox/OpenWrt. Manter configuração candidata sem ativação. [Reorganização aprovada](CHECKLIST-REORG-PROPOSAL.md).
+WAN primária confirmada na captura LuCI (eth0 DHCP 192.168.0.21/24 via 192.168.0.1); ausência de colisões observada no Proxmox/OpenWrt; A18 concluído. Manter configuração candidata sem ativação. [Reorganização aprovada](CHECKLIST-REORG-PROPOSAL.md).
 
 ---
 
@@ -145,7 +145,7 @@ WAN primária confirmada na captura LuCI (eth0 DHCP 192.168.0.21/24 via 192.168.
 - **Resultado esperado:** SSH, UI e recuperação TFTP comprovadamente acessíveis sem Proxmox/VM100/VM103.
 - **Condição de abortar / rollback:** qualquer falha de link em LAN2–4 ou acesso SSH; não tocar trunk LAN1 nem prosseguir ao Bloco 2 até restabelecer acesso direto.
 
-### Bloco 2 — Bancada pré-build (`B04` -> fecha `A07, A10–A15, A17–A18`)
+### Bloco 2 — Bancada pré-build (`B04` -> fecha `A07, A10–A15, A17`)
 Com o Bloco 1 comprovado, agrupar em uma única janela no AX53 Build 2 (sem novo build):
 1. **A07 / A10 / A11 / A12 (somente leitura + testes isolados):**
    - Conferir mapeamento real Linux↔ASIC (portas 0–4, 16, 17), registrador `0x07aa` (`accept-frame`), benchmark real do coletor de 7 VIDs (`1–10 s`), invariância dos VIDs omitidos frente à varredura `4094`, inventário de processos/binários que tocam `/proc/driver/rtl8367s/*` e verificação de locks/setters/isolamento VID1.
@@ -185,4 +185,11 @@ Executar **somente em bancada isolada** com a estação do Bloco 1 conectada em 
 6. **D06 (Observação, LED e automático):** modo `observe`, validação de histerese, LED WAN verde/laranja/stock (A25), autorização `authorize-auto --validated-local-lab`, ciclo `auto` + failback seguro.
 7. **D07 (Encerramento):** registrar evidências reais, SHA256 final, riscos e rollback no `CHECKLIST.md` e Obsidian; só então autorizar produção.
 
-**Estado pós-reorganização:** 16 gates A/B abertos; os nove critérios de runtime integrado foram transferidos para D01–D06 conforme CHECKLIST.md. Nenhuma imagem ou mutação física autorizada por esta decisão. B01/B02/B05/B06 também permanecem abertos.
+**Estado histórico imediatamente pós-reorganização:** 16 gates A/B abertos; os nove critérios de runtime integrado foram transferidos para D01–D06 conforme CHECKLIST.md. Nenhuma imagem ou mutação física autorizada por esta decisão. B01/B02/B05/B06 também permanecem abertos.
+
+
+## Fechamento A18 — 2026-12-06
+
+EVIDÊNCIA (06/12/2026, saídas somente leitura fornecidas pelo operador): AX53 VLANs Linux 2–5/4094, br-lan 172.24.0.2/24; VID99 ausente, ASIC 0/0 conforme captura anterior. Proxmox vmbr0 VLAN-aware 2–4094, nic0 e tap103i2 permitem VID99, net0 tag4094, net1 tag2, net2 sem tag explícita (trunk amplo), endereços/rotas sem sobreposição 192.168.250.0/30. OpenWrt 25.12.6: eth0 192.168.0.21/24 e default via 192.168.0.1, eth2 192.168.10.254/24 (gestão legada), br-lan 172.24.0.1/24 sobre eth1; UCI sem VID99 ou rede de controle configurada, rotas e regras mostradas sem colisão específica. BusyBox ip não suporta -d e emite aviso na base de nomes de tabelas (não comprova corrupção das rotas do kernel); nenhuma alegação de isolamento físico ou inventário completo de interfaces não configuradas. A18 concluído quanto à reserva e ausência de colisão observada; verificar novamente antes de implantar. A17/B04/D02 retêm staging e testes físicos. Preferência técnica ainda não implantada: NIC dedicada net3 com tag99 no Proxmox, eth3 access no OpenWrt após confirmar nome efetivo, sem modificar net0/net1/net2 ou gestão legada; alternativa trunk precisa revisão específica. Nenhuma mudança de rede autorizada por este fechamento.
+
+Gate pré-build agora com 15 abertos: A07, A10–A15, A17, A28, B01–B06. O firmware continua bloqueado; nenhum build ou flash.
