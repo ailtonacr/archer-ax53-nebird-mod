@@ -6,7 +6,8 @@ ax53_vendor_policy_allows() {
     [ ! -e "$run/ax53-lock-recovery.lock" ] && [ ! -L "$run/ax53-lock-recovery.lock" ] &&
         [ ! -e "$run/gateway-failover.arm.pending" ] && [ ! -L "$run/gateway-failover.arm.pending" ] &&
         [ ! -e "$data/control.pending" ] && [ ! -L "$data/control.pending" ] &&
-        [ ! -e "$data/vid1.pending" ] && [ ! -L "$data/vid1.pending" ] || return 1
+        [ ! -e "$data/vid1.pending" ] && [ ! -L "$data/vid1.pending" ] &&
+        [ ! -e "$data/control-boot.intent" ] && [ ! -L "$data/control-boot.intent" ] || return 1
     # A disarmed boot recovery has durable intent even after the owner is
     # archived. Keep stock writers fenced until verified baseline publication.
     local switch_pending="$data/../managed-switch/transition.pending" switch_intent

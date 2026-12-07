@@ -21,6 +21,7 @@ ADAPTER="$LIB/board-adapter"
 . "$LIB/offload-boot.sh"
 . "$LIB/native-l3-boot.sh"
 . "$LIB/wan-led-bridge.sh"
+. "$LIB/control-autostart.sh"
 MAINTENANCE="$RUN/ax53-lock-recovery.lock"
 RUNNER="$RUN/gateway-failover.runner"
 MONITOR_REQUEST="$RUN/gateway-failover.monitor-request"
@@ -104,6 +105,7 @@ commission_token() {
 }
 auto_allowed() {
     local token
+    [ ! -e "$DATA/gateway-failover/control-boot.intent" ] && [ ! -L "$DATA/gateway-failover/control-boot.intent" ] || return 1
     [ -r "$RECEIPT" ] || return 1
     token=$(commission_token) || return 1
     [ "$(gf_commission_receipt_read "$RECEIPT")" = "$token" ]
@@ -330,6 +332,11 @@ tick() {
             grep -Eq '^enabled=(1|"1")$' "$DATA/managed-switch/config" ||
             die "observation requires managed profile"
     fi
+    # Scoped readback in observe mode requires the same network lock and
+    # writer freeze used by maintenance. No transition is admitted.
+    if [ "$mode" = observe ] && [ -f "$DATA/gateway-failover/vid1.owner" ]; then
+        freeze_writers diagnostic
+    fi
     # Drop previous indication before live reconciliation. Failed
     # preflight or a hung sample must not preserve old WAN health.
     if [ "$mode" = observe ] || [ "$mode" = auto ]; then
@@ -443,6 +450,30 @@ supervise() {
         fi
     done
 }
+status_qualification() (
+    case "$mode" in
+        disabled|observe)
+            if [ -f "$DATA/gateway-failover/vid1.owner" ]; then
+                if [ -e "$ARM" ] || [ -L "$ARM" ]; then
+                    printf '%s\n' adapter=unqualified commissioned=no; return 0
+                fi
+                local identity
+                identity=$(gf_identity "$$") || return 1
+                if ! (set -C; printf '%s\n' "$identity" > "$ARM"); then
+                    printf '%s\n' adapter=unqualified commissioned=no; return 0
+                fi
+                trap 'if [ -f "$ARM" ] && [ ! -L "$ARM" ] && [ "$(cat "$ARM")" = "$identity" ]; then rm -f "$ARM"; fi' EXIT
+                trap 'exit 1' HUP INT TERM
+                . "$LIB/vendor-guard.sh"
+                if ! ax53_vendor_quiescent; then
+                    printf '%s\n' adapter=unqualified commissioned=no; return 0
+                fi
+            fi;;
+    esac
+    if adapter_ok; then echo adapter=qualified; else echo adapter=unqualified; fi
+    if auto_allowed; then echo commissioned=yes; else echo commissioned=no; fi
+)
+
 status_snapshot() {
     freshness=never
         if [ "$mode" = disabled ]; then freshness=disabled
@@ -455,8 +486,7 @@ status_snapshot() {
         running=no
         if monitor_active "$mode" || gf_observer_pid "$RUNNER" "$mode" >/dev/null; then running=yes; fi
         printf 'running=%s\nauto_return=%s\n' "$running" "$auto_return"
-        if adapter_ok; then echo adapter=qualified; else echo adapter=unqualified; fi
-        if auto_allowed; then echo commissioned=yes; else echo commissioned=no; fi
+        status_qualification || printf '%s\n' adapter=unqualified commissioned=no
         journal=$(gf_journal_read "$JOURNAL") || die "invalid durable journal"
         printf 'journal=%s\n' "$journal"
         for record in vid1.pending vid1.owner; do
@@ -533,6 +563,7 @@ case "${1:-}" in
             gf_journal_stable "$JOURNAL" && auto_allowed && adapter_ok && gf_led_daemon_uses_shim || exit 0
         else
             gf_journal_normal_or_absent "$JOURNAL" && [ -x "$ADAPTER" ] && gf_led_daemon_uses_shim || exit 0
+            freeze_writers diagnostic
         fi
         rm -f "$RUN/ax53-wan-led.state" || exit 1
         result=$(bounded_adapter 20 wan-indicator) || result=unknown
@@ -654,6 +685,95 @@ case "${1:-}" in
         gf_l3_profile_print
         ;;
     init) acquire; read_conf ;;
+    control-boot-policy)
+        acquire
+        gf_control_autostart_read "$DATA/gateway-failover/control-autostart.conf" || die "invalid control boot policy"
+        ;;
+    set-control-boot-policy)
+        [ "$#" -eq 2 ] || die "set-control-boot-policy managed|manual"
+        acquire; read_conf
+        case "$mode" in disabled|observe) ;; *) die "disarm before changing boot policy";; esac
+        gf_journal_normal_or_absent "$JOURNAL" || die "journal requires recovery"
+        [ ! -e "$DATA/gateway-failover/control-boot.intent" ] && [ ! -L "$DATA/gateway-failover/control-boot.intent" ] || die "automatic control boot pending"
+        if [ "$DATA" = /tp_data ]; then
+            awk '$2=="/tp_data" && $3=="ubifs"{n++}END{exit !(n==1)}' /proc/mounts || die "persistent data mount unavailable"
+        fi
+        gf_control_autostart_write "$DATA/gateway-failover/control-autostart.conf" "$2" || die "cannot persist boot policy"
+        ;;
+    boot-control)
+        [ "$#" -eq 1 ] || die "unexpected boot-control arguments"
+        acquire; read_conf
+        # Factory/no enrollment: no mutation or implicit key generation.
+        d="$DATA/gateway-failover"
+        desired=$(gf_control_autostart_read "$d/control-autostart.conf") || die "invalid control boot policy"
+        [ "$desired" != manual ] || exit 0
+        case "$mode" in disabled|observe) ;; *) die "armed recovery requires separate verified ownership";; esac
+        gf_journal_normal_or_absent "$JOURNAL" || die "journal requires recovery"
+        [ ! -e "$SWITCH_PENDING" ] && [ ! -L "$SWITCH_PENDING" ] || die "switch transition pending"
+        . "$LIB/control-profile.sh"
+        . "$LIB/managed-profile.sh"
+        . "$LIB/platform-l3.sh"
+        . "$LIB/health-auth.sh"
+        . "$LIB/vid1-transition.sh"
+        . "$LIB/transaction-profile.sh"
+        if [ "$desired" = legacy ]; then
+            # Only adopt an existing complete, explicitly L2-only enrollment.
+            if ! gf_control_enrollment_ok "$d"; then
+                if [ -e "$d/board.conf" ] || [ -L "$d/board.conf" ] ||
+                    [ -e "$d/control.key" ] || [ -L "$d/control.key" ]; then
+                    die "existing enrollment incomplete; preserve configuration"
+                fi
+                exit 0
+            fi
+        else
+            gf_control_enrollment_ok "$d" || die "persisted enrollment incomplete"
+        fi
+        gf_control_boot_ready "$RUN" || die "baseline/PHY boot receipt missing"
+        if [ "$DATA" = /tp_data ]; then
+            awk '$2=="/tp_data" && $3=="ubifs"{n++}END{exit !(n==1)}' /proc/mounts || die "persistent data mount unavailable"
+        fi
+        [ "$(gf_lock_state "$RUNNER")" = absent ] || die "monitor runner not stopped"
+        for f in "$MONITOR_REQUEST" "$MONITOR_ACTIVE" "$d/control.pending" "$d/vid1.pending"; do
+            [ ! -e "$f" ] && [ ! -L "$f" ] || die "unresolved control/monitor intent"
+        done
+        freeze_writers diagnostic
+        gf_native_switch_lock_init "$RUN/switch-set.lock" || die "native lock unavailable"
+        # Restore legacy enrollment only once; explicit stock LED and disabled
+        # monitor preferences on later boots remain untouched.
+        if [ "$desired" = legacy ]; then
+            if ! gf_led_bridge_enabled "$d/wan-led.conf"; then
+                [ "$(gf_led_bridge_policy "$d/wan-led.conf")" = stock ] || die "invalid LED policy"
+                atomic "$d/wan-led.conf" enabled && sync || die "cannot persist LED policy"
+            fi
+            mode=observe; save_policy
+            gf_control_autostart_write "$d/control-autostart.conf" managed || die "cannot persist enrollment"
+        fi
+        if [ -e "$d/vid1.owner" ] || [ -L "$d/vid1.owner" ]; then
+            gf_vid1_owner_current "$d/vid1.owner" "$GF_CONTROL_VID" "$(gf_vid1_profile_digest "$d")" ||
+                die "stale control ownership; baseline reconciliation required"
+            # A healthy repeated start is a read-only no-op.
+            if adapter_ok; then
+                intent=$(gf_control_boot_intent_read "$d/control-boot.intent") || die "invalid automatic control intent"
+                if [ "$intent" != none ]; then
+                    [ "$intent" = "$(gf_vid1_profile_digest "$d") $(gf_boot_id_current)" ] ||
+                        die "automatic intent does not match current ownership"
+                    rm -f "$d/control-boot.intent" && sync || die "cannot finish automatic control intent"
+                fi
+                say "persistent control already restored"
+                exit 0
+            fi
+            die "existing control ownership incomplete; preserve recovery evidence"
+        fi
+        [ ! -e "$d/control.profile" ] && [ ! -L "$d/control.profile" ] || die "orphan control ownership"
+        gf_control_migrate_board_abi "$d" || die "board ABI migration refused"
+        digest=$(gf_vid1_profile_digest "$d") && boot=$(gf_boot_id_current) || die "control profile identity unavailable"
+        gf_control_boot_intent_write "$d/control-boot.intent" "$digest" "$boot" || die "cannot persist automatic control intent"
+        bounded_adapter 90 install-vid1 || die "automatic VLAN control install incomplete"
+        bounded_adapter 90 prepare-control-linux || die "automatic Linux control setup incomplete"
+        adapter_ok || die "restored control state not qualified"
+        rm -f "$d/control-boot.intent" && sync || die "cannot finish automatic control intent"
+        say "persistent control enrollment restored; routing failover remains disarmed"
+        ;;
     install-vid1|remove-vid1|restore-vid1-normal-boot)
         [ "$#" -eq 2 ] && [ "$2" = --confirmed-local-lab ] || die "independent local lab required"
         acquire; read_conf
@@ -758,8 +878,8 @@ case "${1:-}" in
         [ "$#" -eq 2 ] && [ "$2" = --confirmed-local-lab ] || die "local lab access required"
         acquire; read_conf
         case "$mode" in disabled|observe) ;; *) die "disarm existing owner first";; esac
-        verified_normal || die "normal layout not qualified"
-        freeze_writers
+        [ ! -e "$DATA/gateway-failover/control-boot.intent" ] && [ ! -L "$DATA/gateway-failover/control-boot.intent" ] || die "automatic control boot pending"
+        freeze_writers diagnostic
         verified_normal && [ "$(probe_primary)" = healthy ] || die "primary verification failed"
         rm -f "$LAB_RECEIPT" "$RECEIPT"
         gf_journal_write "$JOURNAL" stable:NORMAL || die "cannot persist journal"
@@ -784,8 +904,8 @@ case "${1:-}" in
     set-auto)
         acquire; read_conf
         [ "$mode" != auto ] || { auto_allowed && verified_normal; exit $?; }
+        freeze_writers diagnostic
         verified_normal && auto_allowed || die "commissioning required"
-        freeze_writers
         verified_normal && auto_allowed && [ "$(probe_primary)" = healthy ] ||
             die "primary verification failed"
         gf_journal_write "$JOURNAL" stable:NORMAL || die "cannot persist journal"
@@ -937,6 +1057,7 @@ case "${1:-}" in
         acquire; read_conf
         if [ "$mode" = observe ]; then
             gf_journal_normal_or_absent "$JOURNAL" && [ -x "$ADAPTER" ] || { echo unknown; exit 0; }
+            freeze_writers diagnostic
         else
             gf_journal_stable "$JOURNAL" && adapter_ok || { echo unknown; exit 0; }
         fi
@@ -1083,5 +1204,5 @@ case "${1:-}" in
         load_state; reconcile
         ;;
     runner-policy) acquire; read_conf; printf '%s %s\n' "$mode" "$interval" ;;
-    *) die "usage: ax53-failover wan-led-policy|set-wan-led-policy stock|managed --confirmed-local-lab|wan-led-refresh|offload-boot-policy|set-offload-boot-policy stock|software-only --confirmed-local-lab|native-l3-boot-policy|set-native-l3-boot-policy stock|l2-only --confirmed-local-lab|network-profile|set-network-profile REVISION_OR_NONE WAN_IP PREFIX UPSTREAM PRIMARY_WAN_OR_NONE PRIMARY_START PRIMARY_END FALLBACK_START FALLBACK_END DNS1 DNS2 ALIAS_OR_NONE|init|status|tick|run|run-auto|install-vid1 --confirmed-local-lab|remove-vid1 --confirmed-local-lab|restore-vid1-normal-boot --confirmed-local-lab|prepare-control-linux --confirmed-local-lab|remove-control-linux --confirmed-local-lab|recover-control-linux --confirmed-local-lab|restore-control-boot --confirmed-local-lab|cleanup-control-boot --confirmed-local-lab|restore-fallback-boot --confirmed-local-lab|prepare-ecm --confirmed-local-lab|wan-indicator|wan-led-plan|set-lab --confirmed-local-lab|authorize-auto --validated-local-lab|set-auto|set-auto-return 0|1|manual-takeover --confirmed-local-lab|manual-return|set-observe|set-disabled|reconcile-normal|reconcile-fallback|recover-isolated|recover-primary|diagnose-rtl --confirmed-local-lab ABI CONTROL_VID|diagnose-full-layout --confirmed-local-lab SECONDS|diagnose-vid1-state --confirmed-local-lab SECONDS CONTROL_VID|diagnostics|lock-status|recover-locks --confirmed-quiescent" ;;
+    *) die "usage: ax53-failover control-boot-policy|set-control-boot-policy managed|manual|boot-control|wan-led-policy|set-wan-led-policy stock|managed --confirmed-local-lab|wan-led-refresh|offload-boot-policy|set-offload-boot-policy stock|software-only --confirmed-local-lab|native-l3-boot-policy|set-native-l3-boot-policy stock|l2-only --confirmed-local-lab|network-profile|set-network-profile REVISION_OR_NONE WAN_IP PREFIX UPSTREAM PRIMARY_WAN_OR_NONE PRIMARY_START PRIMARY_END FALLBACK_START FALLBACK_END DNS1 DNS2 ALIAS_OR_NONE|init|status|tick|run|run-auto|install-vid1 --confirmed-local-lab|remove-vid1 --confirmed-local-lab|restore-vid1-normal-boot --confirmed-local-lab|prepare-control-linux --confirmed-local-lab|remove-control-linux --confirmed-local-lab|recover-control-linux --confirmed-local-lab|restore-control-boot --confirmed-local-lab|cleanup-control-boot --confirmed-local-lab|restore-fallback-boot --confirmed-local-lab|prepare-ecm --confirmed-local-lab|wan-indicator|wan-led-plan|set-lab --confirmed-local-lab|authorize-auto --validated-local-lab|set-auto|set-auto-return 0|1|manual-takeover --confirmed-local-lab|manual-return|set-observe|set-disabled|reconcile-normal|reconcile-fallback|recover-isolated|recover-primary|diagnose-rtl --confirmed-local-lab ABI CONTROL_VID|diagnose-full-layout --confirmed-local-lab SECONDS|diagnose-vid1-state --confirmed-local-lab SECONDS CONTROL_VID|diagnostics|lock-status|recover-locks --confirmed-quiescent" ;;
 esac

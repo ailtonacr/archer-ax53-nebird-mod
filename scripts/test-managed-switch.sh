@@ -67,6 +67,31 @@ if grep -q 'stat -c' "$fake_root/etc/init.d/devssh"; then fail "stock BusyBox ha
     ls(){ echo '-rw-r--r-- 1 0 0 100 Dec 5 01:00 /tp_data/devssh/key'; }
     if root_mode /tp_data/devssh/key -rw-------; then fail "world readable private key accepted"; fi
 )
+# Public authorization is persistent; fixture mount never touches host
+# mounts or starts Dropbear.
+(
+    . "$fake_root/etc/init.d/devssh"
+    HOSTKEY_DIR="$tmp/devssh-data"
+    AUTHORIZED_KEY="$HOSTKEY_DIR/authorized_keys"
+    IMAGE_AUTHORIZED_KEY="$tmp/image-auth"
+    mkdir -m 700 "$HOSTKEY_DIR"
+    cp "$tmp/test-key.pub" "$IMAGE_AUTHORIZED_KEY"
+    chmod 600 "$IMAGE_AUTHORIZED_KEY"
+    root_mode(){ case "$2" in drwx------) [ -d "$1" ] && [ "$(stat -c %a "$1")" = 700 ];; -rw-------) [ -f "$1" ] && [ "$(stat -c %a "$1")" = 600 ];; *) return 1;; esac; }
+    mount(){ fail "unexpected bind mount for identical authorization"; }
+    prepare_authorized_key
+    cmp -s "$AUTHORIZED_KEY" "$IMAGE_AUTHORIZED_KEY" || fail "persistent public key not seeded"
+    prepare_authorized_key
+    cp "$AUTHORIZED_KEY" "$tmp/persisted-key"
+    ssh-keygen -q -t ecdsa -b 256 -N '' -f "$tmp/other-test-key"
+    cp "$tmp/other-test-key.pub" "$IMAGE_AUTHORIZED_KEY"
+    chmod 600 "$IMAGE_AUTHORIZED_KEY"
+    mount(){ [ "$1 $2" = "-o bind" ] && [ "$3" = "$AUTHORIZED_KEY" ] && [ "$4" = "$IMAGE_AUTHORIZED_KEY" ] || return 1; cp "$3" "$4"; }
+    prepare_authorized_key
+    cmp -s "$tmp/persisted-key" "$AUTHORIZED_KEY" && cmp -s "$AUTHORIZED_KEY" "$IMAGE_AUTHORIZED_KEY" || fail "image seed replaced persisted authorization"
+    chmod 644 "$AUTHORIZED_KEY"
+    if prepare_authorized_key; then fail "insecure persistent key accepted"; fi
+)
 
 grep -Eq '^[[:space:]]*-s[[:space:]\\]*$' "$fake_root/etc/init.d/devssh" || fail "password login enabled"
 [ ! -e "$fake_root/tp_data/devssh/ecdsa_host_key" ] || fail "private host key packaged"
@@ -139,7 +164,9 @@ done
 [ ! -e "$fake_root/www/webpages/managed-switch.html" ] || fail "legacy standalone page must not be packaged"
 [ -L "$fake_root/etc/rc.d/S55devssh" ] || fail "S55devssh missing"
 [ -L "$fake_root/etc/rc.d/S99managed-switch" ] || fail "S99managed-switch missing"
-[ -L "$fake_root/etc/rc.d/S99gateway-failover" ] || fail "observer boot link missing"
+[ -L "$fake_root/etc/rc.d/S20ax53-control-recovery" ] || fail "early interrupted control boot recovery link missing"
+sh -n "$fake_root/etc/init.d/ax53-control-recovery"
+[ -L "$fake_root/etc/rc.d/S99zzgateway-failover" ] || fail "observer boot link missing"
 [ -L "$fake_root/etc/rc.d/K04gateway-failover" ] || fail "observer shutdown link missing"
 [ "$(grep -Fxc '::respawn:/usr/sbin/ax53-failover supervise' "$fake_root/etc/inittab")" -eq 1 ] || fail "init supervisor missing"
 [ -x "$fake_root/usr/lib/gateway-failover/qualified-platform" ] || fail "platform dispatcher missing"
@@ -333,6 +360,7 @@ echo "OK: managed-switch CLI + stock TP-Link SPA/API contract + native route/nav
         "$fake_root/etc/init.d/managed-switch" > "$data/managed-init"
     sed -e "s|/usr/lib/gateway-failover|$GF_LIB_ROOT|g" \
         -e "s|/var/run/ax53-managed-switch.boot-ready|$ready|g" \
+        -e "s|/var/run/ax53-phy.boot-ready|$run/ax53-phy.boot-ready|g" \
         "$fake_root/etc/init.d/phyport" > "$data/phy-init"
     printf 'enabled=1\n' > "$data/managed-switch/config"
     . "$data/managed-init"

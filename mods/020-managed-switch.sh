@@ -56,6 +56,9 @@ chmod 0755 "$R/usr/sbin/ax53-switch"
 chmod 0644 "$R/usr/lib/lua/luci/controller/admin/managed_switch.lua"
 
 ln -sfn "../init.d/managed-switch" "$R/etc/rc.d/S99managed-switch"
+cp "$FILES/etc/init.d/ax53-control-recovery" "$R/etc/init.d/ax53-control-recovery"
+chmod 0755 "$R/etc/init.d/ax53-control-recovery"
+ln -sfn "../init.d/ax53-control-recovery" "$R/etc/rc.d/S20ax53-control-recovery"
 
 # Follow the proven native frontend pattern: authored module inside TP-Link's
 # SPA imports the already-initialized update-store client, while the backend
@@ -92,7 +95,7 @@ mkdir -p "$R/etc/gateway-failover" "$R/usr/lib/gateway-failover"
 cp "$FILES/etc/gateway-failover/default.conf" "$R/etc/gateway-failover/default.conf"
 cp "$FILES/etc/init.d/gateway-failover" "$R/etc/init.d/gateway-failover"
 cp "$FILES/usr/sbin/ax53-failover" "$R/usr/sbin/ax53-failover"
-for file in board-adapter qualified-platform board-qualification rtl-readback rtl-ownership rtl-readback.awk rtl-getter-probe rtl-getter.awk rtl-log-delta.awk control-profile.sh control-contract.sh health-auth.sh core.sh layout.sh rtl8367s.sh vid1-transition.sh transition.sh vendor-guard.sh platform-l3.sh primary-probe.sh process-lock.sh transaction-profile.sh offload-policy.sh offload-boot.sh native-l3-boot.sh wan-led-bridge.sh managed-profile.sh commission-profile.sh disarmed-boot.sh; do
+for file in board-adapter qualified-platform board-qualification rtl-readback rtl-ownership rtl-readback.awk rtl-getter-probe rtl-getter.awk rtl-log-delta.awk control-profile.sh control-contract.sh health-auth.sh core.sh layout.sh rtl8367s.sh vid1-transition.sh transition.sh vendor-guard.sh platform-l3.sh primary-probe.sh process-lock.sh transaction-profile.sh offload-policy.sh offload-boot.sh native-l3-boot.sh wan-led-bridge.sh managed-profile.sh commission-profile.sh disarmed-boot.sh control-autostart.sh; do
   cp "$FILES/usr/lib/gateway-failover/$file" "$R/usr/lib/gateway-failover/$file"
 done
 mkdir -p "$R/usr/lib/gateway-failover/led-shim"
@@ -116,7 +119,7 @@ chmod 0644 "$R/usr/lib/gateway-failover/rtl-getter.awk" "$R/usr/lib/gateway-fail
 [ ! -e "$R/etc/gateway-failover/board.conf" ] && [ ! -e "$R/etc/gateway-failover/control.key" ] || exit 1
 chmod 0644 "$R/usr/lib/gateway-failover/"*.sh "$R/etc/gateway-failover/default.conf"
 grep -Fxq 'mode=disabled' "$R/etc/gateway-failover/default.conf" || exit 1
-ln -sfn "../init.d/gateway-failover" "$R/etc/rc.d/S99gateway-failover"
+ln -sfn "../init.d/gateway-failover" "$R/etc/rc.d/S99zzgateway-failover"
 ln -sfn "../init.d/gateway-failover" "$R/etc/rc.d/K04gateway-failover"
 # Stock BusyBox init supports respawn and is the owner of the foreground
 # supervisor. Install idempotently only against the known boot contract.

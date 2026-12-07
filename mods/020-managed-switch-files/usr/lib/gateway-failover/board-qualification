@@ -7,6 +7,7 @@ LIB="${GF_LIB_ROOT:-/usr/lib/gateway-failover}"
 DATA="${GF_DATA_ROOT:-/tp_data}/gateway-failover"
 . "$LIB/core.sh"
 . "$LIB/control-profile.sh"
+. "$LIB/control-autostart.sh"
 . "$LIB/control-contract.sh"
 . "$LIB/health-auth.sh"
 . "$LIB/platform-l3.sh"
@@ -31,8 +32,7 @@ firmware_matches() {
     grep -Eq '^soft_ver:1\.7\.1.*(20260213|switch mod)' /etc/partition_config/soft-version || return 1
     if [ -n "$GF_BOARD_ABI" ]; then
         [ "$GF_BOARD_ABI" = ax53-v1-rtl8367s-1 ] || return 1
-        digest=$(sha256sum /lib/modules/4.4.60/qca-ssdk.ko) || return 1
-        [ "${digest%% *}" = f7f8c2968a11fdf3ec8e85ea59e8e476315f84a0a0f773541a5a27a5401fb428 ]
+        gf_board_runtime_abi_ok
     else
         digest=$(sha256sum /etc/partition_config/soft-version) || return 1
         [ "${digest%% *}" = "$GF_FIRMWARE_HASH" ]
@@ -138,6 +138,7 @@ native_off() {
         esac
     done
     offload_off || return 1
+    [ "${1:-}" != early ] || return 0
     addresses=$(ip -4 addr show dev "$GF_WAN") || { reject "cannot inspect IPv4 addresses on $GF_WAN"; return 1; }
     printf '%s\n' "$addresses" | awk -v allowed="$GF_WAN_IP/$GF_WAN_PREFIX" '$1=="inet" && $2!=allowed {bad=1} END{exit bad}' ||
         { reject "unexpected IPv4 address on $GF_WAN"; return 1; }
@@ -554,6 +555,18 @@ case "${1:-}" in
     verify-native-services-off) native_off && ax53_vendor_quiescent;;
     verify-l3-off) native_off && gf_l3_off;;
     verify-disarmed-boot-clean) control_linux_absent && native_off && gf_l3_off && ax53_vendor_quiescent;;
+    verify-early-control-reset-clean)
+        [ "$(gf_native_l3_boot_read "$DATA/native-l3-boot.conf")" = l2-only ] &&
+            [ "$(gf_offload_boot_read "$DATA/offload-boot.conf")" = software-only ] &&
+            control_linux_absent && native_off early && gf_l3_routing_dns_off &&
+            gf_chain_absent filter AX53GF_IN && gf_chain_absent filter AX53GF_FWD &&
+            gf_chain_absent nat AX53GF_NAT && ax53_vendor_quiescent || exit 1
+        # Global IPv4 inventory proves absence without assuming br-lan and
+        # eth1.4094 have already been created by netifd.
+        addresses=$(ip -4 addr show) || exit 1
+        printf '%s\n' "$addresses" | awk -v lan="$GF_GW/24" -v wan="$GF_WAN_IP/$GF_WAN_PREFIX" -v legacy="$GF_LEGACY_DNS/32" '
+            $1=="inet" && ($2==lan || $2==wan || $2==legacy){bad=1}
+            END{exit bad}' ;;
     verify-l3-fallback) native_off && owned_rules && gf_probe_available && gf_l3_verify;;
     verify-recovery-ownership)
         [ "$#" -eq 2 ] && [ "$2" = "$DATA/transaction.profile" ] &&

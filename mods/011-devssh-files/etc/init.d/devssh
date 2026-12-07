@@ -7,6 +7,8 @@ PROG=/usr/sbin/dropbear
 PIDFILE=/var/run/devssh.pid
 HOSTKEY_DIR=/tp_data/devssh
 HOSTKEY="$HOSTKEY_DIR/ecdsa_host_key"
+AUTHORIZED_KEY="$HOSTKEY_DIR/authorized_keys"
+IMAGE_AUTHORIZED_KEY=/etc/dropbear/authorized_keys
 PORT=2222
 
 # Use the live bridge address, not a possibly stale UCI value.
@@ -45,6 +47,7 @@ prepare_hostkey()
 (
     umask 077
     [ -d /tp_data ] && [ ! -L /tp_data ] || exit 1
+    awk '$2=="/tp_data" && $3=="ubifs"{n++}END{exit !(n==1)}' /proc/mounts || exit 1
     [ -d "$HOSTKEY_DIR" ] || mkdir -m 0700 "$HOSTKEY_DIR" || exit 1
     [ ! -L "$HOSTKEY_DIR" ] && root_mode "$HOSTKEY_DIR" drwx------ || exit 1
     if [ ! -e "$HOSTKEY" ] && [ ! -L "$HOSTKEY" ]; then
@@ -60,6 +63,39 @@ prepare_hostkey()
     [ -f "$HOSTKEY" ] && [ ! -L "$HOSTKEY" ] && [ -s "$HOSTKEY" ] &&
         root_mode "$HOSTKEY" -rw------- &&
         /usr/bin/dropbearkey -y -f "$HOSTKEY" >/dev/null 2>&1
+)
+
+public_key_ok()
+{
+    [ -f "$1" ] && [ ! -L "$1" ] && root_mode "$1" -rw------- &&
+        awk 'NR==1 && $1=="ecdsa-sha2-nistp256" && $2~/^[A-Za-z0-9+\/=]+$/ {ok=1}
+             END{exit !(NR==1&&ok)}' "$1"
+}
+
+prepare_authorized_key()
+(
+    umask 077
+    [ -d "$HOSTKEY_DIR" ] && [ ! -L "$HOSTKEY_DIR" ] &&
+        root_mode "$HOSTKEY_DIR" drwx------ || return 1
+    # /tp_data is authoritative after first enrollment. The image key is
+    # only a validated initial seed; never replace a persisted authorization.
+    if [ ! -e "$AUTHORIZED_KEY" ] && [ ! -L "$AUTHORIZED_KEY" ]; then
+        public_key_ok "$IMAGE_AUTHORIZED_KEY" || return 1
+        tmp=$(mktemp "$HOSTKEY_DIR/.authorized.XXXXXX") || return 1
+        trap 'rm -f "$tmp"' EXIT
+        trap 'exit 1' HUP INT TERM
+        cp "$IMAGE_AUTHORIZED_KEY" "$tmp" && chmod 0600 "$tmp" &&
+            sync && ln "$tmp" "$AUTHORIZED_KEY" && sync || return 1
+    fi
+    public_key_ok "$AUTHORIZED_KEY" || return 1
+    [ -f "$IMAGE_AUTHORIZED_KEY" ] && [ ! -L "$IMAGE_AUTHORIZED_KEY" ] || return 1
+    # Preserve the stock Dropbear lookup path and immutable image. On an
+    # ordinary upgrade with the same key no mount is required. If the image
+    # seed changes, bind only the persisted public key to that file.
+    if ! cmp -s "$AUTHORIZED_KEY" "$IMAGE_AUTHORIZED_KEY"; then
+        mount -o bind "$AUTHORIZED_KEY" "$IMAGE_AUTHORIZED_KEY" || return 1
+    fi
+    public_key_ok "$IMAGE_AUTHORIZED_KEY" && cmp -s "$AUTHORIZED_KEY" "$IMAGE_AUTHORIZED_KEY"
 )
 
 start()
@@ -83,6 +119,11 @@ start()
 
     prepare_hostkey || {
         logger -t devssh "Unable to generate host key"
+        return 1
+    }
+
+    prepare_authorized_key || {
+        logger -t devssh "Persistent SSH authorization unavailable; refusing new seed"
         return 1
     }
 

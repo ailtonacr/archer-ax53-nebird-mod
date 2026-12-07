@@ -1,0 +1,141 @@
+#!/bin/sh
+# Exercise the real CLI using a disposable configuration and a fake adapter.
+# Never access the actual driver, firewall, network or private operator key.
+set -eu
+ROOT=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
+LIB="$ROOT/mods/020-managed-switch-files/usr/lib/gateway-failover"
+CLI="$ROOT/mods/020-managed-switch-files/usr/sbin/ax53-failover"
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT HUP INT TERM
+umask 077
+export GF_ETC_ROOT="$ROOT/mods/020-managed-switch-files/etc" GF_DATA_ROOT="$tmp/data" GF_RUN_ROOT="$tmp/run" GF_LIB_ROOT="$tmp/lib"
+d="$GF_DATA_ROOT/gateway-failover"
+mkdir -p "$GF_LIB_ROOT" "$GF_RUN_ROOT"
+cp -R "$LIB/"* "$GF_LIB_ROOT/"
+. "$LIB/process-lock.sh"
+. "$LIB/control-profile.sh"
+. "$LIB/vid1-transition.sh"
+. "$LIB/transaction-profile.sh"
+. "$LIB/control-autostart.sh"
+reject() { if "$@"; then echo "unexpected success: $*" >&2; exit 1; fi; }
+cat > "$GF_LIB_ROOT/board-adapter" <<'MOCK'
+#!/bin/sh
+set -eu
+d="$GF_DATA_ROOT/gateway-failover"
+. "$GF_LIB_ROOT/process-lock.sh"
+. "$GF_LIB_ROOT/control-profile.sh"
+. "$GF_LIB_ROOT/vid1-transition.sh"
+. "$GF_LIB_ROOT/transaction-profile.sh"
+case "$1" in
+    preflight)
+        [ -f "$d/control.profile" ] &&
+            [ -f "$GF_RUN_ROOT/gateway-failover.arm.pending" ] ;;
+    install-vid1)
+        [ -f "$d/control-boot.intent" ] &&
+            [ -f "$GF_RUN_ROOT/gateway-failover.arm.pending" ] || exit 1
+        [ ! -f "$d/vid1.owner" ] || exit 1
+        gf_control_load "$d/board.conf"
+        printf '%s install primary %s %s\n' "$GF_CONTROL_VID" "$(gf_vid1_profile_digest "$d")" "$(gf_boot_id_current)" > "$d/vid1.owner"
+        printf 'asic\n' >> "$GF_DATA_ROOT/trace";;
+    prepare-control-linux)
+        [ -f "$d/vid1.owner" ] &&
+            [ -f "$d/control-boot.intent" ] || exit 1
+        cp "$d/board.conf" "$d/control.profile"
+        printf 'linux\n' >> "$GF_DATA_ROOT/trace";;
+    probe-primary)
+        [ -f "$GF_RUN_ROOT/gateway-failover.arm.pending" ] || exit 1
+        echo healthy;;
+    commission-token) exit 1;;
+    *) exit 1;;
+esac
+MOCK
+chmod +x "$GF_LIB_ROOT/board-adapter"
+sh "$CLI" boot-control
+[ ! -e "$GF_DATA_ROOT/trace" ] && [ ! -e "$d/control-autostart.conf" ]
+mkdir -p "$GF_DATA_ROOT/managed-switch"
+cat > "$GF_DATA_ROOT/managed-switch/config" <<'CONFIG'
+enabled=1
+profile=router-on-a-stick
+wan_vid=4094
+lan_vid=2
+trunk_port=1
+access_ports="2 3 4"
+cpu_lan=1
+cpu_wan=0
+CONFIG
+cat > "$d/board.conf" <<'CONFIG'
+control_vid=99
+control_ip=192.168.250.1
+peer_ip=192.168.250.2
+board_abi=ax53-v1-rtl8367s-1
+CONFIG
+cat > "$d/platform.conf" <<'CONFIG'
+wan_ip=192.168.0.250
+wan_prefix=24
+upstream_gateway=192.168.0.1
+primary_wan_observed=192.168.0.21
+primary_dhcp_start=172.24.0.100
+primary_dhcp_end=172.24.0.249
+dhcp_start=172.24.0.60
+dhcp_end=172.24.0.89
+dns1=1.1.1.1
+dns2=8.8.8.8
+legacy_dns_alias=none
+CONFIG
+# Public synthetic test vector; no production credentials.
+printf '%064d\n' 123 > "$d/control.key"
+cp "$d/control.key" "$tmp/key-before"
+printf 'mode=l2-only\n' > "$d/native-l3-boot.conf"
+printf 'mode=software-only\n' > "$d/offload-boot.conf"
+reject sh "$CLI" boot-control
+[ ! -f "$d/control-autostart.conf" ]
+gf_boot_id_record "$GF_RUN_ROOT/ax53-managed-switch.boot-ready"
+reject sh "$CLI" boot-control
+gf_boot_id_record "$GF_RUN_ROOT/ax53-phy.boot-ready"
+sh "$CLI" boot-control
+[ "$(cat "$GF_DATA_ROOT/trace")" = "$(printf 'asic\nlinux')" ]
+[ "$(gf_control_autostart_read "$d/control-autostart.conf")" = managed ]
+[ "$(cat "$d/wan-led.conf")" = enabled ]
+grep -qx 'mode=observe' "$d/config"
+cmp -s "$tmp/key-before" "$d/control.key"
+[ ! -e "$d/control-boot.intent" ] && [ ! -e "$GF_RUN_ROOT/gateway-failover.arm.pending" ]
+sh "$CLI" boot-control
+[ "$(wc -l < "$GF_DATA_ROOT/trace")" -eq 2 ]
+# Observe must obtain and release the freeze for a real qualified sample.
+sh "$CLI" tick-observe
+grep -q 'healthy' "$GF_RUN_ROOT/gateway-failover.state"
+[ ! -e "$GF_RUN_ROOT/gateway-failover.arm.pending" ]
+sh "$CLI" status | grep -qx adapter=qualified
+[ ! -e "$GF_RUN_ROOT/gateway-failover.arm.pending" ] && [ ! -e "$GF_RUN_ROOT/ax53-network.lock" ]
+# Explicit disabled and stock LED selections survive future starts.
+sh "$CLI" set-disabled
+sh "$CLI" set-wan-led-policy stock --confirmed-local-lab
+sh "$CLI" boot-control
+grep -qx mode=disabled "$d/config"
+[ ! -e "$d/wan-led.conf" ]
+# Manual control preference never auto-enrolls or rewrites key.
+sh "$CLI" set-control-boot-policy manual
+sh "$CLI" boot-control
+[ "$(wc -l < "$GF_DATA_ROOT/trace")" -eq 2 ]
+# Armed state is not implicitly disarmed or authorized.
+sh "$CLI" set-control-boot-policy managed
+sed 's/^mode=disabled/mode=auto/' "$d/config" > "$tmp/c"
+mv "$tmp/c" "$d/config"
+reject sh "$CLI" boot-control
+grep -qx mode=auto "$d/config"
+[ "$(wc -l < "$GF_DATA_ROOT/trace")" -eq 2 ]
+# Legacy ABI migration preserves the exact old board config, key and address;
+# mock only the immutable board driver check, never the parser.
+mkdir "$tmp/legacy"
+sed 's/^board_abi=.*/firmware_sha256=0000000000000000000000000000000000000000000000000000000000000000/' "$d/board.conf" > "$tmp/legacy/board.conf"
+cp "$tmp/legacy/board.conf" "$tmp/board-before"
+gf_board_runtime_abi_ok() { return 0; }
+gf_control_migrate_board_abi "$tmp/legacy"
+cmp -s "$tmp/board-before" "$tmp/legacy/board.conf.legacy"
+grep -qx board_abi=ax53-v1-rtl8367s-1 "$tmp/legacy/board.conf"
+gf_control_migrate_board_abi "$tmp/legacy"
+cp "$tmp/board-before" "$tmp/legacy/board.conf"
+: > "$tmp/legacy/vid1.owner"
+reject gf_control_migrate_board_abi "$tmp/legacy"
+cmp -s "$tmp/board-before" "$tmp/legacy/board.conf"
+echo 'PASS: automatic control boot, durable enrollment, ABI migration, idempotence, observe freeze and explicit policy preservation'

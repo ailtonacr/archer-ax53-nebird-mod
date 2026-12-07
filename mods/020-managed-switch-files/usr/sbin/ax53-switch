@@ -494,6 +494,7 @@ Usage:
   ax53-switch status
   ax53-switch physical-status
   ax53-switch boot-reconcile (internal disarmed boot recovery)
+  ax53-switch boot-reconcile-early (internal interrupted boot recovery)
   ax53-switch set <wan_vid|lan_vid|trunk_port|access_ports|cpu_lan|cpu_wan> <value>
   ax53-switch configure <wan_vid> <lan_vid> <trunk_port> "<access_ports>" <cpu_lan> <cpu_wan>
   ax53-switch apply [--force]
@@ -528,6 +529,7 @@ acquire_network()
 
 guard_failover()
 {
+    [ ! -e "$FAILOVER_DIR/control-boot.intent" ] && [ ! -L "$FAILOVER_DIR/control-boot.intent" ] || die "automatic control boot pending; preserve recovery evidence"
     [ ! -e "$FAILOVER_DIR/vid1.owner" ] && [ ! -L "$FAILOVER_DIR/vid1.owner" ] || die "remove owned ASIC control layout before changing switch configuration"
     [ ! -e "$FAILOVER_DIR/vid1.pending" ] && [ ! -L "$FAILOVER_DIR/vid1.pending" ] || die "VID1 migration pending; preserve local recovery state"
     [ ! -e "$FAILOVER_DIR/control.pending" ] && [ ! -L "$FAILOVER_DIR/control.pending" ] || die "control provisioning pending; inspect local recovery state"
@@ -566,34 +568,44 @@ boot_reconcile_disarmed()
 (
     # The CLI normally disables glob expansion; vendor lease scanning requires it.
     set +f
-    local lib=/usr/lib/gateway-failover freeze="$RUN_ROOT/gateway-failover.arm.pending" raw
+    local lib=/usr/lib/gateway-failover freeze="$RUN_ROOT/gateway-failover.arm.pending" raw stage="${1:-normal}"
     . "$lib/control-profile.sh"
     . "$lib/managed-profile.sh"
     . "$lib/transaction-profile.sh"
     . "$lib/vid1-transition.sh"
     . "$lib/vendor-guard.sh"
+    . "$lib/control-autostart.sh"
     . "$lib/disarmed-boot.sh"
     gf_boot_disarmed_gate "$FAILOVER_DIR" "$RUN_ROOT" || die "boot reconciliation not admitted"
+    if [ "$stage" = early ]; then
+        [ "$boot_auto_interrupted" = yes ] || [ "$boot_intent" != none ] ||
+            die "early recovery requires automatic interrupted boot evidence"
+    fi
     gf_boot_absent "$freeze" || die "writer freeze already present"
     (set -C; cat "$NETWORK_LOCK/owner" > "$freeze") || die "cannot freeze writers"
     trap 'rm -f "$freeze"' EXIT
     trap 'exit 1' HUP INT TERM PIPE
     ax53_vendor_quiescent || die "stock writer active"
     gf_native_switch_lock_init "$RUN_ROOT/switch-set.lock" || die "native lock unavailable"
-    "$lib/board-qualification" verify-disarmed-boot-clean || die "boot Linux state not clean"
+    case "$stage" in
+        early) "$lib/board-qualification" verify-early-control-reset-clean || die "early boot state not clean";;
+        normal) "$lib/board-qualification" verify-disarmed-boot-clean || die "boot Linux state not clean";;
+        *) die "invalid boot reconciliation stage";;
+    esac
     raw=$(timeout -k 2 20 /usr/lib/managed-switch/rtl-readback 2 4094 "$GF_CONTROL_VID") || die "boot reset readback unavailable"
     local reset=no
     if printf '%s\n' "$raw" | gf_boot_layout "$GF_CONTROL_VID" reset; then
         reset=yes
     else
-        printf '%s\n' "$raw" | gf_boot_layout "$GF_CONTROL_VID" baseline ||
+        [ "$boot_auto_interrupted" = no ] &&
+            printf '%s\n' "$raw" | gf_boot_layout "$GF_CONTROL_VID" baseline ||
             die "unknown ASIC state; preserve ownership"
     fi
     gf_boot_disarmed_gate "$FAILOVER_DIR" "$RUN_ROOT" && ax53_vendor_quiescent || die "boot state changed"
     if [ "$boot_intent" = none ]; then
         begin_change "boot-reconcile:$boot_previous"
     fi
-    if [ "$boot_owner_present" = yes ]; then
+    if [ "$boot_owner_present" = yes ] || [ "$boot_auto_interrupted" = yes ]; then
         gf_boot_archive_disarmed "$FAILOVER_DIR" || die "cannot archive previous boot ownership"
     fi
     guard_failover
@@ -608,14 +620,14 @@ boot_reconcile_disarmed()
 )
 cmd="${1:-}"
 case "$cmd" in
-    init|check|status|physical-status|boot-reconcile|set|configure|apply|activate|enable|disable|rollback)
+    init|check|status|physical-status|boot-reconcile|boot-reconcile-early|set|configure|apply|activate|enable|disable|rollback)
         acquire_network
         ensure_config
         ;;
     *) usage; exit 2;;
 esac
 case "$cmd" in
-    init|check|status|physical-status|boot-reconcile) ;;
+    init|check|status|physical-status|boot-reconcile|boot-reconcile-early) ;;
     *)
         guard_failover
         if [ -e "$PENDING" ] || [ -L "$PENDING" ]; then
@@ -651,9 +663,11 @@ case "$cmd" in
         [ "$#" -eq 7 ] || { usage; exit 2; }
         write_full_config "$2" "$3" "$4" "$5" "$6" "$7"
         ;;
-    boot-reconcile)
+    boot-reconcile|boot-reconcile-early)
         [ "$#" = 1 ] && [ -z "$TEST_LOG" ] || die "boot-reconcile requires live device"
-        boot_reconcile_disarmed || die "boot recovery stopped"
+        stage=normal
+        [ "$cmd" != boot-reconcile-early ] || stage=early
+        boot_reconcile_disarmed "$stage" || die "boot recovery stopped"
         ;;
     apply)
         case "${2:-}" in

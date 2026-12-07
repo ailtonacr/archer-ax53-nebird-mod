@@ -4,7 +4,7 @@
 gf_commission_paths() {
     local data="$1" lib="$2" root="$3" name
     printf '%s\n' "$data/board.conf" "$data/platform.conf" "$data/../managed-switch/config"
-    for name in board-adapter qualified-platform board-qualification rtl-readback rtl-ownership rtl-readback.awk rtl-getter-probe rtl-full-diagnostic rtl-vlan-batch.awk rtl-snapshot.awk rtl-getter.awk rtl-log-delta.awk control-profile.sh control-contract.sh health-auth.sh core.sh layout.sh rtl8367s.sh vid1-transition.sh transition.sh vendor-guard.sh platform-l3.sh primary-probe.sh process-lock.sh transaction-profile.sh offload-policy.sh offload-boot.sh native-l3-boot.sh wan-led-bridge.sh led-shim/ledcli managed-profile.sh commission-profile.sh disarmed-boot.sh; do
+    for name in board-adapter qualified-platform board-qualification rtl-readback rtl-ownership rtl-readback.awk rtl-getter-probe rtl-full-diagnostic rtl-vlan-batch.awk rtl-snapshot.awk rtl-getter.awk rtl-log-delta.awk control-profile.sh control-contract.sh health-auth.sh core.sh layout.sh rtl8367s.sh vid1-transition.sh transition.sh vendor-guard.sh platform-l3.sh primary-probe.sh process-lock.sh transaction-profile.sh offload-policy.sh offload-boot.sh native-l3-boot.sh wan-led-bridge.sh led-shim/ledcli managed-profile.sh commission-profile.sh disarmed-boot.sh control-autostart.sh; do
         printf '%s\n' "$lib/$name"
     done
     for name in etc/partition_config/soft-version etc/managed-switch-build \
@@ -14,7 +14,7 @@ gf_commission_paths() {
         usr/share/licenses/ax53-timeout/COPYING \
         lib/modules/4.4.60/qca-ssdk.ko bin/busybox usr/bin/flock \
         usr/sbin/ip usr/sbin/dnsmasq usr/sbin/xtables-multi usr/sbin/monit \
-        etc/init.d/gateway-failover etc/init.d/managed-switch etc/inittab \
+        etc/init.d/gateway-failover etc/init.d/managed-switch etc/init.d/ax53-control-recovery etc/inittab \
         etc/init.d/switch etc/init.d/firewall etc/init.d/nat etc/init.d/network \
         etc/init.d/networkx etc/init.d/dnsmasq etc/init.d/radvd etc/init.d/dhcp6s etc/init.d/phyport \
         etc/init.d/sysctl etc/init.d/boot etc/init.d/switch_led usr/bin/switch_led usr/bin/ledcli etc/config/ledctrl lib/functions/service.sh etc/modules.d/53-shortcut-fe etc/init.d/qca-nss-ecm etc/init.d/shortcut-fe etc/rc.d/S90nf-shortcut lib/iptv/iptv_core.sh lib/iptv/iptv_arch.sh lib/wifi/tplink.sh lib/wifi/qcawificfg80211.sh \

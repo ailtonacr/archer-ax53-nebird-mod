@@ -100,7 +100,10 @@ patch("etc/init.d/phyport", [
      "        current=$(gf_boot_id_current) || return 1\n"
      "        [ \"$ready\" = \"$current\" ] || return 1\n"
      "    fi\n"
-     "    start\n"
+     "    start || return 1\n"
+     "    if [ \"$managed\" = active ]; then\n"
+     "        gf_boot_id_record /var/run/ax53-phy.boot-ready || return 1\n"
+     "    fi\n"
      "}\n\nstart() {\n"),
 ])
 # Exactly the stock autoload list and service helper paths observed in the

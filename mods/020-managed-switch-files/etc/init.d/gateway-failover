@@ -1,9 +1,13 @@
 #!/bin/sh /etc/rc.common
-START=99
+START=99zz
 STOP=4
 CLI=/usr/sbin/ax53-failover
-# Init owns the supervisor; rcS only requests work after L2 startup.
-boot() { return 0; }
+# rcS runs this after both S99managed-switch and S99zphyport/switch_led.
+# Never start a monitor before successful automatic control reconciliation.
+boot() {
+    "$CLI" boot-control || return 1
+    start
+}
 start() {
     "$CLI" init || return 1
     status=$("$CLI" status) || return 1

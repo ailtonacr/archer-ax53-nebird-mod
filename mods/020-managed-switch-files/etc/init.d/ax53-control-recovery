@@ -1,0 +1,14 @@
+#!/bin/sh /etc/rc.common
+START=20
+boot() {
+    d=/tp_data/gateway-failover
+    pending=/tp_data/managed-switch/transition.pending
+    if [ -e "$d/control-boot.intent" ] || [ -L "$d/control-boot.intent" ] ||
+        { [ -f "$pending" ] && [ ! -L "$pending" ] && grep -q '^boot-reconcile:' "$pending"; }; then
+        /usr/sbin/ax53-switch boot-reconcile-early || {
+            logger -t ax53-switch "early automatic control recovery refused; evidence preserved"
+            return 1
+        }
+    fi
+}
+start() { return 0; }

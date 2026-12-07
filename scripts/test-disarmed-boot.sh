@@ -3,7 +3,7 @@
 set -eu
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 LIB="$ROOT/mods/020-managed-switch-files/usr/lib/gateway-failover"
-for name in process-lock.sh control-profile.sh managed-profile.sh transaction-profile.sh vid1-transition.sh disarmed-boot.sh vendor-guard.sh; do
+for name in process-lock.sh control-profile.sh managed-profile.sh transaction-profile.sh vid1-transition.sh control-autostart.sh disarmed-boot.sh vendor-guard.sh; do
     . "$LIB/$name"
 done
 tmp=$(mktemp -d)
@@ -58,13 +58,18 @@ printf '99 install primary %s %s\n' "$digest" "$previous" > "$data/vid1.owner"
 gf_boot_disarmed_gate "$data" "$run"
 [ "$boot_intent" = none ] && [ "$boot_owner_present" = yes ]
 # Refuse armed/observe, wrong boot, corrupted or unrelated durable state.
-for mode in auto lab observe; do
+for mode in auto lab; do
     sed "s/^mode=disabled/mode=$mode/" "$data/config" > "$tmp/config"
     cp "$data/config" "$tmp/disabled"
     cp "$tmp/config" "$data/config"
     reject gf_boot_disarmed_gate "$data" "$run"
     cp "$tmp/disabled" "$data/config"
 done
+sed 's/^mode=disabled/mode=observe/' "$data/config" > "$tmp/config"
+cp "$data/config" "$tmp/disabled"
+cp "$tmp/config" "$data/config"
+gf_boot_disarmed_gate "$data" "$run"
+cp "$tmp/disabled" "$data/config"
 ( current=$previous; reject gf_boot_disarmed_gate "$data" "$run" )
 ( gf_boot_id_current(){ return 1; }; reject gf_boot_disarmed_gate "$data" "$run" )
 for file in "$data/vid1.pending" "$data/control.pending" "$run/gateway-failover.monitor-request"; do
@@ -130,7 +135,7 @@ printf 'receipt\n' > "$data/lab-return.digest"
 gf_boot_archive_disarmed "$data"
 backup="$data/recovery-boot-$previous"
 [ ! -e "$data/vid1.owner" ] && [ ! -e "$data/control.profile" ]
-[ ! -e "$data/commissioned.digest" ] && [ ! -e "$data/lab-return.digest" ]
+[ "$(cat "$data/commissioned.digest")" = receipt ] && [ "$(cat "$data/lab-return.digest")" = receipt ]
 [ -f "$backup/vid1.owner" ] && [ -f "$backup/control.profile" ]
 gf_boot_disarmed_gate "$data" "$run"
 [ "$boot_owner_present" = no ]
@@ -152,4 +157,21 @@ ln -s "$lock" "$run/link"
 reject gf_native_switch_lock_init "$run/link"
 mkdir "$run/directory"
 reject gf_native_switch_lock_init "$run/directory"
-echo 'PASS: disarmed boot recovery, board ABI, ownership, archive and native lock'
+# An automatic installation cut by power loss before owner publication
+# can be archived after a new boot; a manual pending operation cannot.
+cp "$data/board.conf" "$tmp/board"
+rm -rf "$backup"
+gf_control_boot_intent_write "$data/control-boot.intent" "$digest" "$previous"
+gf_vid1_intent_record "$data/vid1.pending" 99 install stock "$digest" "$previous"
+gf_vid1_intent_record "$data/vid1.pending" 99 install vid1-cleared "$digest" "$previous"
+gf_boot_disarmed_gate "$data" "$run"
+[ "$boot_auto_interrupted" = yes ] && [ "$boot_owner_present" = no ]
+reject ax53_vendor_policy_allows
+printf 'boot-reconcile:%s\n' "$previous" > "$managed/transition.pending"
+gf_boot_archive_disarmed "$data"
+[ ! -e "$data/control-boot.intent" ] && [ ! -e "$data/vid1.pending" ]
+[ -f "$backup/control-boot.intent" ] && [ -f "$backup/vid1.pending" ]
+gf_boot_disarmed_gate "$data" "$run"
+rm "$managed/transition.pending"
+reject gf_boot_disarmed_gate "$data" "$run"
+echo 'PASS: disarmed boot recovery, automatic interrupted enrollment, board ABI, ownership, archive and native lock'
