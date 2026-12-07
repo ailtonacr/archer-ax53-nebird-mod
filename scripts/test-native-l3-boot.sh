@@ -195,6 +195,8 @@ cat > "$patch_root/usr/sbin/monit_driver" <<'DRV'
 # Minimal driver test stub reusing the patched check_proc function
 DRV
 
+mkdir -p "$patch_root/lib/switch"
+cp "$ROOT/rootfs/lib/switch/core_phy.sh" "$patch_root/lib/switch/core_phy.sh"
 python3 "$ROOT/scripts/patch-gateway-vendor-guards.py" "$patch_root"
 for check_file in usr/sbin/monit etc/init.d/sysctl etc/init.d/dnsmasq etc/init.d/radvd etc/init.d/dhcp6s etc/hotplug.d/iface/01-ipv6 etc/hotplug.d/iface/03-lanv6; do
     grep -Fq AX53_NATIVE_L3_BOOT_POLICY "$patch_root/$check_file"

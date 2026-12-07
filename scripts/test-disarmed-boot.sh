@@ -15,8 +15,8 @@ mkdir "$data" "$run" "$managed"
 GF_DATA_ROOT="$tmp"; GF_RUN_ROOT="$run"; GF_LIB_ROOT="$LIB"
 export GF_DATA_ROOT GF_RUN_ROOT GF_LIB_ROOT
 previous=12345678-1234-1234-1234-123456789abc
-current=87654321-4321-4321-4321-cba987654321
-gf_boot_id_current(){ printf '%s\n' "$current"; }
+fixture_current=87654321-4321-4321-4321-cba987654321
+gf_boot_id_current(){ printf '%s\n' "$fixture_current"; }
 reject(){ if "$@"; then echo "Unexpected success: $*" >&2; exit 1; fi; }
 cat > "$data/config" <<'CONFIG'
 mode=disabled
@@ -70,7 +70,7 @@ cp "$data/config" "$tmp/disabled"
 cp "$tmp/config" "$data/config"
 gf_boot_disarmed_gate "$data" "$run"
 cp "$tmp/disabled" "$data/config"
-( current=$previous; reject gf_boot_disarmed_gate "$data" "$run" )
+( fixture_current=$previous; reject gf_boot_disarmed_gate "$data" "$run" )
 ( gf_boot_id_current(){ return 1; }; reject gf_boot_disarmed_gate "$data" "$run" )
 for file in "$data/vid1.pending" "$data/control.pending" "$run/gateway-failover.monitor-request"; do
     : > "$file"
@@ -201,10 +201,11 @@ rm "$managed/transition.pending"
 reject gf_boot_disarmed_gate "$data" "$run"
 # A typed canonical apply record can be recovered only after reboot,
 # with the original switch profile and no other transition or ownership.
-( current=$previous; gf_boot_apply_record "$managed" ) > "$managed/transition.pending"
+gf_boot_id_current(){ printf '%s\n' "$fixture_current"; }
+( fixture_current=$previous; gf_boot_apply_record "$managed" ) > "$managed/transition.pending"
 gf_boot_apply_gate "$managed" "$data" "$run"
 reject ax53_vendor_policy_allows
-( current=$previous; reject gf_boot_apply_gate "$managed" "$data" "$run" )
+( fixture_current=$previous; reject gf_boot_apply_gate "$managed" "$data" "$run" )
 cp "$managed/config" "$tmp/managed-original"
 printf '# changed bytes\n' >> "$managed/config"
 reject gf_boot_apply_gate "$managed" "$data" "$run"
@@ -215,3 +216,20 @@ rm "$data/journal"
 printf 'apply\n' > "$managed/transition.pending"
 reject gf_boot_apply_gate "$managed" "$data" "$run"
 echo 'PASS: disarmed boot recovery, automatic interrupted enrollment, typed boot apply, board ABI, ownership, archive and native lock'
+
+rm "$managed/transition.pending"
+cp "$data/board.conf" "$data/control.profile"
+printf '99 install primary %s %s\n' "$digest" "$previous" > "$data/vid1.owner"
+sed 's/^mode=disabled/mode=auto/' "$data/config" > "$tmp/armed"
+cp "$tmp/armed" "$data/config"
+printf 'stable:FAILOVER\n' > "$data/journal"
+reject gf_normal_boot_policy_stage "$data"
+[ ! -e "$data/boot-desired.conf" ]
+printf 'stable:NORMAL\n' > "$data/journal"
+( fixture_current=$previous; reject gf_normal_boot_policy_stage "$data" )
+gf_normal_boot_policy_stage "$data"
+cmp -s "$tmp/armed" "$data/boot-desired.conf"
+grep -qx mode=observe "$data/config"
+gf_normal_boot_policy_matches "$data"
+gf_boot_disarmed_gate "$data" "$run"
+echo 'PASS: NORMAL armed boot preserves desired policy and stages L2 without automatically granting authority'

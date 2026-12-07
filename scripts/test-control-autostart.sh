@@ -45,6 +45,8 @@ case "$1" in
     probe-primary)
         [ -f "$GF_RUN_ROOT/gateway-failover.arm.pending" ] || exit 1
         echo healthy;;
+    verify-return)
+        [ -f "$GF_RUN_ROOT/gateway-failover.arm.pending" ] ;;
     commission-token) exit 1;;
     *) exit 1;;
 esac
@@ -90,9 +92,9 @@ printf 'mode=software-only\n' > "$d/offload-boot.conf"
 reject sh "$CLI" boot-control
 [ ! -f "$d/control-autostart.conf" ]
 gf_boot_id_record "$GF_RUN_ROOT/ax53-managed-switch.boot-ready"
-reject sh "$CLI" boot-control
-gf_boot_id_record "$GF_RUN_ROOT/ax53-phy.boot-ready"
 sh "$CLI" boot-control
+[ ! -e "$GF_RUN_ROOT/ax53-phy.boot-ready" ]
+gf_boot_id_record "$GF_RUN_ROOT/ax53-phy.boot-ready"
 [ "$(cat "$GF_DATA_ROOT/trace")" = "$(printf 'asic\nlinux')" ]
 [ "$(gf_control_autostart_read "$d/control-autostart.conf")" = managed ]
 [ "$(cat "$d/wan-led.conf")" = enabled ]
@@ -139,3 +141,20 @@ cp "$tmp/board-before" "$tmp/legacy/board.conf"
 reject gf_control_migrate_board_abi "$tmp/legacy"
 cmp -s "$tmp/board-before" "$tmp/legacy/board.conf"
 echo 'PASS: automatic control boot, durable enrollment, ABI migration, idempotence, observe freeze and explicit policy preservation'
+
+# Rebuild a prior NORMAL armed policy with synthetic prior boot ownership.
+# Missing authorization must keep the saved desired mode, never arm.
+sh "$CLI" set-disabled || :
+sed 's/^mode=.*/mode=auto/' "$d/config" > "$tmp/armed-policy"
+cp "$tmp/armed-policy" "$d/config"
+printf 'stable:NORMAL\n' > "$d/journal"
+printf '99 install primary %s %s\n' "$(gf_vid1_profile_digest "$d")" 12345678-1234-1234-1234-123456789abc > "$d/vid1.owner"
+sh "$CLI" boot-policy-stage
+cmp -s "$tmp/armed-policy" "$d/boot-desired.conf"
+grep -qx mode=observe "$d/config"
+reject sh "$CLI" boot-policy-resume
+grep -qx mode=observe "$d/config"
+cmp -s "$tmp/armed-policy" "$d/boot-desired.conf"
+sh "$CLI" set-observe
+[ ! -e "$d/boot-desired.conf" ]
+echo 'PASS: saved NORMAL auto policy retained without valid authorization and explicit cancellation'

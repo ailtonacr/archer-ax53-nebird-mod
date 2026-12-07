@@ -5,7 +5,14 @@ CLI=/usr/sbin/ax53-failover
 # rcS runs this after both S99managed-switch and S99zphyport/switch_led.
 # Never start a monitor before successful automatic control reconciliation.
 boot() {
-    "$CLI" boot-control || return 1
+    . /usr/lib/gateway-failover/process-lock.sh || return 1
+    . /usr/lib/gateway-failover/control-autostart.sh || return 1
+    desired=$("$CLI" control-boot-policy) || return 1
+    if [ "$desired" = managed ]; then
+        gf_control_boot_ready /var/run || return 1
+        "$CLI" boot-policy-resume ||
+            logger -t ax53-failover "saved policy retained; effective observation continues"
+    fi
     start
 }
 start() {

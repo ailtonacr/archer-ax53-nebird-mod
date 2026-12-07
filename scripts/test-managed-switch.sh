@@ -17,11 +17,11 @@ command -v node >/dev/null 2>&1 || fail "node is required to validate SPA module
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT INT TERM
 fake_root="$tmp/rootfs"
-mkdir -p "$fake_root/etc/rc.d" "$fake_root/etc/dropbear" "$fake_root/www/webpages/js" "$fake_root/etc/init.d" "$fake_root/etc/hotplug.d/switch" "$fake_root/etc/hotplug.d/iface" "$fake_root/lib/iptv" "$fake_root/lib/wifi" "$fake_root/sbin" "$fake_root/usr/sbin"
+mkdir -p "$fake_root/etc/rc.d" "$fake_root/etc/dropbear" "$fake_root/www/webpages/js" "$fake_root/etc/init.d" "$fake_root/etc/hotplug.d/switch" "$fake_root/etc/hotplug.d/iface" "$fake_root/lib/iptv" "$fake_root/lib/wifi" "$fake_root/lib/switch" "$fake_root/sbin" "$fake_root/usr/sbin"
 # Exact stock files are copied as inert fixtures; no vendor code is executed.
 for f in etc/inittab etc/init.d/boot etc/init.d/switch_led etc/init.d/switch etc/hotplug.d/switch/65-iptv lib/iptv/iptv_core.sh lib/iptv/iptv_arch.sh \
     etc/init.d/firewall etc/init.d/nat etc/init.d/network etc/init.d/networkx \
-    etc/init.d/dnsmasq etc/init.d/radvd etc/init.d/dhcp6s etc/init.d/qca-nss-ecm etc/init.d/shortcut-fe etc/rc.d/S90nf-shortcut etc/init.d/phyport etc/init.d/sysctl \
+    etc/init.d/dnsmasq etc/init.d/radvd etc/init.d/dhcp6s etc/init.d/qca-nss-ecm etc/init.d/shortcut-fe etc/rc.d/S90nf-shortcut etc/init.d/phyport etc/init.d/sysctl lib/switch/core_phy.sh \
     etc/hotplug.d/iface/08-switch_lut etc/hotplug.d/iface/99-set_vlanid \
     etc/hotplug.d/iface/20-firewall etc/hotplug.d/iface/20-nat \
     etc/hotplug.d/iface/01-ipv6 etc/hotplug.d/iface/03-lanv6 \
@@ -361,7 +361,10 @@ echo "OK: managed-switch CLI + stock TP-Link SPA/API contract + native route/nav
     sed -e "s|/usr/lib/gateway-failover|$GF_LIB_ROOT|g" \
         -e "s|/var/run/ax53-managed-switch.boot-ready|$ready|g" \
         -e "s|/var/run/ax53-phy.boot-ready|$run/ax53-phy.boot-ready|g" \
+        -e "s|/usr/sbin/ax53-failover|fixture_failover|g" \
+        -e "s|/tp_data/gateway-failover/vid1.owner|$data/gateway-failover/vid1.owner|g" \
         "$fake_root/etc/init.d/phyport" > "$data/phy-init"
+    fixture_failover(){ [ "$1" = boot-control ]; }
     printf 'enabled=1\n' > "$data/managed-switch/config"
     . "$data/managed-init"
     start() { return 0; }

@@ -58,13 +58,14 @@ case "${1:-}" in
         exit 0;;
 esac
 [ -x "$PLATFORM" ] || { echo "board platform not qualified" >&2; exit 1; }
-# Qualification must prove live safety, not only check a file or marker.
+# These entrypoints already run the platform's own complete preflight.
+# Do not repeat the same ASIC scan before every read-only sample.
+case "${1:-}" in
+    preflight|probe-primary|wan-indicator|commission-token) platform "$1"; exit $?;;
+esac
+# Mutating transition orchestration retains the original outer gate.
 platform preflight || exit 1
 case "${1:-}" in
-    preflight) exit 0;;
-    probe-primary) platform probe-primary;;
-    wan-indicator) platform wan-indicator;;
-    commission-token) platform commission-token;;
     takeover) gf_takeover;;
     verify-takeover) gf_verify_takeover;;
     verify-fallback-boot|rebuild-fallback-l3) platform "$1";;

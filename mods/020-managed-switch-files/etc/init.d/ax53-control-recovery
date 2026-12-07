@@ -3,6 +3,10 @@ START=20
 boot() {
     d=/tp_data/gateway-failover
     pending=/tp_data/managed-switch/transition.pending
+    /usr/sbin/ax53-failover boot-policy-stage || {
+        logger -t ax53-switch "NORMAL boot policy staging refused"
+        return 1
+    }
     if [ -f "$pending" ] && [ ! -L "$pending" ] && grep -q '^apply-boot:' "$pending"; then
         /usr/sbin/ax53-switch boot-apply-recover || {
             logger -t ax53-switch "interrupted canonical boot apply refused; evidence preserved"

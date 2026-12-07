@@ -90,7 +90,18 @@ for service, methods in native_services.items():
 # Preserve runtime PHY start/stop guards. Only rcS boot requires the
 # managed-switch completion receipt. Factory mode remains stock.
 patch("etc/init.d/phyport", [
-    ("\nstart() {\n", "\nboot() {\n"
+    ("\nstart() {\n", "\nEXTRA_COMMANDS=owned_boot\n"
+     "owned_boot() {\n"
+     "    . /usr/lib/gateway-failover/process-lock.sh || return 1\n"
+     "    . /usr/lib/gateway-failover/vendor-guard.sh || return 1\n"
+     "    gf_lock_owned_by_ancestor /var/run/ax53-network.lock || return 1\n"
+     "    [ -f /var/run/gateway-failover.arm.pending ] && [ ! -L /var/run/gateway-failover.arm.pending ] || return 1\n"
+     "    [ \"$(cat /var/run/gateway-failover.arm.pending)\" = \"$(cat /var/run/ax53-network.lock/owner)\" ] || return 1\n"
+     "    ax53_vendor_quiescent || return 1\n"
+     "    /usr/lib/gateway-failover/board-qualification preflight || return 1\n"
+     "    . /lib/switch/core.sh\n"
+     "    setup_ports\n"
+     "}\n\nboot() {\n"
      "    . /usr/lib/gateway-failover/vendor-guard.sh || return 1\n"
      "    local managed ready current\n"
      "    managed=$(ax53_vendor_managed_state) || return 1\n"
@@ -99,12 +110,27 @@ patch("etc/init.d/phyport", [
      "        ready=$(gf_boot_id_read /var/run/ax53-managed-switch.boot-ready) || return 1\n"
      "        current=$(gf_boot_id_current) || return 1\n"
      "        [ \"$ready\" = \"$current\" ] || return 1\n"
+     "        /usr/sbin/ax53-failover boot-control || return 1\n"
+     "        if [ -f /tp_data/gateway-failover/vid1.owner ]; then\n"
+     "            /usr/sbin/ax53-failover boot-phy\n"
+     "            return $?\n"
+     "        fi\n"
      "    fi\n"
      "    start || return 1\n"
      "    if [ \"$managed\" = active ]; then\n"
      "        gf_boot_id_record /var/run/ax53-phy.boot-ready || return 1\n"
      "    fi\n"
      "}\n\nstart() {\n"),
+])
+# The stock helper previously logged success even after a failed write.
+# Propagate the three mandatory PHY/CPU setup errors to the boot controller.
+patch("lib/switch/core_phy.sh", [
+    ("echo 1 > /proc/driver/rtl8367s/sgmii\n",
+     "echo 1 > /proc/driver/rtl8367s/sgmii || return 1\n"),
+    ("echo ptype set $CPU_PORTS 1 > /proc/driver/rtl8367s/port\n",
+     "echo ptype set $CPU_PORTS 1 > /proc/driver/rtl8367s/port || return 1\n"),
+    ("echo linkup 1 > /proc/driver/rtl8367s/phy\n",
+     "echo linkup 1 > /proc/driver/rtl8367s/phy || return 1\n"),
 ])
 # Exactly the stock autoload list and service helper paths observed in the
 # original ROM. Keep all other module entries, including Wi-Fi/NSS drivers.

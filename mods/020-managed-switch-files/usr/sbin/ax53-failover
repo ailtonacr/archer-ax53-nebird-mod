@@ -496,6 +496,11 @@ status_snapshot() {
         running=no
         if monitor_active "$mode" || gf_observer_pid "$RUNNER" "$mode" >/dev/null; then running=yes; fi
         printf 'running=%s\nauto_return=%s\n' "$running" "$auto_return"
+        if [ -f "$DATA/gateway-failover/boot-desired.conf" ]; then
+            printf 'desired_mode=%s\n' "$(sed -n 's/^mode=//p' "$DATA/gateway-failover/boot-desired.conf")"
+        else
+            printf 'desired_mode=%s\n' "$mode"
+        fi
         status_qualification || printf '%s\n' adapter=unqualified commissioned=no
         journal=$(gf_journal_read "$JOURNAL") || die "invalid durable journal"
         printf 'journal=%s\n' "$journal"
@@ -710,8 +715,64 @@ case "${1:-}" in
         fi
         gf_control_autostart_write "$DATA/gateway-failover/control-autostart.conf" "$2" || die "cannot persist boot policy"
         ;;
+    boot-policy-stage)
+        [ "$#" -eq 1 ] || die "unexpected boot-policy-stage arguments"
+        if [ "$DATA" = /tp_data ]; then
+            awk '$2=="/tp_data" && $3=="ubifs"{n++}END{exit !(n==1)}' /proc/mounts || die "persistent data unavailable"
+        fi
+        acquire; read_conf
+        case "$mode" in auto|lab) ;; *) exit 0;; esac
+        gf_journal_is "$JOURNAL" stable:NORMAL || die "armed non-NORMAL boot requires isolated recovery"
+        d="$DATA/gateway-failover"
+        . "$LIB/control-profile.sh"
+        . "$LIB/managed-profile.sh"
+        . "$LIB/platform-l3.sh"
+        . "$LIB/health-auth.sh"
+        . "$LIB/transaction-profile.sh"
+        . "$LIB/vid1-transition.sh"
+        gf_control_enrollment_ok "$d" || die "persisted enrollment incomplete"
+        [ "$(gf_control_autostart_read "$d/control-autostart.conf")" != manual ] || die "manual enrollment policy"
+        [ "$(gf_lock_state "$RUNNER")" = absent ] || die "monitor must not start before recovery"
+        freeze_writers diagnostic
+        gf_normal_boot_policy_stage "$d" || die "cannot safely stage NORMAL boot"
+        say "desired gateway policy preserved; restoring effective L2 first"
+        ;;
+    boot-policy-resume)
+        [ "$#" -eq 1 ] || die "unexpected boot-policy-resume arguments"
+        acquire; read_conf
+        d="$DATA/gateway-failover"
+        desired="$d/boot-desired.conf"
+        [ -e "$desired" ] || [ -L "$desired" ] || exit 0
+        . "$LIB/transaction-profile.sh"
+        gf_normal_boot_policy_valid "$desired" || die "invalid persisted desired policy"
+        gf_control_boot_ready "$RUN" || die "control/PHY boot incomplete"
+        if [ "$mode" = auto ] || [ "$mode" = lab ]; then
+            cmp -s "$CONF" "$desired" || die "desired policy mismatch"
+            freeze_writers diagnostic
+            verified_normal || die "restored NORMAL layout not qualified"
+            if [ "$mode" = auto ]; then auto_reset_allowed && auto_allowed || die "saved auto authorization invalid"; fi
+            rm "$desired" && sync || die "cannot finish restored policy"
+            exit 0
+        fi
+        gf_normal_boot_policy_matches "$d" || die "effective policy differs from saved desired policy"
+        [ "$(gf_lock_state "$RUNNER")" = absent ] || die "monitor runner already active"
+        freeze_writers diagnostic
+        verified_normal || die "restored NORMAL layout not qualified"
+        # No new grant on firmware/profile change. Leave observe active and
+        # preserve the desired mode so the operator need not re-enter it.
+        if [ "$(sed -n 's/^mode=//p' "$desired")" = auto ]; then
+            auto_reset_allowed && auto_allowed && [ "$(probe_primary)" = healthy ] ||
+                die "saved auto policy retained; live qualification or authorization missing"
+        fi
+        atomic "$CONF" "$(cat "$desired")" && sync || die "cannot restore desired policy"
+        rm "$desired" && sync || die "cannot finish desired policy"
+        say "previous NORMAL gateway policy restored"
+        ;;
     boot-control)
         [ "$#" -eq 1 ] || die "unexpected boot-control arguments"
+        if [ "$DATA" = /tp_data ]; then
+            awk '$2=="/tp_data" && $3=="ubifs"{n++}END{exit !(n==1)}' /proc/mounts || die "persistent data unavailable"
+        fi
         acquire; read_conf
         # Factory/no enrollment: no mutation or implicit key generation.
         d="$DATA/gateway-failover"
@@ -738,10 +799,7 @@ case "${1:-}" in
         else
             gf_control_enrollment_ok "$d" || die "persisted enrollment incomplete"
         fi
-        gf_control_boot_ready "$RUN" || die "baseline/PHY boot receipt missing"
-        if [ "$DATA" = /tp_data ]; then
-            awk '$2=="/tp_data" && $3=="ubifs"{n++}END{exit !(n==1)}' /proc/mounts || die "persistent data mount unavailable"
-        fi
+        gf_control_baseline_ready "$RUN" || die "baseline boot receipt missing"
         [ "$(gf_lock_state "$RUNNER")" = absent ] || die "monitor runner not stopped"
         for f in "$MONITOR_REQUEST" "$MONITOR_ACTIVE" "$d/control.pending" "$d/vid1.pending"; do
             [ ! -e "$f" ] && [ ! -L "$f" ] || die "unresolved control/monitor intent"
@@ -783,6 +841,29 @@ case "${1:-}" in
         adapter_ok || die "restored control state not qualified"
         rm -f "$d/control-boot.intent" && sync || die "cannot finish automatic control intent"
         say "persistent control enrollment restored; routing failover remains disarmed"
+        ;;
+    boot-phy)
+        [ "$#" -eq 1 ] || die "unexpected boot-phy arguments"
+        if [ "$DATA" = /tp_data ]; then
+            awk '$2=="/tp_data" && $3=="ubifs"{n++}END{exit !(n==1)}' /proc/mounts || die "persistent data unavailable"
+        fi
+        acquire; read_conf
+        gf_control_baseline_ready "$RUN" || die "baseline boot receipt missing"
+        case "$mode" in disabled|observe) ;; *) die "owned PHY boot requires separate recovery";; esac
+        gf_journal_normal_or_absent "$JOURNAL" || die "journal requires recovery"
+        d="$DATA/gateway-failover"
+        for f in "$SWITCH_PENDING" "$d/control-boot.intent" "$d/control.pending" "$d/vid1.pending"; do
+            [ ! -e "$f" ] && [ ! -L "$f" ] || die "unresolved boot transaction"
+        done
+        [ "$(gf_control_autostart_read "$d/control-autostart.conf")" = managed ] || die "managed control policy required"
+        freeze_writers diagnostic
+        adapter_ok || die "control topology not qualified before PHY"
+        [ "$(gf_lock_state "$RUNNER")" = absent ] || die "monitor must not start before PHY"
+        # The stock init command has a separate, lock-bound entrypoint for
+        # this one operation. Never bypass its ordinary runtime writer guard.
+        /etc/rc.d/S99zphyport owned_boot || die "owned PHY start failed"
+        adapter_ok || die "control topology changed during PHY activation"
+        gf_boot_id_record "$RUN/ax53-phy.boot-ready" || die "cannot publish PHY receipt"
         ;;
     install-vid1|remove-vid1|restore-vid1-normal-boot)
         [ "$#" -eq 2 ] && [ "$2" = --confirmed-local-lab ] || die "independent local lab required"
@@ -894,6 +975,7 @@ case "${1:-}" in
         rm -f "$LAB_RECEIPT" "$RECEIPT"
         gf_journal_write "$JOURNAL" stable:NORMAL || die "cannot persist journal"
         mode=lab; auto_return=0; save_policy
+        rm -f "$DATA/gateway-failover/boot-desired.conf" && sync
         say "local manual lab mode; automatic transitions disabled"
         ;;
     authorize-auto)
@@ -920,6 +1002,7 @@ case "${1:-}" in
             die "primary verification failed"
         gf_journal_write "$JOURNAL" stable:NORMAL || die "cannot persist journal"
         mode=auto; save_policy
+        rm -f "$DATA/gateway-failover/boot-desired.conf" && sync
         ;;
     set-auto-return)
         [ "$#" -eq 2 ] || die "set-auto-return 0|1"
@@ -946,6 +1029,9 @@ case "${1:-}" in
                 mode=observe;;
             set-disabled) mode=disabled;;
         esac
+        # Explicit operator choice cancels a saved desired mode BEFORE
+        # publication: a power loss must not revive an abandoned auto policy.
+        rm -f "$DATA/gateway-failover/boot-desired.conf" && sync
         # Only policy/volatile state; no L2/L3 mutation and no auto activation.
         atomic "$CONF" "$(printf 'mode=%s\ninterval=%s\nfail_samples=%s\nrecovery_samples=%s\nauto_return=%s' "$mode" "$interval" "$fail_samples" "$recovery_samples" "$auto_return")"
         sync
