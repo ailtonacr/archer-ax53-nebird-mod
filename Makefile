@@ -49,6 +49,7 @@ test-firmware:
 	sh scripts/test-fallback-reset-recovery.sh
 	sh scripts/test-offload-policy.sh
 	bash scripts/test-offload-boot.sh
+	bash scripts/test-native-l3-boot.sh
 	bash scripts/test-wan-led-bridge.sh
 	for f in mods/020-managed-switch-files/usr/lib/gateway-failover/board-qualification mods/020-managed-switch-files/usr/lib/gateway-failover/rtl-readback mods/020-managed-switch-files/usr/lib/gateway-failover/rtl-ownership mods/020-managed-switch-files/usr/lib/gateway-failover/rtl-getter-probe openwrt/gateway-failover/* scripts/test-gateway-control.sh; do sh -n "$$f" || exit 1; done
 	bash scripts/test-gateway-control.sh

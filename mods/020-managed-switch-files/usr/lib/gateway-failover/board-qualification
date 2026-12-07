@@ -18,10 +18,12 @@ DATA="${GF_DATA_ROOT:-/tp_data}/gateway-failover"
 . "$LIB/vendor-guard.sh"
 . "$LIB/offload-policy.sh"
 . "$LIB/offload-boot.sh"
+. "$LIB/native-l3-boot.sh"
 . "$LIB/wan-led-bridge.sh"
 . "$LIB/commission-profile.sh"
 KEY="$DATA/control.key"
 fail() { echo "board qualification: $*" >&2; exit 1; }
+reject() { echo "board qualification: $*" >&2; return 1; }
 gf_control_load "$DATA/board.conf" || fail "missing/invalid board.conf"
 gf_l3_load "$DATA/platform.conf" || fail "missing/invalid platform.conf"
 firmware_matches() {
@@ -68,12 +70,13 @@ control_matches() {
         END{exit !(ok&&!bad)}'
 }
 offload_off() {
-    local modules
-    modules=$(cat /proc/modules) || return 1
-    if printf '%s\n' "$modules" | grep -Ei '^(ecm|ecm_ovs|qca_nss_ecm|qca_nss_mscs|shortcut_fe|shortcut_fe_cm|shortcut_fe_ipv6|shortcut_fe_drv|fast_classifier|sfe|nf_sc|qca_nss_ppe|ppe_drv)([[:space:]]|$)' >/dev/null; then return 1; fi
+    local modules mod active
+    modules=$(cat /proc/modules) || { reject "cannot read /proc/modules"; return 1; }
+    active=$(printf '%s\n' "$modules" | awk 'tolower($1) ~ /^(ecm|ecm_ovs|qca_nss_ecm|qca_nss_mscs|shortcut_fe|shortcut_fe_cm|shortcut_fe_ipv6|shortcut_fe_drv|fast_classifier|sfe|nf_sc|qca_nss_ppe|ppe_drv)$/ {print $1; exit}')
+    [ -z "$active" ] || { reject "offload active in /proc/modules: $active"; return 1; }
     # A built-in driver may not appear in /proc/modules.
     for mod in ecm ecm_ovs qca_nss_ecm qca_nss_mscs shortcut_fe shortcut_fe_cm shortcut_fe_ipv6 shortcut_fe_drv fast_classifier sfe nf_sc qca_nss_ppe ppe_drv; do
-        [ ! -d "/sys/module/$mod" ] || return 1
+        [ ! -d "/sys/module/$mod" ] || { reject "offload module present: /sys/module/$mod"; return 1; }
     done
 }
 prepare_ecm() {
@@ -113,21 +116,25 @@ prepare_ecm() {
     offload_off
 }
 native_off() {
-    local f name pid addresses
-    [ "$(cat /proc/sys/net/ipv6/conf/all/forwarding)" = 0 ] || return 1
+    local f name pid addresses fwd6
+    fwd6=$(cat /proc/sys/net/ipv6/conf/all/forwarding 2>/dev/null) || { reject "cannot read ipv6 forwarding"; return 1; }
+    [ "$fwd6" = 0 ] || { reject "ipv6 all.forwarding=$fwd6 (expected 0)"; return 1; }
     for f in /proc/[0-9]*/comm; do
         [ -r "$f" ] || continue
         name=$(cat "$f" 2>/dev/null) || continue
+        pid=${f#/proc/}; pid=${pid%/comm}
         case "$name" in
             dnsmasq)
-                pid=${f#/proc/};pid=${pid%/comm}
-                [ "$(gf_l3_dns_pid 2>/dev/null)" = "$pid" ] || return 1;;
-            odhcpd|udhcpd|dhcpd|dhcp6s|radvd|dnsproxy) return 1;;
+                [ "$(gf_l3_dns_pid 2>/dev/null || :)" = "$pid" ] ||
+                    { reject "unauthorized dnsmasq process running (pid=$pid)"; return 1; };;
+            odhcpd|udhcpd|dhcpd|dhcp6s|radvd|dnsproxy)
+                { reject "native L3 daemon running: $name (pid=$pid)"; return 1; };;
         esac
     done
     offload_off || return 1
-    addresses=$(ip -4 addr show dev "$GF_WAN") || return 1
-    printf '%s\n' "$addresses" | awk -v allowed="$GF_WAN_IP/$GF_WAN_PREFIX" '$1=="inet" && $2!=allowed {bad=1} END{exit bad}'
+    addresses=$(ip -4 addr show dev "$GF_WAN") || { reject "cannot inspect IPv4 addresses on $GF_WAN"; return 1; }
+    printf '%s\n' "$addresses" | awk -v allowed="$GF_WAN_IP/$GF_WAN_PREFIX" '$1=="inet" && $2!=allowed {bad=1} END{exit bad}' ||
+        { reject "unexpected IPv4 address on $GF_WAN"; return 1; }
 }
 owned_rules() {
     local rules route filter nat entry rule source
@@ -200,30 +207,37 @@ health() {
 }
 preflight() {
     local cmd
-    [ ! -e "$DATA/vid1.pending" ] && [ ! -L "$DATA/vid1.pending" ] || return 1
-    gf_vid1_owner_current "$DATA/vid1.owner" "$GF_CONTROL_VID" "$(gf_vid1_profile_digest "$DATA")" || return 1
-    [ "$(id -u)" = 0 ] || return 1
-    firmware_matches && gf_managed_profile_matches "${GF_DATA_ROOT:-/tp_data}/managed-switch/config" || return 1
-    for cmd in ip iptables sysctl sha256sum awk ls timeout wget tr flock mktemp wc cat; do command -v "$cmd" >/dev/null || return 1; done
-    command -v hexdump >/dev/null || command -v od >/dev/null || return 1
-    gf_health_nonce >/dev/null || return 1
-    command -v arping >/dev/null || return 1
-    control_profile_matches || return 1
-    gf_health_key_ok "$KEY" && gf_hmac_selftest && control_matches && native_off || return 1
+    [ ! -e "$DATA/vid1.pending" ] && [ ! -L "$DATA/vid1.pending" ] || { reject "vid1.pending present"; return 1; }
+    gf_vid1_owner_current "$DATA/vid1.owner" "$GF_CONTROL_VID" "$(gf_vid1_profile_digest "$DATA")" || { reject "vid1.owner missing or stale for current boot/profile"; return 1; }
+    [ "$(id -u)" = 0 ] || { reject "root UID required"; return 1; }
+    firmware_matches || { reject "firmware soft-version/hash mismatch"; return 1; }
+    gf_managed_profile_matches "${GF_DATA_ROOT:-/tp_data}/managed-switch/config" || { reject "managed-switch profile inactive or unsupported"; return 1; }
+    for cmd in ip iptables sysctl sha256sum awk ls timeout wget tr flock mktemp wc cat; do
+        command -v "$cmd" >/dev/null || { reject "missing required runtime tool: $cmd"; return 1; }
+    done
+    command -v hexdump >/dev/null || command -v od >/dev/null || { reject "missing hexdump/od nonce tool"; return 1; }
+    gf_health_nonce >/dev/null || { reject "health nonce generation failed"; return 1; }
+    command -v arping >/dev/null || { reject "missing required runtime tool: arping"; return 1; }
+    control_profile_matches || { reject "control.profile missing or differs from board.conf"; return 1; }
+    gf_health_key_ok "$KEY" || { reject "control.key missing or invalid"; return 1; }
+    gf_hmac_selftest || { reject "HMAC selftest failed"; return 1; }
+    control_matches || { reject "control link/firewall/route verification failed"; return 1; }
+    native_off || return 1
     # A partial probe lifecycle is allowed only during durable transition
     # recovery. Stable primary/fallback must have their exact route state.
-    gf_journal_read "$DATA/journal" >/dev/null || return 1
+    gf_journal_read "$DATA/journal" >/dev/null || { reject "invalid failover journal"; return 1; }
     if gf_journal_pending "$DATA/journal"; then
         gf_probe_partial_owned &&
-            layout_matches primary fenced fallback wan-test wan-fenced lan-fenced wan-test-pvid
-        return $?
+            layout_matches primary fenced fallback wan-test wan-fenced lan-fenced wan-test-pvid ||
+            { reject "pending journal with unrecognized probe or layout"; return 1; }
+        return 0
     fi
     local state
-    state=$(layout_state) || return 1
+    state=$(layout_state) || { reject "authoritative ASIC layout readback failed"; return 1; }
     case "$state" in
-        primary) gf_probe_verify;;
-        fallback) gf_probe_available;;
-        *) return 1;;
+        primary) gf_probe_verify || { reject "primary layout without valid control probe route"; return 1; };;
+        fallback) gf_probe_available || { reject "fallback layout with unexpected control probe route"; return 1; };;
+        *) { reject "unexpected ASIC layout state for preflight: $state"; return 1; };;
     esac
 }
 control_profile_matches() {
@@ -325,80 +339,94 @@ fallback_reset_gate() {
 # Pre-control maintenance gate. Does not imply any layout is qualified;
 # the platform must obtain fresh exact ASIC readback separately.
 vid1_maintenance_gate() {
-    local run="${GF_RUN_ROOT:-/var/run}" mode freeze
-    gf_lock_owned_by_ancestor "$run/ax53-network.lock" || return 1
-    [ -f "$run/gateway-failover.arm.pending" ] && [ ! -L "$run/gateway-failover.arm.pending" ] || return 1
-    freeze=$(cat "$run/gateway-failover.arm.pending") || return 1
-    [ "$freeze" = "$(cat "$run/ax53-network.lock/owner")" ] || return 1
-    [ "$(control_intent)" = none ] || return 1
-    [ "$(gf_lock_state "$run/gateway-failover.runner")" = absent ] || return 1
+    local run="${GF_RUN_ROOT:-/var/run}" mode freeze intent
+    gf_lock_owned_by_ancestor "$run/ax53-network.lock" || { reject "ax53-network.lock not held by ancestor"; return 1; }
+    [ -f "$run/gateway-failover.arm.pending" ] && [ ! -L "$run/gateway-failover.arm.pending" ] || { reject "gateway-failover.arm.pending freeze missing"; return 1; }
+    freeze=$(cat "$run/gateway-failover.arm.pending") || { reject "cannot read freeze marker"; return 1; }
+    [ "$freeze" = "$(cat "$run/ax53-network.lock/owner")" ] || { reject "freeze owner mismatch with network lock"; return 1; }
+    intent=$(control_intent) || { reject "invalid control.pending"; return 1; }
+    [ "$intent" = none ] || { reject "control transaction pending ($intent)"; return 1; }
+    [ "$(gf_lock_state "$run/gateway-failover.runner")" = absent ] || { reject "monitor runner active or stale"; return 1; }
     local pending
     for pending in "$run/gateway-failover.monitor-request" "$run/gateway-failover.monitor-active" "$DATA/../managed-switch/transition.pending"; do
-        [ ! -e "$pending" ] && [ ! -L "$pending" ] || return 1
+        [ ! -e "$pending" ] && [ ! -L "$pending" ] || { reject "pending state marker present: ${pending##*/}"; return 1; }
     done
-    [ -f "$DATA/config" ] && [ ! -L "$DATA/config" ] || return 1
-    mode=$(sed -n 's/^mode=//p' "$DATA/config") || return 1
+    [ -f "$DATA/config" ] && [ ! -L "$DATA/config" ] || { reject "missing gateway-failover/config"; return 1; }
+    mode=$(sed -n 's/^mode=//p' "$DATA/config") || { reject "cannot read mode from config"; return 1; }
     case "$1" in
         install|remove)
-            case "$mode" in disabled|observe) ;; *) return 1;; esac
-            gf_journal_normal_or_absent "$DATA/journal" &&
-                [ ! -e "$DATA/control.profile" ] && [ ! -L "$DATA/control.profile" ] || return 1;;
+            case "$mode" in disabled|observe) ;; *) { reject "disarm failover mode (got $mode) before VID1 $1"; return 1; };; esac
+            gf_journal_normal_or_absent "$DATA/journal" || { reject "failover journal not normal/absent"; return 1; }
+            [ ! -e "$DATA/control.profile" ] && [ ! -L "$DATA/control.profile" ] || { reject "remove control.profile before VID1 $1"; return 1; };;
         restore-normal)
-            case "$mode" in disabled|observe|lab|auto) ;; *) return 1;; esac
+            case "$mode" in disabled|observe|lab|auto) ;; *) { reject "invalid failover mode: $mode"; return 1; };; esac
             case "$mode" in
                 disabled|observe)
-                    gf_journal_normal_or_absent "$DATA/journal" || return 1
+                    gf_journal_normal_or_absent "$DATA/journal" || { reject "failover journal not normal/absent"; return 1; }
                     if [ -e "$DATA/control.profile" ] || [ -L "$DATA/control.profile" ]; then
-                        control_profile_matches || return 1
+                        control_profile_matches || { reject "control.profile mismatch with board.conf"; return 1; }
                     fi;;
                 lab|auto)
-                    gf_journal_is "$DATA/journal" stable:NORMAL && control_profile_matches || return 1;;
+                    gf_journal_is "$DATA/journal" stable:NORMAL || { reject "stable:NORMAL journal required"; return 1; }
+                    control_profile_matches || { reject "control.profile mismatch with board.conf"; return 1; };;
             esac;;
         restore-fallback)
-            fallback_reset_gate &&
-                gf_journal_is "$DATA/journal" pending:takeover || return 1;;
-        *) return 1;;
+            fallback_reset_gate || { reject "fallback_reset_gate failed"; return 1; }
+            gf_journal_is "$DATA/journal" pending:takeover || { reject "pending:takeover journal required"; return 1; };;
+        *) { reject "unknown vid1 maintenance operation: $1"; return 1; };;
     esac
-    firmware_matches && gf_managed_profile_matches "$DATA/../managed-switch/config" &&
-        control_linux_absent && gf_l3_off && native_off && ax53_vendor_quiescent
+    firmware_matches || { reject "firmware soft-version/hash mismatch"; return 1; }
+    gf_managed_profile_matches "$DATA/../managed-switch/config" || { reject "managed-switch profile inactive or unsupported"; return 1; }
+    control_linux_absent || { reject "Linux control resources already present or unclean"; return 1; }
+    gf_l3_off || { reject "fallback L3 resources or ip_forward still active"; return 1; }
+    native_off || return 1
+    ax53_vendor_quiescent || { reject "active stock writer lease detected"; return 1; }
 }
 control_maintenance_gate() {
     local run="${GF_RUN_ROOT:-/var/run}" mode intent freeze pending
-    [ ! -e "$DATA/vid1.pending" ] && [ ! -L "$DATA/vid1.pending" ] || return 1
-    gf_lock_owned_by_ancestor "$run/ax53-network.lock" || return 1
-    [ -f "$run/gateway-failover.arm.pending" ] && [ ! -L "$run/gateway-failover.arm.pending" ] || return 1
-    freeze=$(cat "$run/gateway-failover.arm.pending") || return 1
-    [ "$freeze" = "$(cat "$run/ax53-network.lock/owner")" ] || return 1
-    [ "$(gf_lock_state "$run/gateway-failover.runner")" = absent ] || return 1
+    [ ! -e "$DATA/vid1.pending" ] && [ ! -L "$DATA/vid1.pending" ] || { reject "vid1.pending present"; return 1; }
+    gf_lock_owned_by_ancestor "$run/ax53-network.lock" || { reject "ax53-network.lock not held by ancestor"; return 1; }
+    [ -f "$run/gateway-failover.arm.pending" ] && [ ! -L "$run/gateway-failover.arm.pending" ] || { reject "gateway-failover.arm.pending freeze missing"; return 1; }
+    freeze=$(cat "$run/gateway-failover.arm.pending") || { reject "cannot read freeze marker"; return 1; }
+    [ "$freeze" = "$(cat "$run/ax53-network.lock/owner")" ] || { reject "freeze owner mismatch with network lock"; return 1; }
+    [ "$(gf_lock_state "$run/gateway-failover.runner")" = absent ] || { reject "monitor runner active or stale"; return 1; }
     for pending in "$run/gateway-failover.monitor-request" "$run/gateway-failover.monitor-active"; do
-        [ ! -e "$pending" ] && [ ! -L "$pending" ] || return 1
+        [ ! -e "$pending" ] && [ ! -L "$pending" ] || { reject "pending monitor marker present: ${pending##*/}"; return 1; }
     done
-    [ -f "$DATA/config" ] && [ ! -L "$DATA/config" ] || return 1
-    mode=$(sed -n 's/^mode=//p' "$DATA/config") || return 1
-    intent=$(control_intent) || return 1
-    gf_vid1_owner_matches "$DATA/vid1.owner" "$GF_CONTROL_VID" "$(gf_vid1_profile_digest "$DATA")" || return 1
+    [ -f "$DATA/config" ] && [ ! -L "$DATA/config" ] || { reject "missing gateway-failover/config"; return 1; }
+    mode=$(sed -n 's/^mode=//p' "$DATA/config") || { reject "cannot read mode from config"; return 1; }
+    intent=$(control_intent) || { reject "invalid control.pending"; return 1; }
+    gf_vid1_owner_matches "$DATA/vid1.owner" "$GF_CONTROL_VID" "$(gf_vid1_profile_digest "$DATA")" || { reject "vid1.owner missing or profile mismatch"; return 1; }
     case "$1" in
         boot|boot-cleanup)
-            case "$mode" in disabled|observe|lab|auto) ;; *) return 1;; esac
-            control_profile_matches && control_boot_layout >/dev/null || return 1
-            if [ "$1" = boot ]; then [ "$intent" = none ] && control_linux_absent || return 1
-            else [ "$intent" = boot ] || return 1; fi;;
-        install|remove|recover)
-            case "$mode" in disabled|observe) ;; *) return 1;; esac
-            gf_journal_normal_or_absent "$DATA/journal" || return 1
-            if [ "$1" = recover ]; then
-                control_profile_matches || return 1
-                case "$intent" in install|remove) ;; none) control_linux_absent || return 1;; *) return 1;; esac
+            case "$mode" in disabled|observe|lab|auto) ;; *) { reject "invalid failover mode: $mode"; return 1; };; esac
+            control_profile_matches || { reject "control.profile mismatch with board.conf"; return 1; }
+            control_boot_layout >/dev/null || { reject "boot layout does not match journal/transaction"; return 1; }
+            if [ "$1" = boot ]; then
+                [ "$intent" = none ] || { reject "control.pending present ($intent)"; return 1; }
+                control_linux_absent || { reject "Linux control resources already present"; return 1; }
             else
-                [ "$intent" = none ] || return 1
+                [ "$intent" = boot ] || { reject "control.pending=boot required for boot-cleanup"; return 1; }
+            fi;;
+        install|remove|recover)
+            case "$mode" in disabled|observe) ;; *) { reject "disarm failover mode (got $mode) before control $1"; return 1; };; esac
+            gf_journal_normal_or_absent "$DATA/journal" || { reject "failover journal not normal/absent"; return 1; }
+            if [ "$1" = recover ]; then
+                control_profile_matches || { reject "control.profile mismatch with board.conf"; return 1; }
+                case "$intent" in install|remove) ;; none) control_linux_absent || { reject "control Linux resources present with no pending intent"; return 1; };; *) { reject "invalid control intent: $intent"; return 1; };; esac
+            else
+                [ "$intent" = none ] || { reject "control transaction pending ($intent)"; return 1; }
             fi
-            gf_vid1_owner_current "$DATA/vid1.owner" "$GF_CONTROL_VID" "$(gf_vid1_profile_digest "$DATA")" || return 1
-            if [ "$1" = install ]; then layout_matches primary || return 1
-            else layout_matches primary unarmed || return 1; fi;;
-        *) return 1;;
+            gf_vid1_owner_current "$DATA/vid1.owner" "$GF_CONTROL_VID" "$(gf_vid1_profile_digest "$DATA")" || { reject "vid1.owner belongs to another boot"; return 1; }
+            if [ "$1" = install ]; then layout_matches primary || { reject "ASIC layout must be primary for control install"; return 1; }
+            else layout_matches primary unarmed || { reject "ASIC layout must be primary or unarmed for control $1"; return 1; }; fi;;
+        *) { reject "unknown control maintenance operation: $1"; return 1; };;
     esac
-    firmware_matches && gf_managed_profile_matches "$DATA/../managed-switch/config" &&
-        gf_l3_off && native_off && ax53_vendor_quiescent
+    firmware_matches || { reject "firmware soft-version/hash mismatch"; return 1; }
+    gf_managed_profile_matches "$DATA/../managed-switch/config" || { reject "managed-switch profile inactive or unsupported"; return 1; }
+    gf_l3_off || { reject "fallback L3 resources or ip_forward still active"; return 1; }
+    native_off || return 1
+    ax53_vendor_quiescent || { reject "active stock writer lease detected"; return 1; }
 }
 control_begin() {
     # Durable profile ownership and intent before the first Linux mutation.
@@ -591,10 +619,13 @@ case "${1:-}" in
     commission-token)
         gf_commission_digest "$DATA" "$LIB" "";;
     diagnostics)
+        printf 'offload_boot=%s\n' "$(gf_offload_boot_read "$DATA/offload-boot.conf" 2>/dev/null || echo invalid)"
+        printf 'native_l3_boot=%s\n' "$(gf_native_l3_boot_read "$DATA/native-l3-boot.conf" 2>/dev/null || echo invalid)"
         if [ -e "$DATA/control.pending" ]; then echo control_transaction=pending; fi
         if m=$(layout_state); then printf 'layout=%s\n' "$m"; fi
         if offload_off; then echo offload=off; else echo offload=active-or-unverified; fi
         if native_off; then echo native_services=off; else echo native_services=unverified; fi
+        if gf_l3_off; then echo l3_fallback=off; else echo l3_fallback=active-or-unverified; fi
         if control_matches; then echo control=present; else echo control=unverified; fi;;
     *) exit 2;;
 esac

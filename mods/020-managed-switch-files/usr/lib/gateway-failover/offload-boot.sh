@@ -18,7 +18,8 @@ gf_offload_stock_allowed() {
 }
 gf_offload_boot_write() (
     umask 077
-    local file="$1" mode="$2" current tmp
+    local file="$1" mode="$2" current
+    tmp=""
     current=$(gf_offload_boot_read "$file") || return 1
     case "$mode" in
         stock)
@@ -27,10 +28,12 @@ gf_offload_boot_write() (
         software-only)
             if [ "$current" != software-only ]; then
                 tmp=$(mktemp "$file.tmp.XXXXXX") || return 1
-                trap 'rm -f "$tmp"' EXIT
+                trap 'rm -f "${tmp:-}"' EXIT
                 trap 'exit 1' HUP INT TERM
                 printf '%s\n' mode=software-only > "$tmp" &&
                     sync && mv "$tmp" "$file" && sync || return 1
+                tmp=""
+                trap - EXIT HUP INT TERM
             fi
             ;;
         *) return 1;;

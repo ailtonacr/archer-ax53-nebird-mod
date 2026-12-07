@@ -76,7 +76,8 @@ gf_vid1_intent_read() {
 }
 gf_vid1_intent_record() (
     umask 077
-    local file="$1" v="$2" direction="$3" state="$4" digest="$5" boot="$6" old step next tmp
+    local file="$1" v="$2" direction="$3" state="$4" digest="$5" boot="$6" old step next
+    tmp=""
     gf_vid1_context_valid "$v" "$direction" "$state" "$digest" "$boot" || return 1
     old=$(gf_vid1_intent_read "$file") || return 1
     if [ "$old" = none ]; then
@@ -92,11 +93,14 @@ gf_vid1_intent_record() (
         fi
     fi
     tmp=$(mktemp "$file.tmp.XXXXXX") || return 1
-    trap 'rm -f "$tmp"' EXIT
+    trap 'rm -f "${tmp:-}"' EXIT
     trap 'exit 1' HUP INT TERM
     printf '%s %s %s %s %s\n' "$v" "$direction" "$state" "$digest" "$boot" > "$tmp" &&
-        sync && mv "$tmp" "$file" && sync &&
+        sync && mv "$tmp" "$file" && sync && {
+        tmp=""
+        trap - EXIT HUP INT TERM
         [ "$(gf_vid1_intent_read "$file")" = "$v $direction $state $digest $boot" ]
+    }
 )
 # Explicit cross-boot resume for a reset-recovery transaction only. Caller
 # must hold the ownership gate and have freshly classified the complete
@@ -105,7 +109,8 @@ gf_vid1_intent_record() (
 gf_vid1_intent_rebind_boot() (
     umask 077
     local file="$1" v="$2" direction="$3" observed="$4" digest="$5" boot="$6"
-    local old step next oldboot tmp
+    local old step next oldboot
+    tmp=""
     gf_vid1_context_valid "$v" "$direction" "$observed" "$digest" "$boot" || return 1
     [ "$direction" = install ] || return 1
     old=$(gf_vid1_intent_read "$file") || return 1
@@ -121,11 +126,14 @@ gf_vid1_intent_rebind_boot() (
         [ "$next" = "$observed" ] || return 1
     fi
     tmp=$(mktemp "$file.tmp.XXXXXX") || return 1
-    trap 'rm -f "$tmp"' EXIT
+    trap 'rm -f "${tmp:-}"' EXIT
     trap 'exit 1' HUP INT TERM
     printf '%s %s %s %s %s\n' "$v" "$direction" "$observed" "$digest" "$boot" > "$tmp" &&
-        sync && mv "$tmp" "$file" && sync &&
+        sync && mv "$tmp" "$file" && sync && {
+        tmp=""
+        trap - EXIT HUP INT TERM
         [ "$(gf_vid1_intent_read "$file")" = "$v $direction $observed $digest $boot" ]
+    }
 )
 gf_vid1_intent_finish() {
     local file="$1" v="$2" direction="$3" state="$4" digest="$5" boot="$6"
@@ -178,18 +186,22 @@ gf_vid1_release_owner() {
 # not a claim about current ASIC mode.
 gf_vid1_rebind_owner() (
     umask 077
-    local pending="$1" owner="$2" v="$3" digest="$4" boot="$5" old tmp
+    local pending="$1" owner="$2" v="$3" digest="$4" boot="$5" old
+    tmp=""
     [ "$(gf_vid1_intent_read "$pending")" = none ] || return 1
     gf_vid1_context_valid "$v" install primary "$digest" "$boot" &&
         gf_vid1_owner_matches "$owner" "$v" "$digest" || return 1
     old=$(gf_vid1_intent_read "$owner") || return 1
     [ "$old" != "$v install primary $digest $boot" ] || return 1
     tmp=$(mktemp "$owner.tmp.XXXXXX") || return 1
-    trap 'rm -f "$tmp"' EXIT
+    trap 'rm -f "${tmp:-}"' EXIT
     trap 'exit 1' HUP INT TERM
     printf '%s %s %s %s %s\n' "$v" install primary "$digest" "$boot" > "$tmp" &&
-        sync && mv "$tmp" "$owner" && sync &&
+        sync && mv "$tmp" "$owner" && sync && {
+        tmp=""
+        trap - EXIT HUP INT TERM
         [ "$(gf_vid1_intent_read "$owner")" = "$v install primary $digest $boot" ]
+    }
 )
 gf_vid1_profile_digest() {
     local board managed hash

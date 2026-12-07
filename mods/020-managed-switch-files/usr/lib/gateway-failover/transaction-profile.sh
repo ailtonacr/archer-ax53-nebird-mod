@@ -81,7 +81,8 @@ gf_txn_sweep_orphans() {
 gf_transaction_snapshot() (
     set -eu
     umask 077
-    local d="$1" f stage digest seal
+    local d="$1" f digest seal
+    stage=""
     gf_journal_is "$d/journal" pending:takeover || return 1
     for f in profile board managed boot seal; do
         gf_txn_destination "$d/transaction.$f" || return 1
@@ -95,7 +96,7 @@ gf_transaction_snapshot() (
     fi
     gf_txn_sweep_orphans "$d" || return 1
     stage=$(mktemp -d "$d/transaction.tmp.XXXXXX") || return 1
-    trap 'rm -f "$stage/transaction.profile" "$stage/transaction.board" "$stage/transaction.managed" "$stage/transaction.seal"; rmdir "$stage"' EXIT
+    trap 'if [ -n "${stage:-}" ]; then rm -f "$stage/transaction.profile" "$stage/transaction.board" "$stage/transaction.managed" "$stage/transaction.seal"; rmdir "$stage"; fi' EXIT
     trap 'exit 1' HUP INT TERM
     for f in "$d/platform.conf" "$d/board.conf" "$d/../managed-switch/config"; do
         gf_txn_regular "$f" || return 1
@@ -120,7 +121,8 @@ gf_transaction_snapshot() (
 )
 gf_transaction_step_record() (
     umask 077
-    local d="$1" step="$2" journal file tmp
+    local d="$1" step="$2" journal file
+    tmp=""
     journal=$(gf_journal_read "$d/journal") || return 1
     case "$journal" in pending:takeover|pending:return) ;; *) return 1;; esac
     case "$step" in ''|*[!a-z0-9-]*) return 1;; esac
@@ -129,9 +131,12 @@ gf_transaction_step_record() (
     gf_txn_destination "$file" || return 1
     gf_txn_sweep_orphans "$d" || return 1
     tmp=$(mktemp "$file.tmp.XXXXXX") || return 1
-    trap 'rm -f "$tmp"' EXIT
+    trap 'rm -f "${tmp:-}"' EXIT
     trap 'exit 1' HUP INT TERM
     printf '%s %s\n' "$journal" "$step" > "$tmp" &&
-        sync && mv "$tmp" "$file" && sync &&
+        sync && mv "$tmp" "$file" && sync && {
+        tmp=""
+        trap - EXIT HUP INT TERM
         [ "$(cat "$file")" = "$journal $step" ]
+    }
 )

@@ -4,7 +4,7 @@
 gf_commission_paths() {
     local data="$1" lib="$2" root="$3" name
     printf '%s\n' "$data/board.conf" "$data/platform.conf" "$data/../managed-switch/config"
-    for name in board-adapter qualified-platform board-qualification rtl-readback rtl-ownership rtl-readback.awk rtl-getter-probe rtl-full-diagnostic rtl-vlan-batch.awk rtl-snapshot.awk rtl-getter.awk rtl-log-delta.awk control-profile.sh control-contract.sh health-auth.sh core.sh layout.sh rtl8367s.sh vid1-transition.sh transition.sh vendor-guard.sh platform-l3.sh primary-probe.sh process-lock.sh transaction-profile.sh offload-policy.sh offload-boot.sh wan-led-bridge.sh led-shim/ledcli managed-profile.sh commission-profile.sh; do
+    for name in board-adapter qualified-platform board-qualification rtl-readback rtl-ownership rtl-readback.awk rtl-getter-probe rtl-full-diagnostic rtl-vlan-batch.awk rtl-snapshot.awk rtl-getter.awk rtl-log-delta.awk control-profile.sh control-contract.sh health-auth.sh core.sh layout.sh rtl8367s.sh vid1-transition.sh transition.sh vendor-guard.sh platform-l3.sh primary-probe.sh process-lock.sh transaction-profile.sh offload-policy.sh offload-boot.sh native-l3-boot.sh wan-led-bridge.sh led-shim/ledcli managed-profile.sh commission-profile.sh; do
         printf '%s\n' "$lib/$name"
     done
     for name in etc/partition_config/soft-version etc/managed-switch-build \
@@ -13,11 +13,11 @@ gf_commission_paths() {
         usr/bin/timeout usr/share/licenses/ax53-timeout/receipt.json \
         usr/share/licenses/ax53-timeout/COPYING \
         lib/modules/4.4.60/qca-ssdk.ko bin/busybox usr/bin/flock \
-        usr/sbin/ip usr/sbin/dnsmasq usr/sbin/xtables-multi \
+        usr/sbin/ip usr/sbin/dnsmasq usr/sbin/xtables-multi usr/sbin/monit \
         etc/init.d/gateway-failover etc/init.d/managed-switch etc/inittab \
         etc/init.d/switch etc/init.d/firewall etc/init.d/nat etc/init.d/network \
         etc/init.d/networkx etc/init.d/dnsmasq etc/init.d/radvd etc/init.d/dhcp6s etc/init.d/phyport \
-        etc/init.d/boot etc/init.d/switch_led usr/bin/switch_led usr/bin/ledcli etc/config/ledctrl lib/functions/service.sh etc/modules.d/53-shortcut-fe etc/init.d/qca-nss-ecm etc/init.d/shortcut-fe etc/rc.d/S90nf-shortcut lib/iptv/iptv_core.sh lib/iptv/iptv_arch.sh lib/wifi/tplink.sh lib/wifi/qcawificfg80211.sh \
+        etc/init.d/sysctl etc/init.d/boot etc/init.d/switch_led usr/bin/switch_led usr/bin/ledcli etc/config/ledctrl lib/functions/service.sh etc/modules.d/53-shortcut-fe etc/init.d/qca-nss-ecm etc/init.d/shortcut-fe etc/rc.d/S90nf-shortcut lib/iptv/iptv_core.sh lib/iptv/iptv_arch.sh lib/wifi/tplink.sh lib/wifi/qcawificfg80211.sh \
         sbin/giga_lite sbin/jumbo_frame sbin/switch_link_up sbin/switch_link_down sbin/portset \
         usr/sbin/port_flow_control \
         etc/hotplug.d/switch/65-iptv etc/hotplug.d/switch/99-managed-switch \
@@ -29,12 +29,13 @@ gf_commission_paths() {
 }
 gf_commission_digest() (
     set -o pipefail || return 1
-    local list digest policy led_policy
+    local list digest policy native_l3_policy led_policy
     policy=$(gf_offload_boot_read "$1/offload-boot.conf") || return 1
+    native_l3_policy=$(gf_native_l3_boot_read "$1/native-l3-boot.conf") || return 1
     led_policy=$(gf_led_bridge_policy "$1/wan-led.conf") || return 1
     list=$(gf_commission_paths "$1" "$2" "$3") || return 1
     digest=$(
-        { printf '%s\n' AX53-COMMISSION-V5 "offload_boot=$policy" "wan_led=$led_policy" &&
+        { printf '%s\n' AX53-COMMISSION-V6 "offload_boot=$policy" "native_l3_boot=$native_l3_policy" "wan_led=$led_policy" &&
             printf '%s\n' "$list" | while IFS= read -r path; do
                 [ -f "$path" ] && [ ! -L "$path" ] && [ -s "$path" ] || exit 1
                 sha256sum "$path" || exit 1
@@ -58,14 +59,18 @@ gf_commission_receipt_read() {
 }
 gf_commission_receipt_write() (
     umask 077
-    local file="$1" token="$2" tmp
+    local file="$1" token="$2"
+    tmp=""
     case "$token" in ''|*[!0-9a-f]*) return 1;; esac
     [ "${#token}" -eq 64 ] || return 1
     [ ! -L "$file" ] && { [ ! -e "$file" ] || [ -f "$file" ]; } || return 1
     tmp=$(mktemp "$file.tmp.XXXXXX") || return 1
-    trap 'rm -f "$tmp"' EXIT
+    trap 'rm -f "${tmp:-}"' EXIT
     trap 'exit 1' HUP INT TERM
     printf '%s\n' "$token" > "$tmp" &&
-        sync && mv "$tmp" "$file" && sync &&
+        sync && mv "$tmp" "$file" && sync && {
+        tmp=""
+        trap - EXIT HUP INT TERM
         [ "$(gf_commission_receipt_read "$file")" = "$token" ]
+    }
 )

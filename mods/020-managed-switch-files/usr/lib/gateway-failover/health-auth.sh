@@ -82,13 +82,14 @@ gf_health_reply() (
     printf '%s\n' "$3"
 )
 gf_health_fetch() (
-    local nonce mac body tmp size canonical context="$3"
+    local nonce mac body size canonical context="$3"
+    tmp=""
     gf_hex_valid "$context" 64 || return 1
     nonce=$(gf_health_nonce) || return 1
     mac=$(gf_hmac "$1" "GF2 request $nonce $context") || return 1
     umask 077
     tmp=$(mktemp -d) || return 1
-    trap 'rm -f "$tmp/response"; rmdir "$tmp"' EXIT
+    trap 'if [ -n "${tmp:-}" ]; then rm -f "$tmp/response"; rmdir "$tmp"; fi' EXIT
     trap 'exit 1' HUP INT TERM
     # Stock wget 1.19.4 has no -T. The qualified external timeout is
     # mandatory. Foreground keeps wget in the outer adapter's process

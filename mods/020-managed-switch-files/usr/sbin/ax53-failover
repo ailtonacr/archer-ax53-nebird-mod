@@ -19,6 +19,7 @@ ADAPTER="$LIB/board-adapter"
 . "$LIB/process-lock.sh"
 . "$LIB/commission-profile.sh"
 . "$LIB/offload-boot.sh"
+. "$LIB/native-l3-boot.sh"
 . "$LIB/wan-led-bridge.sh"
 MAINTENANCE="$RUN/ax53-lock-recovery.lock"
 RUNNER="$RUN/gateway-failover.runner"
@@ -553,6 +554,39 @@ case "${1:-}" in
         sync && gf_offload_boot_write "$DATA/gateway-failover/offload-boot.conf" "$2" || die "cannot save boot policy"
         say "policy saved; effect requires planned cold boot; no service restarted"
         ;;
+    native-l3-boot-policy)
+        acquire
+        gf_native_l3_boot_read "$DATA/gateway-failover/native-l3-boot.conf" || die "invalid native L3 boot policy"
+        ;;
+    set-native-l3-boot-policy)
+        [ "$#" -eq 3 ] && [ "$3" = --confirmed-local-lab ] || die "local recovery access required"
+        case "$2" in stock|l2-only) ;; *) die "invalid native L3 boot policy";; esac
+        acquire; read_conf
+        [ "$mode" = disabled ] || die "disable monitoring and gateway ownership first"
+        gf_journal_normal_or_absent "$JOURNAL" || die "gateway journal pending or invalid"
+        [ "$(gf_lock_state "$RUNNER")" = absent ] || die "monitor runner not stopped"
+        for pending_file in "$SWITCH_PENDING" "$DATA/gateway-failover/control.pending" "$ARM" "$MONITOR_REQUEST" "$MONITOR_ACTIVE"; do
+            [ ! -e "$pending_file" ] && [ ! -L "$pending_file" ] || die "network operation pending"
+        done
+        if [ "$DATA" = /tp_data ]; then
+            awk '$2=="/tp_data" && $3=="ubifs"{n++}END{exit !(n==1)}' /proc/mounts || die "persistent data mount unavailable"
+        fi
+        if [ "$2" = l2-only ]; then
+            . "$LIB/managed-profile.sh"
+            [ ! -L "$DATA/managed-switch/config" ] &&
+                gf_managed_profile_matches "$DATA/managed-switch/config" || die "managed switch profile required"
+        else
+            [ ! -e "$DATA/gateway-failover/vid1.owner" ] && [ ! -L "$DATA/gateway-failover/vid1.owner" ] ||
+                die "remove owned ASIC layout before restoring stock L3"
+            [ ! -e "$DATA/gateway-failover/control.profile" ] &&
+                [ ! -L "$DATA/gateway-failover/control.profile" ] || die "remove isolated control before restoring stock L3"
+        fi
+        gf_native_l3_boot_read "$DATA/gateway-failover/native-l3-boot.conf" >/dev/null || die "invalid existing native L3 boot policy"
+        rm -f "$LAB_RECEIPT" "$RECEIPT" "$STATE" || die "cannot invalidate prior qualification"
+        sync && gf_native_l3_boot_write "$DATA/gateway-failover/native-l3-boot.conf" "$2" || die "cannot save native L3 boot policy"
+        gf_native_l3_apply_runtime "$2" || die "policy saved, but runtime L3 transition failed"
+        say "native L3 policy saved and applied: $2"
+        ;;
     network-profile)
         acquire
         load_network_validators
@@ -1025,5 +1059,5 @@ case "${1:-}" in
         load_state; reconcile
         ;;
     runner-policy) acquire; read_conf; printf '%s %s\n' "$mode" "$interval" ;;
-    *) die "usage: ax53-failover wan-led-policy|set-wan-led-policy stock|managed --confirmed-local-lab|wan-led-refresh|offload-boot-policy|set-offload-boot-policy stock|software-only --confirmed-local-lab|network-profile|set-network-profile REVISION_OR_NONE WAN_IP PREFIX UPSTREAM PRIMARY_WAN_OR_NONE PRIMARY_START PRIMARY_END FALLBACK_START FALLBACK_END DNS1 DNS2 ALIAS_OR_NONE|init|status|tick|run|run-auto|install-vid1 --confirmed-local-lab|remove-vid1 --confirmed-local-lab|restore-vid1-normal-boot --confirmed-local-lab|prepare-control-linux --confirmed-local-lab|remove-control-linux --confirmed-local-lab|recover-control-linux --confirmed-local-lab|restore-control-boot --confirmed-local-lab|cleanup-control-boot --confirmed-local-lab|restore-fallback-boot --confirmed-local-lab|prepare-ecm --confirmed-local-lab|wan-indicator|wan-led-plan|set-lab --confirmed-local-lab|authorize-auto --validated-local-lab|set-auto|set-auto-return 0|1|manual-takeover --confirmed-local-lab|manual-return|set-observe|set-disabled|reconcile-normal|reconcile-fallback|recover-isolated|recover-primary|diagnose-rtl --confirmed-local-lab ABI CONTROL_VID|diagnose-full-layout --confirmed-local-lab SECONDS|diagnose-vid1-state --confirmed-local-lab SECONDS CONTROL_VID|diagnostics|lock-status|recover-locks --confirmed-quiescent" ;;
+    *) die "usage: ax53-failover wan-led-policy|set-wan-led-policy stock|managed --confirmed-local-lab|wan-led-refresh|offload-boot-policy|set-offload-boot-policy stock|software-only --confirmed-local-lab|native-l3-boot-policy|set-native-l3-boot-policy stock|l2-only --confirmed-local-lab|network-profile|set-network-profile REVISION_OR_NONE WAN_IP PREFIX UPSTREAM PRIMARY_WAN_OR_NONE PRIMARY_START PRIMARY_END FALLBACK_START FALLBACK_END DNS1 DNS2 ALIAS_OR_NONE|init|status|tick|run|run-auto|install-vid1 --confirmed-local-lab|remove-vid1 --confirmed-local-lab|restore-vid1-normal-boot --confirmed-local-lab|prepare-control-linux --confirmed-local-lab|remove-control-linux --confirmed-local-lab|recover-control-linux --confirmed-local-lab|restore-control-boot --confirmed-local-lab|cleanup-control-boot --confirmed-local-lab|restore-fallback-boot --confirmed-local-lab|prepare-ecm --confirmed-local-lab|wan-indicator|wan-led-plan|set-lab --confirmed-local-lab|authorize-auto --validated-local-lab|set-auto|set-auto-return 0|1|manual-takeover --confirmed-local-lab|manual-return|set-observe|set-disabled|reconcile-normal|reconcile-fallback|recover-isolated|recover-primary|diagnose-rtl --confirmed-local-lab ABI CONTROL_VID|diagnose-full-layout --confirmed-local-lab SECONDS|diagnose-vid1-state --confirmed-local-lab SECONDS CONTROL_VID|diagnostics|lock-status|recover-locks --confirmed-quiescent" ;;
 esac

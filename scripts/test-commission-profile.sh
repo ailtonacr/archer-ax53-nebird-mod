@@ -4,6 +4,7 @@ set -eu
 ROOT=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
 . "$ROOT/mods/020-managed-switch-files/usr/lib/gateway-failover/commission-profile.sh"
 . "$ROOT/mods/020-managed-switch-files/usr/lib/gateway-failover/offload-boot.sh"
+. "$ROOT/mods/020-managed-switch-files/usr/lib/gateway-failover/native-l3-boot.sh"
 . "$ROOT/mods/020-managed-switch-files/usr/lib/gateway-failover/wan-led-bridge.sh"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
@@ -25,6 +26,10 @@ gf_offload_boot_write "$data/offload-boot.conf" software-only
 [ "$(gf_commission_digest "$data" "$lib" "$stock")" != "$token" ]
 gf_offload_boot_write "$data/offload-boot.conf" stock
 [ "$(gf_commission_digest "$data" "$lib" "$stock")" = "$token" ]
+gf_native_l3_boot_write "$data/native-l3-boot.conf" l2-only
+[ "$(gf_commission_digest "$data" "$lib" "$stock")" != "$token" ]
+gf_native_l3_boot_write "$data/native-l3-boot.conf" stock
+[ "$(gf_commission_digest "$data" "$lib" "$stock")" = "$token" ]
 printf 'enabled\n' > "$data/wan-led.conf"
 [ "$(gf_commission_digest "$data" "$lib" "$stock")" != "$token" ]
 rm "$data/wan-led.conf"
@@ -36,6 +41,7 @@ for path in "$lib/rtl-ownership" "$lib/offload-policy.sh" "$lib/transaction-prof
     "$stock/usr/sbin/port_flow_control" \
     "$stock/usr/bin/timeout" "$stock/etc/hotplug.d/iface/99-set_vlanid" \
     "$stock/etc/rc.d/S90nf-shortcut" \
+    "$stock/usr/sbin/monit" "$stock/etc/init.d/sysctl" \
     "$stock/usr/share/licenses/ax53-timeout/receipt.json"; do
     cp "$path" "$tmp/saved"
     printf 'changed\n' >> "$path"

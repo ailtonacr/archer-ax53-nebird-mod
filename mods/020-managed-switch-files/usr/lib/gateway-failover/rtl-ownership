@@ -29,6 +29,7 @@ NET_LOCK="$RUN/ax53-network.lock"
 . "$LIB/vid1-transition.sh"
 
 fail() { echo "rtl-ownership: $*" >&2; exit 1; }
+reject() { echo "rtl-ownership: $*" >&2; return 1; }
 
 valid_vid() {
     case "$1" in ''|0*|*[!0-9]*) return 1;; esac
@@ -72,30 +73,30 @@ mode_read() {
 
 context_valid() {
     local control="$1" mode journal freeze=absent owner
-    gf_lock_owned_by_ancestor "$NET_LOCK" || return 1
-    [ -f "$NATIVE_LOCK" ] && [ ! -L "$NATIVE_LOCK" ] || return 1
-    gf_control_load "$DATA/board.conf" || return 1
-    [ "$GF_CONTROL_VID" = "$control" ] || return 1
-    gf_managed_profile_matches "${GF_DATA_ROOT:-/tp_data}/managed-switch/config" || return 1
-    mode=$(mode_read) || return 1
-    journal=$(gf_journal_read "$DATA/journal") || return 1
+    gf_lock_owned_by_ancestor "$NET_LOCK" || { reject "ax53-network.lock not held by ancestor"; return 1; }
+    [ -f "$NATIVE_LOCK" ] && [ ! -L "$NATIVE_LOCK" ] || { reject "native switch-set.lock missing"; return 1; }
+    gf_control_load "$DATA/board.conf" || { reject "invalid board.conf"; return 1; }
+    [ "$GF_CONTROL_VID" = "$control" ] || { reject "control VID mismatch ($GF_CONTROL_VID != $control)"; return 1; }
+    gf_managed_profile_matches "${GF_DATA_ROOT:-/tp_data}/managed-switch/config" || { reject "managed-switch profile inactive or unsupported"; return 1; }
+    mode=$(mode_read) || { reject "invalid gateway-failover/config"; return 1; }
+    journal=$(gf_journal_read "$DATA/journal") || { reject "invalid failover journal"; return 1; }
     if [ -e "$ARM" ] || [ -L "$ARM" ]; then
-        freeze_valid || return 1
-        freeze=$(cat "$ARM") || return 1
+        freeze_valid || { reject "invalid or stale arm.pending freeze"; return 1; }
+        freeze=$(cat "$ARM") || { reject "cannot read arm.pending"; return 1; }
     fi
     case "$mode:$journal" in
         lab:stable:NORMAL|lab:stable:FAILOVER|lab:pending:takeover|lab:pending:return|\
         auto:stable:NORMAL|auto:stable:FAILOVER|auto:pending:takeover|auto:pending:return)
             ;;
         disabled:none|disabled:stable:NORMAL|observe:none|observe:stable:NORMAL)
-            freeze_valid || return 1;;
-        *) return 1;;
+            freeze_valid || { reject "maintenance freeze required for $mode:$journal"; return 1; };;
+        *) { reject "unsupported mode/journal state: $mode:$journal"; return 1; };;
     esac
     # Every known synchronous guarded writer owns a live PID/start lease.
     # The frozen maintenance path or owned lab/auto policy prevents new ones.
-    ax53_vendor_quiescent || return 1
+    ax53_vendor_quiescent || { reject "active stock writer lease present"; return 1; }
     if [ "${2:-}" = capture ]; then
-        owner=$(cat "$NET_LOCK/owner") || return 1
+        owner=$(cat "$NET_LOCK/owner") || { reject "cannot read network lock owner"; return 1; }
         printf '%s\n%s\n%s\n%s\n' "$mode" "$journal" "$owner" "$freeze"
     fi
 }
@@ -103,33 +104,33 @@ context_valid() {
 run_scoped_read() {
     local control="$1" collector="$2" before_boot after_boot before_profile after_profile before_context after_context rc
     shift 2
-    valid_vid "$control" || return 1
-    [ "$collector" = "$COLLECTOR" ] || return 1
-    [ "$#" -eq 7 ] || return 1
+    valid_vid "$control" || { reject "invalid control VID"; return 1; }
+    [ "$collector" = "$COLLECTOR" ] || { reject "unexpected collector path"; return 1; }
+    [ "$#" -eq 7 ] || { reject "unexpected collector argument count"; return 1; }
     [ "$1" = --scoped-observation ] &&
         [ "$2" = "$VLAN_PARSER" ] &&
         [ "$3" = --operational-layout ] &&
         [ "$4" = "$PORT_PARSER" ] &&
         [ "$5" = "$SNAPSHOT_PARSER" ] &&
-        [ "$6" = 7 ] && [ "$7" = "$control" ] || return 1
+        [ "$6" = 7 ] && [ "$7" = "$control" ] || { reject "unexpected collector arguments"; return 1; }
     [ -x "$COLLECTOR" ] && [ -f "$VLAN_PARSER" ] &&
-        [ -f "$SNAPSHOT_PARSER" ] || return 1
+        [ -f "$SNAPSHOT_PARSER" ] || { reject "collector scripts missing"; return 1; }
 
     before_context=$(context_valid "$control" capture) || return 1
-    before_boot=$(gf_boot_id_current) || return 1
-    before_profile=$(profile_fingerprint) || return 1
-    tmp=$(mktemp /tmp/ax53-rtl-owned.XXXXXX) || return 1
-    trap 'rm -f "$tmp"' EXIT
+    before_boot=$(gf_boot_id_current) || { reject "boot_id unavailable"; return 1; }
+    before_profile=$(profile_fingerprint) || { reject "profile fingerprint unavailable"; return 1; }
+    tmp=$(mktemp /tmp/ax53-rtl-owned.XXXXXX) || { reject "cannot create temp capture file"; return 1; }
+    trap 'rm -f "${tmp:-}"' EXIT
     trap 'exit 1' HUP INT TERM
     rc=0
     "$collector" "$@" > "$tmp" || rc=$?
-    [ "$rc" -eq 0 ] || return "$rc"
+    [ "$rc" -eq 0 ] || { reject "scoped collector exited with rc=$rc"; return 1; }
     after_context=$(context_valid "$control" capture) || return 1
-    after_boot=$(gf_boot_id_current) || return 1
-    after_profile=$(profile_fingerprint) || return 1
-    [ "$before_boot" = "$after_boot" ] &&
-        [ "$before_profile" = "$after_profile" ] &&
-        [ "$before_context" = "$after_context" ] || return 1
+    after_boot=$(gf_boot_id_current) || { reject "boot_id unavailable after read"; return 1; }
+    after_profile=$(profile_fingerprint) || { reject "profile fingerprint unavailable after read"; return 1; }
+    [ "$before_boot" = "$after_boot" ] || { reject "boot_id changed during capture"; return 1; }
+    [ "$before_profile" = "$after_profile" ] || { reject "profile changed during capture"; return 1; }
+    [ "$before_context" = "$after_context" ] || { reject "ownership context drifted during capture"; return 1; }
     cat "$tmp"
 }
 
@@ -181,7 +182,7 @@ case "${1:-}" in
         before_boot=$(gf_boot_id_current) || fail "boot identity unavailable"
         before_profile=$(profile_fingerprint) || fail "profile fingerprint unavailable"
         tmp=$(mktemp /tmp/ax53-rtl-audit.XXXXXX) || fail "cannot stage audit"
-        trap 'rm -f "$tmp"' EXIT
+        trap 'rm -f "${tmp:-}"' EXIT
         trap 'exit 1' HUP INT TERM
         "$COLLECTOR" --confirmed-local-lab "$VLAN_PARSER" --full-layout \
             "$PORT_PARSER" "$SNAPSHOT_PARSER" 300 > "$tmp" ||

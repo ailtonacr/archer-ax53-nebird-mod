@@ -67,14 +67,22 @@ native_services = {
 offload_source = '. /usr/lib/gateway-failover/offload-boot.sh'
 offload_gate = offload_source + ' && gf_offload_stock_allowed'
 offload_start_guard = 'if ! { ' + offload_gate + '; }; then return 0; fi # AX53_OFFLOAD_BOOT_POLICY'
+native_l3_marker = "# AX53_NATIVE_L3_BOOT_POLICY"
+native_l3_source = '. /usr/lib/gateway-failover/native-l3-boot.sh'
+native_l3_gate = native_l3_source + ' && gf_native_l3_stock_allowed'
+native_l3_start_guard = 'if ! { ' + native_l3_gate + '; }; then return 0; fi ' + native_l3_marker
 for service, methods in native_services.items():
     service_guard = vlan_guard if service == "phyport" else guard
-    patch("etc/init.d/" + service, [
-        ("\n" + name + "() {\n", "\n" + name + "() {\n    " + marker + "\n    " +
-         (offload_start_guard + "\n    " if name == "start" and service in ("qca-nss-ecm", "shortcut-fe") else "") +
-         source + "\n    " + service_guard + "\n")
-        for name in methods
-    ])
+    edits = []
+    for name in methods:
+        extra = ""
+        if name == "start" and service in ("qca-nss-ecm", "shortcut-fe"):
+            extra = offload_start_guard + "\n    "
+        elif name in ("start", "restart") and service in ("dnsmasq", "radvd", "dhcp6s"):
+            extra = native_l3_start_guard + "\n    "
+        edits.append(("\n" + name + "() {\n", "\n" + name + "() {\n    " + marker + "\n    " +
+                      extra + source + "\n    " + service_guard + "\n"))
+    patch("etc/init.d/" + service, edits)
 # Exactly the stock autoload list and service helper paths observed in the
 # original ROM. Keep all other module entries, including Wi-Fi/NSS drivers.
 boot_load = 'load_modules "$(ls /etc/modules.d/* | grep -v -e 33-qca-wifi-* -e button-poll)"'
@@ -92,12 +100,21 @@ for service, helpers in (("qca-nss-ecm", ("load_sfe", "load_ecm")), ("shortcut-f
 patch("etc/rc.d/S90nf-shortcut", [
     ("\nstart() {\n", "\nstart() {\n\t" + marker + "\n\t" + offload_start_guard + "\n\t" + source + "\n\t" + guard + "\n"),
 ])
+patch("usr/sbin/monit", [
+    ("\tlocal pid_file=$3\n",
+     "\tlocal pid_file=$3\n\tcase \"$proc_name:$init_file\" in dnsmasq:*|*:dnsmasq|radvd:*|*:radvd|dhcp6s:*|*:dhcp6s)\n\t\tif ! { " + native_l3_gate + "; }; then return 0; fi " + native_l3_marker + "\n\t\t;;\n\tesac\n"),
+])
+patch("etc/init.d/sysctl", [
+    ("\t\tdone\n}",
+     "\t\tdone\n\tif ! { " + native_l3_gate + "; }; then " + native_l3_marker + "\n\t\tprintf '0\\n' > /proc/sys/net/ipv4/ip_forward\n\t\tprintf '0\\n' > /proc/sys/net/ipv6/conf/all/forwarding\n\t\tprintf '0\\n' > /proc/sys/net/ipv6/conf/default/forwarding\n\tfi\n}"),
+])
 iface_guard = 'ax53_vendor_allowed || { logger -t ax53-switch "vendor L3 callback blocked"; exit 1; }'
 for hook in ("20-firewall", "20-nat", "01-ipv6", "03-lanv6", "08-switch_lut", "99-set_vlanid"):
     path = "etc/hotplug.d/iface/" + hook
     # A Wi-Fi VLAN reconfiguration may also change the physical table.
     selected_guard = iface_guard.replace("ax53_vendor_allowed", "ax53_vendor_vlan_allowed") if hook == "99-set_vlanid" else iface_guard
-    patch(path, [("#!/bin/sh\n", "#!/bin/sh\n" + marker + "\n" + source + "\n" + selected_guard + "\n")])
+    ipv6_l3_guard = ('if ! { ' + native_l3_gate + '; }; then exit 0; fi ' + native_l3_marker + '\n') if hook in ("01-ipv6", "03-lanv6") else ''
+    patch(path, [("#!/bin/sh\n", "#!/bin/sh\n" + marker + "\n" + source + "\n" + selected_guard + "\n" + ipv6_l3_guard)])
 # Preserve factory asynchronous behavior; in a managed profile retain the
 # lease for the synchronous wifi command. Its internal descendants still
 # require separate qualification.

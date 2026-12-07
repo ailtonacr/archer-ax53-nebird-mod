@@ -34,15 +34,19 @@ gf_led_observation() {
 }
 gf_led_publish() (
     umask 077
-    local f="$1" boot="$2" phase="$3" stamp="$4" color="$5" tmp
+    local f="$1" boot="$2" phase="$3" stamp="$4" color="$5"
+    tmp=""
     [ ! -L "$f" ] && { [ ! -e "$f" ] || [ -f "$f" ]; } || return 1
     case "$phase:$color" in stable:NORMAL:green|stable:NORMAL:orange|stable:FAILOVER:green|stable:FAILOVER:orange) ;; *) return 1;; esac
     tmp=$(mktemp "$f.tmp.XXXXXX") || return 1
-    trap 'rm -f "$tmp"' EXIT
+    trap 'rm -f "${tmp:-}"' EXIT
     trap 'exit 1' HUP INT TERM
     printf '%s %s %s %s\n' "$boot" "$phase" "$stamp" "$color" > "$tmp" &&
         gf_led_observation "$tmp" "$phase" "$boot" "$stamp" >/dev/null &&
-        mv "$tmp" "$f"
+        mv "$tmp" "$f" && {
+        tmp=""
+        trap - EXIT HUP INT TERM
+    }
 )
 gf_led_render() {
     # Turn off the opposite color first. If that fails, do not turn on
