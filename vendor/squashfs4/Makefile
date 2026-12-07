@@ -29,7 +29,7 @@ patch: extract
 build: patch
 	@echo "Compiling squashfs4 tools..."
 	$(MAKE) -C $(TOOLS_DIR) \
-		CC="$(CC)" \
+		CC="$(CC) -fcommon -include sys/sysmacros.h" \
 		XZ_SUPPORT=1 \
 		LZMA_XZ_SUPPORT=1 \
 		XATTR_SUPPORT= \
