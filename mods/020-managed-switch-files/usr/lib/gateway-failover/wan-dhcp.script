@@ -71,6 +71,10 @@ up_now=$(awk 'NR==1&&$1~/^[0-9]+([.][0-9]+)?$/{sub(/[.].*/,"",$1);print $1;exit}
 # publish/consume seq N+1 before a delayed callback publishes seq N.
 exec 8<>"$seq_lock"
 flock -x 8 || exit 1
+# The client may have been terminated while this callback waited on the
+# queue lock. Revalidate before assigning a sequence or publishing anything.
+[ "$(gf_l3_wan_dhcp_identity 2>/dev/null || :)" = "$active_id" ] || exit 0
+[ "$(gf_identity "$client_pid" 2>/dev/null || :)" = "$active_id" ] || exit 0
 [ ! -L "$seq_file" ] && { [ ! -e "$seq_file" ] || [ -f "$seq_file" ]; } || exit 1
 cur=0
 if [ -f "$seq_file" ]; then
@@ -106,6 +110,6 @@ exec 8>&-
 # Trigger serialized processing if the controller lock is free; if the
 # controller is currently inside a transition/claim, it drains the queue itself.
 if [ -x "$CLI" ]; then
-    "$CLI" process-dhcp-events >/dev/null 2>&1 || :
+    "$CLI" process-dhcp-events supervised >/dev/null 2>&1 || :
 fi
 exit 0
