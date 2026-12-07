@@ -104,7 +104,7 @@ bounded_adapter() {
     timeout -k 2 "$limit" "$ADAPTER" "$@"
 }
 adapter_ok() {
-    [ -x "$ADAPTER" ] && bounded_adapter 10 preflight >/dev/null 2>&1
+    [ -x "$ADAPTER" ] && bounded_adapter 15 preflight >/dev/null 2>&1
 }
 commission_token() {
     local token
@@ -205,7 +205,7 @@ load_state() {
 }
 probe_primary() {
     if adapter_ok; then
-        result=$(bounded_adapter 10 probe-primary 2>/dev/null) || result=unknown
+        result=$(bounded_adapter 20 probe-primary 2>/dev/null) || result=unknown
         case "$result" in healthy|ready|down|unknown|upstream-down) echo "$result";; *) echo unknown;; esac
     else
         # ICMP alone is not a qualified health check. No takeover on this.
@@ -275,7 +275,7 @@ reconcile() {
         adapter_ok || die "board qualification invalid"
         # Verify layout, NOT reachability of the failed gateway. Adapter
         # verification must be defined to succeed for a fenced/down primary.
-        bounded_adapter 15 "$verify" || block "physical layout not reconciled"
+        bounded_adapter 25 "$verify" || block "physical layout not reconciled"
     elif [ "$physical" = FAILOVER ]; then
         die "fallback journal requires qualified auto reconciliation"
     fi
@@ -297,7 +297,7 @@ publish_supervised_led_sample() {
     case "$journal" in
         none|stable:NORMAL)
             if [ "$mode" = observe ] && [ "$interval" -ge 5 ] && case "$1" in healthy|down|upstream-down) false;; *) true;; esac; then
-                color=$(timeout -k 1 4 "$ADAPTER" wan-indicator 2>/dev/null) || return 0
+                color=$(timeout -k 1 10 "$ADAPTER" wan-indicator 2>/dev/null) || return 0
                 stamp=$(monotonic_now) || return 1
             else
                 color=$(fo_wan_indicator primary "$1") || return 0
@@ -305,9 +305,10 @@ publish_supervised_led_sample() {
             fi;;
         stable:FAILOVER)
             # At shorter intervals, the optional probe could consume an
-            # entire cycle. Leave LED health unknown rather than delay it.
+            # entire cycle. Budget 10s to cover measured 2.2s ASIC readbacks
+            # plus bounded WAN pings without blocking the control loop.
             [ "$mode" = auto ] && [ "$interval" -ge 5 ] || return 0
-            color=$(timeout -k 1 2 "$ADAPTER" wan-indicator 2>/dev/null) || return 0
+            color=$(timeout -k 1 10 "$ADAPTER" wan-indicator 2>/dev/null) || return 0
             stamp=$(monotonic_now) || return 1;;
         *) return 0;;
     esac
@@ -440,6 +441,16 @@ supervise() {
         # a pending journal after a kill. Observe is non-mutating.
         if [ "$selected" != "$requested" ]; then
             rm -f "$MONITOR_ACTIVE"
+            if [ "$requested" = auto ] && "$0" boot-fallback-pending >/dev/null 2>&1; then
+                rc=0
+                "$0" boot-fallback-l3 || rc=$?
+                if [ "$rc" -eq 75 ]; then
+                    sleep 10; continue
+                elif [ "$rc" -ne 0 ]; then
+                    logger -t ax53-failover "supervised fallback boot L3 blocked (rc=$rc)" 2>/dev/null || :
+                    sleep 15; continue
+                fi
+            fi
             if [ "$requested" = auto ] && ! "$0" boot-check; then
                 sleep 15; continue
             fi
@@ -461,27 +472,34 @@ supervise() {
     done
 }
 status_qualification() (
+    identity=""
     case "$mode" in
         disabled|observe)
             if [ -f "$DATA/gateway-failover/vid1.owner" ]; then
                 if [ -e "$ARM" ] || [ -L "$ARM" ]; then
                     printf '%s\n' adapter=unqualified commissioned=no; return 0
                 fi
-                local identity
                 identity=$(gf_identity "$$") || return 1
                 if ! (set -C; printf '%s\n' "$identity" > "$ARM"); then
                     printf '%s\n' adapter=unqualified commissioned=no; return 0
                 fi
-                trap 'if [ -f "$ARM" ] && [ ! -L "$ARM" ] && [ "$(cat "$ARM")" = "$identity" ]; then rm -f "$ARM"; fi' EXIT
+                trap 'if [ -n "${identity:-}" ] && [ -f "$ARM" ] && [ ! -L "$ARM" ] && [ "$(cat "$ARM")" = "$identity" ]; then rm -f "$ARM"; fi' EXIT
                 trap 'exit 1' HUP INT TERM
                 . "$LIB/vendor-guard.sh"
                 if ! ax53_vendor_quiescent; then
-                    printf '%s\n' adapter=unqualified commissioned=no; return 0
+                    printf '%s\n' adapter=unqualified commissioned=no
+                    rm -f "$ARM"; identity=""; trap - EXIT HUP INT TERM
+                    return 0
                 fi
             fi;;
     esac
     if adapter_ok; then echo adapter=qualified; else echo adapter=unqualified; fi
     if auto_allowed; then echo commissioned=yes; else echo commissioned=no; fi
+    if [ -n "${identity:-}" ] && [ -f "$ARM" ] && [ ! -L "$ARM" ] && [ "$(cat "$ARM")" = "$identity" ]; then
+        rm -f "$ARM"
+    fi
+    identity=""
+    trap - EXIT HUP INT TERM
 )
 
 status_snapshot() {
@@ -722,7 +740,6 @@ case "${1:-}" in
         fi
         acquire; read_conf
         case "$mode" in auto|lab) ;; *) exit 0;; esac
-        gf_journal_is "$JOURNAL" stable:NORMAL || die "armed non-NORMAL boot requires isolated recovery"
         d="$DATA/gateway-failover"
         . "$LIB/control-profile.sh"
         . "$LIB/managed-profile.sh"
@@ -733,9 +750,116 @@ case "${1:-}" in
         gf_control_enrollment_ok "$d" || die "persisted enrollment incomplete"
         [ "$(gf_control_autostart_read "$d/control-autostart.conf")" != manual ] || die "manual enrollment policy"
         [ "$(gf_lock_state "$RUNNER")" = absent ] || die "monitor must not start before recovery"
+        journal=$(gf_journal_read "$JOURNAL") || die "invalid durable journal"
+        case "$journal" in
+            stable:NORMAL)
+                freeze_writers diagnostic
+                gf_normal_boot_policy_stage "$d" || die "cannot safely stage NORMAL boot"
+                say "desired gateway policy preserved; restoring effective L2 first"
+                ;;
+            stable:FAILOVER|pending:takeover|pending:return)
+                gf_transaction_matches "$d" && gf_boot_id_changed "$d/transaction.boot" ||
+                    die "armed non-NORMAL boot lacks verified prior-boot transaction"
+                say "armed fallback/interrupted boot deferred to pre-PHY fenced recovery"
+                ;;
+            *) die "armed non-NORMAL boot requires isolated recovery";;
+        esac
+        ;;
+    boot-fallback-fence)
+        [ "$#" -eq 1 ] || die "unexpected boot-fallback-fence arguments"
+        if [ "$DATA" = /tp_data ]; then
+            awk '$2=="/tp_data" && $3=="ubifs"{n++}END{exit !(n==1)}' /proc/mounts || die "persistent data unavailable"
+        fi
+        acquire; read_conf
+        case "$mode" in lab|auto) ;; *) die "owned policy required for fallback boot fence";; esac
+        d="$DATA/gateway-failover"
+        [ "$(gf_control_autostart_read "$d/control-autostart.conf")" != manual ] || die "manual control boot policy"
+        [ ! -e "$SWITCH_PENDING" ] && [ ! -L "$SWITCH_PENDING" ] || die "managed switch transition pending"
+        [ "$(gf_lock_state "$RUNNER")" = absent ] || die "monitor runner active before fallback fence"
+        for pending_file in "$MONITOR_REQUEST" "$MONITOR_ACTIVE"; do
+            [ ! -e "$pending_file" ] && [ ! -L "$pending_file" ] || die "monitor active before fallback fence"
+        done
+        journal=$(gf_journal_read "$JOURNAL") || die "invalid durable journal"
+        case "$journal" in stable:FAILOVER|pending:takeover|pending:return) ;; *) die "fallback or interrupted journal required";; esac
+        . "$LIB/control-profile.sh"
+        . "$LIB/managed-profile.sh"
+        . "$LIB/platform-l3.sh"
+        . "$LIB/health-auth.sh"
+        . "$LIB/transaction-profile.sh"
+        . "$LIB/vid1-transition.sh"
+        gf_control_enrollment_ok "$d" || die "persisted enrollment incomplete"
+        gf_transaction_matches "$d" && gf_boot_id_changed "$d/transaction.boot" ||
+            die "sealed prior-boot transaction required for automatic fallback recovery"
+        if [ "$mode" = auto ]; then auto_reset_allowed || die "commissioning invalid for automatic fallback recovery"; fi
         freeze_writers diagnostic
-        gf_normal_boot_policy_stage "$d" || die "cannot safely stage NORMAL boot"
-        say "desired gateway policy preserved; restoring effective L2 first"
+        gf_native_switch_lock_init "$RUN/switch-set.lock" || die "native lock unavailable"
+        if [ "$mode" = auto ]; then auto_reset_allowed || die "commissioning changed during writer freeze"; fi
+        if adapter_ok && gf_vid1_owner_current "$d/vid1.owner" "$GF_CONTROL_VID" "$(gf_vid1_profile_digest "$d")" && bounded_adapter 20 verify-fenced; then
+            if ! gf_journal_is "$JOURNAL" pending:takeover; then
+                gf_journal_write "$JOURNAL" pending:takeover && sync || die "cannot persist fallback boot intent"
+            fi
+        else
+            bounded_adapter 360 rebuild-fallback-reset-prephy ||
+                die "pre-PHY fallback fence failed; physical ports blocked"
+            if ! adapter_ok; then
+                bounded_adapter 90 cleanup-control-boot >/dev/null 2>&1 || :
+                bounded_adapter 90 restore-control-boot ||
+                    die "fallback L2 fenced but isolated control boot restore failed"
+            fi
+            adapter_ok || die "pre-PHY fallback control topology not qualified"
+        fi
+        say "pre-PHY fallback fencing and VLAN99 control verified; OpenWrt isolated"
+        ;;
+    boot-fallback-pending)
+        [ "$#" -eq 1 ] || die "unexpected boot-fallback-pending arguments"
+        acquire; read_conf
+        [ "$mode" = auto ] || exit 1
+        d="$DATA/gateway-failover"
+        . "$LIB/transaction-profile.sh"
+        gf_control_boot_ready "$RUN" &&
+            gf_journal_is "$JOURNAL" pending:takeover &&
+            gf_transaction_matches "$d" &&
+            gf_boot_id_changed "$d/transaction.boot"
+        ;;
+    boot-fallback-l3)
+        [ "$#" -eq 1 ] || die "unexpected boot-fallback-l3 arguments"
+        acquire; read_conf
+        case "$mode" in lab|auto) ;; *) die "owned policy required";; esac
+        d="$DATA/gateway-failover"
+        . "$LIB/platform-l3.sh"
+        . "$LIB/transaction-profile.sh"
+        gf_control_boot_ready "$RUN" || die "control/PHY boot incomplete"
+        [ ! -e "$SWITCH_PENDING" ] && [ ! -L "$SWITCH_PENDING" ] || die "managed switch transition pending"
+        if gf_journal_is "$JOURNAL" stable:FAILOVER && ! gf_boot_id_changed "$d/transaction.boot"; then
+            bounded_adapter 20 verify-takeover || die "fallback already marked stable but not verified"
+            exit 0
+        fi
+        gf_journal_is "$JOURNAL" pending:takeover || die "pending:takeover journal required"
+        gf_transaction_matches "$d" && gf_boot_id_changed "$d/transaction.boot" ||
+            die "sealed prior-boot transaction required"
+        if [ "$mode" = auto ]; then auto_reset_allowed && auto_allowed || die "commissioning invalid"; fi
+        adapter_ok || die "fallback control topology not qualified"
+        gf_fallback_dhcp_wait_ready "$CLOCK" || exit 75
+        bounded_adapter 180 rebuild-fallback-l3 && bounded_adapter 25 verify-takeover ||
+            die "automatic fallback L3 rebuild failed; pending journal retained"
+        gf_journal_write "$JOURNAL" stable:FAILOVER && sync || die "cannot persist verified fallback"
+        policy="$mode:$interval:$fail_samples:$recovery_samples:$auto_return"
+        phase=FAILOVER; reset_samples; save_state
+        say "automatic fallback L3 and DHCP restored; monitoring ready"
+        ;;
+    request-fallback-boot-monitor)
+        [ "$#" -eq 1 ] || die "unexpected request-fallback-boot-monitor arguments"
+        acquire; read_conf
+        [ "$mode" = auto ] || die "auto mode required"
+        d="$DATA/gateway-failover"
+        . "$LIB/transaction-profile.sh"
+        gf_control_boot_ready "$RUN" || die "control/PHY boot incomplete"
+        [ "$(gf_lock_state "$RUNNER")" = absent ] || die "legacy runner active or stale"
+        gf_journal_is "$JOURNAL" pending:takeover &&
+            gf_transaction_matches "$d" &&
+            gf_boot_id_changed "$d/transaction.boot" || die "no verified fallback boot recovery pending"
+        auto_reset_allowed && auto_allowed && adapter_ok || die "fallback boot monitor not qualified"
+        atomic "$MONITOR_REQUEST" auto
         ;;
     boot-policy-resume)
         [ "$#" -eq 1 ] || die "unexpected boot-policy-resume arguments"
@@ -778,6 +902,26 @@ case "${1:-}" in
         d="$DATA/gateway-failover"
         desired=$(gf_control_autostart_read "$d/control-autostart.conf") || die "invalid control boot policy"
         [ "$desired" != manual ] || exit 0
+        if [ "$mode" = auto ] || [ "$mode" = lab ]; then
+            journal=$(gf_journal_read "$JOURNAL") || die "invalid durable journal"
+            case "$journal" in
+                pending:takeover|stable:FAILOVER)
+                    gf_control_baseline_ready "$RUN" || die "baseline boot receipt missing"
+                    [ ! -e "$SWITCH_PENDING" ] && [ ! -L "$SWITCH_PENDING" ] || die "switch transition pending"
+                    . "$LIB/control-profile.sh"
+                    . "$LIB/vid1-transition.sh"
+                    . "$LIB/transaction-profile.sh"
+                    gf_control_load "$d/board.conf" || die "invalid board profile"
+                    gf_vid1_owner_current "$d/vid1.owner" "$GF_CONTROL_VID" "$(gf_vid1_profile_digest "$d")" ||
+                        die "fallback control ownership not current"
+                    freeze_writers diagnostic
+                    adapter_ok || die "fallback control not qualified"
+                    say "fallback control already qualified before PHY"
+                    exit 0
+                    ;;
+                *) die "armed recovery requires separate verified ownership";;
+            esac
+        fi
         case "$mode" in disabled|observe) ;; *) die "armed recovery requires separate verified ownership";; esac
         gf_journal_normal_or_absent "$JOURNAL" || die "journal requires recovery"
         [ ! -e "$SWITCH_PENDING" ] && [ ! -L "$SWITCH_PENDING" ] || die "switch transition pending"
@@ -849,13 +993,23 @@ case "${1:-}" in
         fi
         acquire; read_conf
         gf_control_baseline_ready "$RUN" || die "baseline boot receipt missing"
-        case "$mode" in disabled|observe) ;; *) die "owned PHY boot requires separate recovery";; esac
-        gf_journal_normal_or_absent "$JOURNAL" || die "journal requires recovery"
         d="$DATA/gateway-failover"
+        case "$mode" in
+            disabled|observe)
+                gf_journal_normal_or_absent "$JOURNAL" || die "journal requires recovery"
+                [ "$(gf_control_autostart_read "$d/control-autostart.conf")" = managed ] || die "managed control policy required"
+                ;;
+            lab|auto)
+                journal=$(gf_journal_read "$JOURNAL") || die "invalid durable journal"
+                case "$journal" in pending:takeover|stable:FAILOVER) ;; *) die "owned PHY boot requires verified fallback fence";; esac
+                [ "$(gf_control_autostart_read "$d/control-autostart.conf")" != manual ] || die "manual control boot policy"
+                if [ "$mode" = auto ]; then auto_reset_allowed || die "commissioning invalid for owned PHY boot"; fi
+                ;;
+            *) die "owned PHY boot requires separate recovery";;
+        esac
         for f in "$SWITCH_PENDING" "$d/control-boot.intent" "$d/control.pending" "$d/vid1.pending"; do
             [ ! -e "$f" ] && [ ! -L "$f" ] || die "unresolved boot transaction"
         done
-        [ "$(gf_control_autostart_read "$d/control-autostart.conf")" = managed ] || die "managed control policy required"
         freeze_writers diagnostic
         adapter_ok || die "control topology not qualified before PHY"
         [ "$(gf_lock_state "$RUNNER")" = absent ] || die "monitor must not start before PHY"

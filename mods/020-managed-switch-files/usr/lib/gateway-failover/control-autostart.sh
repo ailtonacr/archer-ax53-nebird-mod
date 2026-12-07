@@ -9,14 +9,18 @@ gf_control_autostart_read() {
 }
 gf_control_autostart_write() (
     umask 077
-    local f="$1" mode="$2" tmp
+    local f="$1" mode="$2"
+    tmp=""
     case "$mode" in managed|manual) ;; *) return 1;; esac
     gf_control_autostart_read "$f" >/dev/null || return 1
     tmp=$(mktemp "$f.tmp.XXXXXX") || return 1
-    trap 'rm -f "$tmp"' EXIT
+    trap 'rm -f "${tmp:-}"' EXIT
     trap 'exit 1' HUP INT TERM
-    printf '%s\n' "$mode" > "$tmp" && sync && mv "$tmp" "$f" && sync &&
+    printf '%s\n' "$mode" > "$tmp" && sync && mv "$tmp" "$f" && sync && {
+        tmp=""
+        trap - EXIT HUP INT TERM
         [ "$(gf_control_autostart_read "$f")" = "$mode" ]
+    }
 )
 gf_control_enrollment_ok() {
     local data="$1"
@@ -33,24 +37,29 @@ gf_control_enrollment_ok() {
 # The peer's network profile, address, key and HMAC contract do not change.
 gf_control_migrate_board_abi() (
     umask 077
-    local data="$1" file="$1/board.conf" backup="$1/board.conf.legacy" tmp f
+    local data="$1" file="$1/board.conf" backup="$1/board.conf.legacy" f
+    tmp=""
     gf_control_load "$file" || return 1
     [ -z "$GF_BOARD_ABI" ] || return 0
     for f in vid1.owner vid1.pending control.profile control.pending; do
         [ ! -e "$data/$f" ] && [ ! -L "$data/$f" ] || return 1
     done
     gf_board_runtime_abi_ok || return 1
+    trap 'rm -f "${tmp:-}"' EXIT
+    trap 'exit 1' HUP INT TERM
     if [ ! -e "$backup" ] && [ ! -L "$backup" ]; then
         tmp=$(mktemp "$backup.tmp.XXXXXX") || return 1
         cp "$file" "$tmp" && chmod 600 "$tmp" && sync && mv "$tmp" "$backup" && sync || return 1
+        tmp=""
     fi
     [ -f "$backup" ] && [ ! -L "$backup" ] && cmp -s "$backup" "$file" || return 1
     tmp=$(mktemp "$file.tmp.XXXXXX") || return 1
-    trap 'rm -f "$tmp"' EXIT
-    trap 'exit 1' HUP INT TERM
     sed 's/^firmware_sha256=.*/board_abi=ax53-v1-rtl8367s-1/' "$file" > "$tmp" &&
         gf_control_load "$tmp" && [ "$GF_BOARD_ABI" = ax53-v1-rtl8367s-1 ] &&
-        sync && mv "$tmp" "$file" && sync
+        sync && mv "$tmp" "$file" && sync && {
+        tmp=""
+        trap - EXIT HUP INT TERM
+    }
 )
 gf_board_runtime_abi_ok() {
     local digest
@@ -109,15 +118,19 @@ gf_control_boot_intent_read() {
 }
 gf_control_boot_intent_write() (
     umask 077
-    local file="$1" digest="$2" boot="$3" tmp
+    local file="$1" digest="$2" boot="$3"
+    tmp=""
     [ "$(gf_control_boot_intent_read "$file")" = none ] || return 1
     gf_vid1_context_valid 99 install stock "$digest" "$boot" || return 1
     tmp=$(mktemp "$file.tmp.XXXXXX") || return 1
-    trap 'rm -f "$tmp"' EXIT
+    trap 'rm -f "${tmp:-}"' EXIT
     trap 'exit 1' HUP INT TERM
     printf '%s %s\n' "$digest" "$boot" > "$tmp" &&
-        sync && mv "$tmp" "$file" && sync &&
+        sync && mv "$tmp" "$file" && sync && {
+        tmp=""
+        trap - EXIT HUP INT TERM
         [ "$(gf_control_boot_intent_read "$file")" = "$digest $boot" ]
+    }
 )
 
 # Original desired policy remains intact while NORMAL boot reconstructs L2.
@@ -136,7 +149,8 @@ gf_normal_boot_policy_valid() {
 }
 gf_normal_boot_policy_stage() (
     umask 077
-    local d="$1" desired="$1/boot-desired.conf" tmp current owner digest
+    local d="$1" desired="$1/boot-desired.conf" current owner digest f
+    tmp=""
     gf_normal_boot_policy_valid "$d/config" || return 1
     gf_journal_is "$d/journal" stable:NORMAL || return 1
     gf_control_load "$d/board.conf" &&
@@ -149,20 +163,22 @@ gf_normal_boot_policy_stage() (
     for f in vid1.pending control.pending control-boot.intent ../managed-switch/transition.pending; do
         [ ! -e "$d/$f" ] && [ ! -L "$d/$f" ] || return 1
     done
+    trap 'rm -f "${tmp:-}"' EXIT
+    trap 'exit 1' HUP INT TERM
     if [ -e "$desired" ] || [ -L "$desired" ]; then
         gf_normal_boot_policy_valid "$desired" && cmp -s "$desired" "$d/config" || return 1
     else
         tmp=$(mktemp "$desired.tmp.XXXXXX") || return 1
-        trap 'rm -f "$tmp"' EXIT
-        trap 'exit 1' HUP INT TERM
         cp "$d/config" "$tmp" && sync && mv "$tmp" "$desired" && sync || return 1
+        tmp=""
     fi
     gf_normal_boot_policy_valid "$desired" && cmp -s "$desired" "$d/config" || return 1
     tmp=$(mktemp "$d/config.tmp.XXXXXX") || return 1
-    trap 'rm -f "$tmp"' EXIT
-    trap 'exit 1' HUP INT TERM
     sed 's/^mode=.*/mode=observe/' "$desired" > "$tmp" &&
-        sync && mv "$tmp" "$d/config" && sync
+        sync && mv "$tmp" "$d/config" && sync && {
+        tmp=""
+        trap - EXIT HUP INT TERM
+    }
 )
 gf_normal_boot_policy_matches() {
     local desired="$1/boot-desired.conf" active="$1/config" expected actual

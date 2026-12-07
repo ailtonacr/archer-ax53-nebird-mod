@@ -233,3 +233,57 @@ grep -qx mode=observe "$data/config"
 gf_normal_boot_policy_matches "$data"
 gf_boot_disarmed_gate "$data" "$run"
 echo 'PASS: NORMAL armed boot preserves desired policy and stages L2 without automatically granting authority'
+
+# Bounded retention of recovery-boot* directories: keeps newest N, preserves
+# protected/active backups, symlinks, non-canonical names, and unknown evidence.
+prune_dir="$tmp/prune-test"
+mkdir -p "$prune_dir/gateway-failover" "$prune_dir/managed-switch"
+p_data="$prune_dir/gateway-failover"
+u1=11111111-1111-1111-1111-111111111111
+u2=22222222-2222-2222-2222-222222222222
+u3=33333333-3333-3333-3333-333333333333
+u4=44444444-4444-4444-4444-444444444444
+u5=55555555-5555-5555-5555-555555555555
+u6=66666666-6666-6666-6666-666666666666
+for pair in "$u1:202601010001" "$u2:202601010002" "$u3:202601010003" "$u4:202601010004" "$u5:202601010005" "$u6:202601010006"; do
+    u=${pair%%:*}; ts=${pair#*:}
+    mkdir -p "$p_data/recovery-boot-$u"
+    printf 'board\n' > "$p_data/recovery-boot-$u/board.conf"
+    touch -t "$ts" "$p_data/recovery-boot-$u"
+done
+# Put unknown file in u3 so it must be skipped even though it is older.
+printf 'unknown\n' > "$p_data/recovery-boot-$u3/extra.bin"
+touch -t 202601010003 "$p_data/recovery-boot-$u3"
+mkdir -p "$p_data/recovery-boot-custom"
+ln -s "$p_data/recovery-boot-$u6" "$p_data/recovery-boot-77777777-7777-7777-7777-777777777777"
+# Keep=2, protected=u1 -> u6, u5 kept (newest 2), u1 kept (protected), u3 kept (unknown file),
+# custom & symlink kept (non-canonical / symlink), u2 and u4 pruned!
+gf_boot_prune_backups "$p_data" 2 "$u1"
+[ -d "$p_data/recovery-boot-$u6" ] && [ -d "$p_data/recovery-boot-$u5" ]
+[ -d "$p_data/recovery-boot-$u1" ] && [ -d "$p_data/recovery-boot-$u3" ]
+[ ! -e "$p_data/recovery-boot-$u4" ] && [ ! -e "$p_data/recovery-boot-$u2" ]
+[ -d "$p_data/recovery-boot-custom" ] && [ -L "$p_data/recovery-boot-77777777-7777-7777-7777-777777777777" ]
+echo 'PASS: recovery-boot backup retention prunes only old canonical clean backups'
+
+# Cold-boot RTL8367S reset state classification in rtl-snapshot.awk.
+cat > "$tmp/reset.snap" <<'SNAP'
+vid	members_hex	untag_hex
+1	3001f	3001f
+2	0	0
+3	0	0
+4	0	0
+5	0	0
+99	0	0
+4094	0	0
+port	0	1	0	0
+port	1	1	0	0
+port	2	1	0	0
+port	3	1	0	0
+port	4	1	0	0
+port	16	1	0	0
+port	17	1	0	0
+ingress	223
+accept	0
+SNAP
+[ "$(awk -v scope=operational -v classify=1 -v control=99 -f "$ROOT/scripts/rtl-snapshot.awk" "$tmp/reset.snap")" = reset ]
+echo 'PASS: rtl-snapshot.awk classifies cold-boot reset state cleanly'

@@ -17,6 +17,19 @@ boot()
 
 start()
 {
+    # Armed FAILOVER or interrupted takeover/return at boot must fence OpenWrt
+    # and restore VLAN99 control BEFORE S99zphyport activates physical ports.
+    if [ "${1:-}" = boot ] && [ -f /tp_data/gateway-failover/journal ] && [ ! -L /tp_data/gateway-failover/journal ]; then
+        case "$(cat /tp_data/gateway-failover/journal 2>/dev/null)" in
+            stable:FAILOVER|pending:takeover|pending:return)
+                /usr/sbin/ax53-failover boot-fallback-fence || {
+                    logger -t ax53-switch "pre-PHY fallback fencing refused; physical ports remain blocked"
+                    return 1
+                }
+                return 0
+                ;;
+        esac
+    fi
     # Interrupted or armed ownership still requires explicit recovery.
     # Only the disarmed previous-boot/reset contract may archive stale state.
     if [ -e /tp_data/gateway-failover/vid1.owner ] || [ -L /tp_data/gateway-failover/vid1.owner ] ||

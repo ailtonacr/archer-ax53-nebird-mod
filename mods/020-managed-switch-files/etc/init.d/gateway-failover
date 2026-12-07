@@ -8,7 +8,19 @@ boot() {
     . /usr/lib/gateway-failover/process-lock.sh || return 1
     . /usr/lib/gateway-failover/control-autostart.sh || return 1
     desired=$("$CLI" control-boot-policy) || return 1
-    if [ "$desired" = managed ]; then
+    if [ "$desired" != manual ] && "$CLI" boot-fallback-pending >/dev/null 2>&1; then
+        gf_control_boot_ready /var/run || return 1
+        rc=0
+        "$CLI" boot-fallback-l3 || rc=$?
+        if [ "$rc" -eq 75 ]; then
+            "$CLI" request-fallback-boot-monitor || return 1
+            logger -t ax53-failover "fallback L3 deferred until DHCP safety window completes; supervisor armed"
+            return 0
+        elif [ "$rc" -ne 0 ]; then
+            logger -t ax53-failover "fallback L3 boot recovery refused (rc=$rc)"
+            return 1
+        fi
+    elif [ "$desired" = managed ]; then
         gf_control_boot_ready /var/run || return 1
         "$CLI" boot-policy-resume ||
             logger -t ax53-failover "saved policy retained; effective observation continues"

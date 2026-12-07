@@ -90,14 +90,14 @@ vid1_write() {
 }
 vid1_maintenance() {
     local migration_direction="$1" migration_vid migration_digest migration_boot state pending owner record old_boot
-    case "$migration_direction" in install|remove|restore-normal|restore-fallback) ;; *) return 1;; esac
+    case "$migration_direction" in install|remove|restore-normal|restore-fallback|restore-fallback-l2) ;; *) return 1;; esac
     migration_vid=$("$QUAL" control-vid) || return 1
     migration_digest=$(gf_vid1_profile_digest "$DATA") || return 1
     migration_boot=$(gf_boot_id_current) || return 1
     # A NORMAL cold-boot repair reuses install steps, but must not be
     # admitted by the ordinary disarmed gate or touch a fallback journal.
     local maintenance_operation="$migration_direction"
-    if [ "$migration_direction" = restore-normal ] || [ "$migration_direction" = restore-fallback ]; then
+    if [ "$migration_direction" = restore-normal ] || [ "$migration_direction" = restore-fallback ] || [ "$migration_direction" = restore-fallback-l2 ]; then
         migration_direction=install
     fi
     pending="$DATA/vid1.pending"; owner="$DATA/vid1.owner"
@@ -106,7 +106,7 @@ vid1_maintenance() {
     state=$(vid1_read "$migration_vid") || return 1
     if [ -e "$owner" ] || [ -L "$owner" ]; then
         gf_vid1_owner_matches "$owner" "$migration_vid" "$migration_digest" || return 1
-        if [ "$maintenance_operation" = restore-fallback ]; then
+        if [ "$maintenance_operation" = restore-fallback ] || [ "$maintenance_operation" = restore-fallback-l2 ]; then
             record=$(gf_vid1_intent_read "$owner") || return 1
             set -- $record
             [ "$#" -eq 5 ] || return 1
@@ -114,7 +114,7 @@ vid1_maintenance() {
             record=$(gf_vid1_intent_read "$pending") || return 1
             if [ "$record" = none ]; then
                 case "$state" in
-                    primary|wan-fenced|lan-fenced|fenced|fallback)
+                    primary|wan-fenced|lan-fenced|fenced|fallback|wan-test|wan-test-pvid)
                         if [ "$old_boot" = "$migration_boot" ]; then
                             gf_vid1_owner_current "$owner" "$migration_vid" "$migration_digest" &&
                                 vid1_gate "$migration_vid"
@@ -149,7 +149,7 @@ vid1_maintenance() {
         fi
     elif [ "$maintenance_operation" = restore-normal ]; then
         return 1
-    elif [ "$maintenance_operation" = restore-fallback ]; then
+    elif [ "$maintenance_operation" = restore-fallback ] || [ "$maintenance_operation" = restore-fallback-l2 ]; then
         return 1
     elif [ "$migration_direction" = remove ]; then
         # Resume only a terminal removal interrupted after owner deletion.
@@ -194,16 +194,13 @@ snapshot_profile() {
     gf_transaction_snapshot "$DATA" && record_step snapshot-profile
 }
 fallback_boot_gate() {
-    local expected="$1" elapsed
+    local expected="$1"
     gf_lock_owned_by_ancestor "$RUN/ax53-network.lock" &&
         gf_journal_is "$DATA/journal" "$expected" && profile_matches &&
         gf_boot_id_changed "$DATA/transaction.boot" &&
         rtl_verify fallback "$control" && gf_probe_available &&
-        gf_l3_off && "$QUAL" verify-native-services-off && "$QUAL" verify-l3-off || return 1
-    # Leases are volatile and the configured fallback lease is five minutes.
-    # Require at least six minutes of THIS kernel boot before reissuing DHCP.
-    elapsed=$(awk 'NR==1&&$1~/^[0-9]+\.[0-9]+$/{print int($1);ok=1}END{exit !ok}' /proc/uptime) || return 1
-    [ "$elapsed" -ge 360 ]
+        gf_l3_off && "$QUAL" verify-native-services-off && "$QUAL" verify-l3-off &&
+        gf_fallback_dhcp_wait_ready
 }
 # Boot repair cannot use normal preflight: a reset ASIC or an old VID1 owner
 # is precisely what this explicit path must inspect. Load the same validated
@@ -215,28 +212,58 @@ boot_recovery_profile() {
     [ "$control" = "$GF_CONTROL_VID" ]
 }
 fallback_reset_rebuild() {
-    local state
+    local scope="${1:-full}" state gate_cmd=verify-fallback-reset maint_op=restore-fallback digest boot
+    if [ "$scope" = l2-only ]; then
+        gate_cmd=verify-fallback-reset-l2
+        maint_op=restore-fallback-l2
+    fi
     gf_lock_owned_by_ancestor "$RUN/ax53-network.lock" || return 1
-    "$QUAL" verify-fallback-reset || return 1
+    "$QUAL" "$gate_cmd" || return 1
     # This complete two-pass table audit is explicit cold-boot recovery only;
     # it is never used by preflight, the watchdog, or a normal transition.
     state=$("$LIB/rtl-ownership" audit-reset-state "$GF_CONTROL_VID") || return 1
-    case "$state" in stock|vid1-cleared|vid1-tagged|primary|wan-fenced|lan-fenced|fenced|fallback) ;; *) return 1;; esac
+    case "$state" in reset|stock|vid1-cleared|vid1-tagged|primary|wan-fenced|lan-fenced|fenced|fallback|wan-test|wan-test-pvid) ;; *) return 1;; esac
     if ! gf_journal_is "$DATA/journal" pending:takeover; then
-        gf_journal_is "$DATA/journal" stable:FAILOVER || return 1
+        { gf_journal_is "$DATA/journal" stable:FAILOVER || gf_journal_is "$DATA/journal" pending:return; } || return 1
         gf_journal_write "$DATA/journal" pending:takeover || return 1
     fi
+    if [ "$state" = reset ]; then
+        # Direct reset -> fallback programming: OpenWrt (LAN1) never joins
+        # VLAN 2 or VLAN 4094 even transiently during cold-boot recovery.
+        record_step reset-direct-fallback || return 1
+        rtl_write vlan set 1 0 0 &&
+            rtl_write port ptype set 16 1 &&
+            rtl_write port ptype set 1 1 &&
+            rtl_write port pvid set 0 4094 0 &&
+            rtl_write port pvid set 1 "$GF_CONTROL_VID" 0 &&
+            rtl_write port pvid set 2 2 0 &&
+            rtl_write port pvid set 3 2 0 &&
+            rtl_write port pvid set 4 2 0 &&
+            rtl_write vlan set 4094 65537 1 &&
+            rtl_write vlan set 2 65564 28 &&
+            rtl_write vlan set "$GF_CONTROL_VID" 65538 0 || return 1
+        rtl_verify fallback "$GF_CONTROL_VID" || return 1
+        digest=$(gf_vid1_profile_digest "$DATA") && boot=$(gf_boot_id_current) || return 1
+        if ! gf_vid1_owner_current "$DATA/vid1.owner" "$GF_CONTROL_VID" "$digest"; then
+            gf_vid1_rebind_owner "$DATA/vid1.pending" "$DATA/vid1.owner" "$GF_CONTROL_VID" "$digest" "$boot" || return 1
+        fi
+        return 0
+    fi
     case "$state" in
-        stock|vid1-cleared|vid1-tagged|primary|wan-fenced|lan-fenced|fenced|fallback)
+        stock|vid1-cleared|vid1-tagged|primary|wan-fenced|lan-fenced|fenced|fallback|wan-test|wan-test-pvid)
             case "$state" in
                 stock|vid1-cleared|vid1-tagged) record_step reset-vid1-start || return 1;;
             esac
-            vid1_maintenance restore-fallback || return 1;;
+            vid1_maintenance "$maint_op" || return 1;;
         *) return 1;;
     esac
     case "$state" in
         stock|vid1-cleared|vid1-tagged) state=primary;;
-        wan-fenced|lan-fenced)
+        wan-test)
+            record_step reset-close-wan-test || return 1
+            rtl_close_wan_test "$GF_CONTROL_VID" || return 1
+            state=fenced;;
+        wan-test-pvid|wan-fenced|lan-fenced)
             record_step reset-normalize-fence || return 1
             rtl_normalize_fence "$GF_CONTROL_VID" || return 1
             state=fenced;;
@@ -265,14 +292,20 @@ case "${1:-}" in
         boot_recovery_profile && fallback_boot_gate stable:FAILOVER
         exit $?;;
     verify-fallback-reset) "$QUAL" verify-fallback-reset; exit $?;;
+    verify-fallback-reset-l2) "$QUAL" verify-fallback-reset-l2; exit $?;;
     rebuild-fallback-reset)
-        boot_recovery_profile && fallback_reset_rebuild
+        boot_recovery_profile && fallback_reset_rebuild full
+        exit $?;;
+    rebuild-fallback-reset-prephy)
+        boot_recovery_profile && fallback_reset_rebuild l2-only
         exit $?;;
     install-vid1) vid1_maintenance install; exit $?;;
     remove-vid1) vid1_maintenance remove; exit $?;;
     restore-vid1-normal-boot) vid1_maintenance restore-normal; exit $?;;
     prepare-ecm|verify-offload-off) "$QUAL" "$1"; exit $?;;
     prepare-control-linux|remove-control-linux|recover-control-linux|restore-control-boot|cleanup-control-boot|verify-writers-quiescent) "$QUAL" "$1"; exit $?;;
+    commission-token) boot_recovery_profile && "$QUAL" commission-token; exit $?;;
+    wan-indicator) boot_recovery_profile && "$QUAL" wan-indicator; exit $?;;
     preflight) preflight || fail "board/readback/control/L3 qualification incomplete"; exit 0;;
     diagnostics)
         printf '%s\n' 'Platform dispatcher present; qualification required.'
@@ -300,8 +333,12 @@ case "$1" in
         rtl_verify fenced "$control" || rtl_verify fallback "$control";;
     local-services-off) gf_l3_off && "$QUAL" verify-native-services-off && "$QUAL" verify-l3-off;;
     probe-primary) "$QUAL" probe-primary;;
-    wan-indicator) "$QUAL" wan-indicator;;
-    commission-token) "$QUAL" commission-token;;
+    verify-return)
+        gf_l3_off && "$QUAL" verify-native-services-off && "$QUAL" verify-l3-off &&
+            rtl_verify primary "$control" && gf_probe_verify;;
+    verify-takeover)
+        profile_matches && rtl_verify fallback "$control" && gf_probe_available &&
+            gf_l3_verify && "$QUAL" verify-native-services-off && "$QUAL" verify-l3-fallback;;
     primary-ready-isolated) "$QUAL" verify-primary-ready-isolated;;
     verify-primary-forwarding) "$QUAL" verify-primary-forwarding;;
     verify-primary-wan)

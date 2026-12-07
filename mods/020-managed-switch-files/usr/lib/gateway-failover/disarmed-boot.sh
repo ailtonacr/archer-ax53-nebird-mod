@@ -145,7 +145,10 @@ gf_boot_archive_disarmed() {
         if gf_boot_absent "$backup/$f"; then
             # A truncated temp after power loss is never accepted as backup.
             tmp=$(mktemp "$backup/$f.tmp.XXXXXX") || return 1
-            cp "$source" "$tmp" && chmod 600 "$tmp" && sync && mv "$tmp" "$backup/$f" || return 1
+            if ! { cp "$source" "$tmp" && chmod 600 "$tmp" && sync && mv "$tmp" "$backup/$f"; }; then
+                rm -f "$tmp"
+                return 1
+            fi
         fi
         gf_txn_regular "$backup/$f" && cmp -s "$source" "$backup/$f" || return 1
     done
@@ -157,6 +160,66 @@ gf_boot_archive_disarmed() {
     # dependent state is archived. The switch intent remains throughout.
     rm -f "$data/vid1.owner" && sync || return 1
     rm -f "$data/control-boot.intent" && sync
+}
+
+# Bounded retention for disarmed recovery backups in /tp_data.
+# Never deletes symlinks, non-canonical names, the active/protected backup,
+# or any directory containing unrecognized evidence. Uses ls -dt (no stat).
+gf_boot_backup_name_valid() {
+    printf '%s\n' "$1" | LC_ALL=C awk '
+        /^recovery-boot-[0-9a-f]+-[0-9a-f]+-[0-9a-f]+-[0-9a-f]+-[0-9a-f]+$/ && length($0)==50 {
+            u=substr($0,15)
+            split(u,a,"-")
+            if(length(a[1])==8 && length(a[2])==4 && length(a[3])==4 &&
+               length(a[4])==4 && length(a[5])==12) ok=1
+        }
+        END { exit !(NR==1 && ok) }'
+}
+gf_boot_prune_backups() {
+    local data="$1" keep="${2:-5}" protected="${3:-}" active_intent="" count=0 dir name entry base safe
+    case "$keep" in ''|0*|*[!0-9]*) return 1;; esac
+    [ "$keep" -ge 1 ] && [ "$keep" -le 50 ] || return 1
+    [ -d "$data" ] && [ ! -L "$data" ] || return 1
+    if [ -f "$data/../managed-switch/transition.pending" ] && [ ! -L "$data/../managed-switch/transition.pending" ]; then
+        active_intent=$(gf_boot_pending_read "$data/../managed-switch/transition.pending" 2>/dev/null) || active_intent=""
+        [ "$active_intent" != none ] || active_intent=""
+    fi
+    # List newest first; preserve the most recent $keep valid backups plus
+    # any active or explicitly protected backup.
+    for dir in $(ls -dt "$data"/recovery-boot-* 2>/dev/null); do
+        [ -d "$dir" ] && [ ! -L "$dir" ] || continue
+        name=${dir##*/}
+        gf_boot_backup_name_valid "$name" || continue
+        if [ -n "$protected" ] && [ "$name" = "recovery-boot-$protected" ]; then
+            count=$((count + 1))
+            continue
+        fi
+        if [ -n "$active_intent" ] && [ "$name" = "recovery-boot-$active_intent" ]; then
+            count=$((count + 1))
+            continue
+        fi
+        count=$((count + 1))
+        [ "$count" -gt "$keep" ] || continue
+        safe=yes
+        for entry in "$dir"/* "$dir"/.[!.]* "$dir"/..?*; do
+            [ -e "$entry" ] || [ -L "$entry" ] || continue
+            base=${entry##*/}
+            if [ ! -f "$entry" ] || [ -L "$entry" ]; then
+                safe=no; break
+            fi
+            case "$base" in
+                vid1.owner|control.profile|board.conf|managed.conf|control-boot.intent|vid1.pending|control.pending|commissioned.digest|lab-return.digest|*.tmp.*) ;;
+                *) safe=no; break;;
+            esac
+        done
+        [ "$safe" = yes ] || continue
+        for entry in "$dir"/*; do
+            [ -f "$entry" ] && [ ! -L "$entry" ] || continue
+            rm -f "$entry" || { safe=no; break; }
+        done
+        [ "$safe" = yes ] && rmdir "$dir" 2>/dev/null || :
+    done
+    sync
 }
 
 # Journal for canonical L2 application at boot, distinct from an ordinary

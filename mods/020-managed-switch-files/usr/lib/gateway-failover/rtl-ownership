@@ -190,7 +190,7 @@ case "${1:-}" in
         state=$(awk -v classify=1 -v control="$control" -f "$SNAPSHOT_PARSER" "$tmp") ||
             fail "full audit is incomplete or unrecognized"
         case "$state" in
-            stock|vid1-cleared|vid1-tagged|primary|wan-fenced|lan-fenced|fenced|fallback)
+            reset|stock|vid1-cleared|vid1-tagged|primary|wan-fenced|lan-fenced|fenced|fallback|wan-test|wan-test-pvid)
                 ;;
             *) fail "audit classified a state outside the reset-recovery plan: $state";;
         esac

@@ -570,7 +570,8 @@ boot_reconcile_disarmed()
 (
     # The CLI normally disables glob expansion; vendor lease scanning requires it.
     set +f
-    local lib=/usr/lib/gateway-failover freeze="$RUN_ROOT/gateway-failover.arm.pending" raw stage="${1:-normal}"
+    local lib=/usr/lib/gateway-failover raw stage="${1:-normal}"
+    freeze="$RUN_ROOT/gateway-failover.arm.pending"
     . "$lib/control-profile.sh"
     . "$lib/managed-profile.sh"
     . "$lib/transaction-profile.sh"
@@ -585,7 +586,7 @@ boot_reconcile_disarmed()
     fi
     gf_boot_absent "$freeze" || die "writer freeze already present"
     (set -C; cat "$NETWORK_LOCK/owner" > "$freeze") || die "cannot freeze writers"
-    trap 'rm -f "$freeze"' EXIT
+    trap 'rm -f "${freeze:-}"' EXIT
     trap 'exit 1' HUP INT TERM PIPE
     ax53_vendor_quiescent || die "stock writer active"
     gf_native_switch_lock_init "$RUN_ROOT/switch-set.lock" || die "native lock unavailable"
@@ -619,6 +620,10 @@ boot_reconcile_disarmed()
     raw=$(timeout -k 2 20 /usr/lib/managed-switch/rtl-readback 2 4094 "$GF_CONTROL_VID") || die "boot baseline readback unavailable"
     printf '%s\n' "$raw" | gf_boot_layout "$GF_CONTROL_VID" baseline || die "boot baseline verification failed"
     finish_change
+    gf_boot_prune_backups "$FAILOVER_DIR" 5 "$boot_previous" || true
+    rm -f "$freeze"
+    freeze=""
+    trap - EXIT HUP INT TERM PIPE
 )
 # Both boot stages hold the custom network lock. No L3 ownership or
 # ambiguous transition is ever admitted through the L2 recovery path.
@@ -626,7 +631,8 @@ boot_apply_managed()
 (
     set +f
     local stage="$1" lib=/usr/lib/gateway-failover
-    local freeze="$RUN_ROOT/gateway-failover.arm.pending" raw reset=no n=0
+    local raw reset=no n=0
+    freeze="$RUN_ROOT/gateway-failover.arm.pending"
     . "$lib/managed-profile.sh"
     . "$lib/transaction-profile.sh"
     . "$lib/control-profile.sh"
@@ -650,7 +656,7 @@ boot_apply_managed()
     fi
     gf_boot_absent "$freeze" || die "writer freeze already present"
     (set -C; cat "$NETWORK_LOCK/owner" > "$freeze") || die "cannot freeze writers"
-    trap 'rm -f "$freeze"' EXIT
+    trap 'rm -f "${freeze:-}"' EXIT
     trap 'exit 1' HUP INT TERM PIPE
     until ax53_vendor_quiescent; do
         [ "$n" -lt 4 ] || die "stock writer active"
@@ -678,7 +684,9 @@ boot_apply_managed()
     printf '%s\n' "$raw" | gf_boot_layout "$control" baseline || die "boot baseline verification failed"
     ax53_vendor_quiescent || die "writer appeared during verification"
     finish_change
-    rm -f "$RUN_ROOT/ax53-reapply.required"
+    rm -f "$RUN_ROOT/ax53-reapply.required" "$freeze"
+    freeze=""
+    trap - EXIT HUP INT TERM PIPE
 )
 
 cmd="${1:-}"

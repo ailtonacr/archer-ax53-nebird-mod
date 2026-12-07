@@ -15,7 +15,6 @@ gf_txn_hash() {
     printf '%s\n' "$h"
 }
 gf_txn_digest() (
-    set -o pipefail || return 1
     local d="$1" p b m h
     p=$(gf_txn_hash "$d/transaction.profile") &&
         b=$(gf_txn_hash "$d/transaction.board") &&

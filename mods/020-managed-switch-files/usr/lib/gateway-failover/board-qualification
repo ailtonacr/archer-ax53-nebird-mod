@@ -287,7 +287,8 @@ control_boot_layout() {
 # identity, expired DHCP leases, control/L3 absence, and writer quiescence.
 # The backend must still perform a fresh complete VLAN audit before setters.
 fallback_reset_gate() {
-    local run="${GF_RUN_ROOT:-/var/run}" mode freeze journal digest owner pending current elapsed token previous_boot
+    local scope="${1:-full}" run="${GF_RUN_ROOT:-/var/run}" mode freeze journal digest owner pending current token previous_boot
+    case "$scope" in full|l2-only) ;; *) return 1;; esac
     gf_lock_owned_by_ancestor "$run/ax53-network.lock" || return 1
     [ "$(gf_lock_state "$run/gateway-failover.runner")" = absent ] || return 1
     for pending in "$run/gateway-failover.monitor-request" "$run/gateway-failover.monitor-active"; do
@@ -304,7 +305,7 @@ fallback_reset_gate() {
             [ "$(gf_commission_receipt_read "$DATA/lab-return.digest")" = "$token" ] || return 1
     fi
     journal=$(gf_journal_read "$DATA/journal") || return 1
-    case "$journal" in stable:FAILOVER|pending:takeover) ;; *) return 1;; esac
+    case "$journal" in stable:FAILOVER|pending:takeover|pending:return) ;; *) return 1;; esac
     gf_transaction_matches "$DATA" && gf_boot_id_changed "$DATA/transaction.boot" || return 1
     gf_control_load "$DATA/board.conf" && control_profile_matches || return 1
     digest=$(gf_vid1_profile_digest "$DATA") || return 1
@@ -320,7 +321,8 @@ fallback_reset_gate() {
         [ "$journal" = pending:takeover ] || return 1
         case "$(cat "$DATA/transaction.step" 2>/dev/null)" in
             'pending:takeover reset-vid1-start'|'pending:takeover reset-normalize-fence'|\
-            'pending:takeover reset-fence'|'pending:takeover reset-enable-local-wan') ;;
+            'pending:takeover reset-fence'|'pending:takeover reset-enable-local-wan'|\
+            'pending:takeover reset-direct-fallback'|'pending:takeover reset-close-wan-test') ;;
             *) return 1;;
         esac
     else
@@ -340,8 +342,9 @@ fallback_reset_gate() {
         fi
     fi
     control_linux_absent && gf_l3_off && native_off && ax53_vendor_quiescent || return 1
-    elapsed=$(awk 'NR==1&&$1~/^[0-9]+\.[0-9]+$/{print int($1);ok=1}END{exit !ok}' /proc/uptime) || return 1
-    [ "$elapsed" -ge 360 ]
+    if [ "$scope" = full ]; then
+        gf_fallback_dhcp_wait_ready || return 1
+    fi
 }
 # Pre-control maintenance gate. Does not imply any layout is qualified;
 # the platform must obtain fresh exact ASIC readback separately.
@@ -377,8 +380,12 @@ vid1_maintenance_gate() {
                     gf_journal_is "$DATA/journal" stable:NORMAL || { reject "stable:NORMAL journal required"; return 1; }
                     control_profile_matches || { reject "control.profile mismatch with board.conf"; return 1; };;
             esac;;
-        restore-fallback)
-            fallback_reset_gate || { reject "fallback_reset_gate failed"; return 1; }
+        restore-fallback|restore-fallback-l2)
+            if [ "$1" = restore-fallback-l2 ]; then
+                fallback_reset_gate l2-only || { reject "fallback_reset_gate l2-only failed"; return 1; }
+            else
+                fallback_reset_gate full || { reject "fallback_reset_gate failed"; return 1; }
+            fi
             gf_journal_is "$DATA/journal" pending:takeover || { reject "pending:takeover journal required"; return 1; };;
         *) { reject "unknown vid1 maintenance operation: $1"; return 1; };;
     esac
@@ -539,7 +546,8 @@ recover_control_linux() {
 }
 case "${1:-}" in
     preflight) [ "$(control_intent)" = none ] && preflight;;
-    verify-fallback-reset) fallback_reset_gate;;
+    verify-fallback-reset) fallback_reset_gate full;;
+    verify-fallback-reset-l2) fallback_reset_gate l2-only;;
     control-plan) gf_control_manifest;;
     vid1-maintenance-gate) [ "$#" -eq 2 ] && vid1_maintenance_gate "$2";;
     prepare-ecm) prepare_ecm;;

@@ -49,6 +49,18 @@ NR==nv+9||NR==nv+10 {
 # PVID priority and both complete register words. This is a comparison of
 # observations, NOT an assertion about acquisition atomicity or traffic.
 function matches(mode, v,m,u,p,pv,pt,stock,control_on,tagged,wan,lan,j) {
+    if(mode=="reset"){
+        if(ingress!=223||accept!=0)return 0
+        for(j=1;j<=nv;j++){
+            v=vid_order[j];m=0;u=0
+            if(v==1){m=196639;u=196639}
+            if(member[v]!=m||untag[v]!=u)return 0
+        }
+        for(p in physical){
+            if(pvid[p]!=1||priority[p]!=0||ptype[p]!=0)return 0
+        }
+        return 1
+    }
     stock=(mode=="stock")
     tagged=(mode!="stock"&&mode!="vid1-cleared")
     control_on=(mode!="stock"&&mode!="vid1-cleared"&&mode!="vid1-tagged"&&mode!="unarmed")
@@ -84,7 +96,7 @@ END {
         if(control!~/^[1-9][0-9]*$/||control+0<6||control+0>4093)exit 1
         # vid1-tagged and unarmed describe the identical hardware state.
         # Use a single canonical state; callers may not infer intent from it.
-        n=split("stock vid1-cleared vid1-tagged primary wan-fenced lan-fenced fenced fallback wan-test wan-test-pvid",states," ")
+        n=split("reset stock vid1-cleared vid1-tagged primary wan-fenced lan-fenced fenced fallback wan-test wan-test-pvid",states," ")
         for(i=1;i<=n;i++)if(matches(states[i])){found=states[i];count++}
         if(count!=1)exit 1
         print found

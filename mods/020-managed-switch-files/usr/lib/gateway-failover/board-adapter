@@ -15,7 +15,7 @@ case "${1:-}" in
     control-plan) platform control-plan; exit $?;;
     install-vid1|remove-vid1|restore-vid1-normal-boot) [ "$#" -eq 1 ] && platform "$1"; exit $?;;
     prepare-ecm|verify-offload-off) platform "$1"; exit $?;;
-    prepare-control-linux|remove-control-linux|recover-control-linux|restore-control-boot|cleanup-control-boot|verify-writers-quiescent|verify-fallback-boot|rebuild-fallback-reset) platform "$1"; exit $?;;
+    prepare-control-linux|remove-control-linux|recover-control-linux|restore-control-boot|cleanup-control-boot|verify-writers-quiescent|verify-fallback-boot|verify-fallback-reset-l2|rebuild-fallback-reset|rebuild-fallback-reset-prephy) platform "$1"; exit $?;;
     plan)
         [ "$#" -eq 3 ] || exit 2
         gf_layout "$2" "$3"; exit $?;;
@@ -58,10 +58,10 @@ case "${1:-}" in
         exit 0;;
 esac
 [ -x "$PLATFORM" ] || { echo "board platform not qualified" >&2; exit 1; }
-# These entrypoints already run the platform's own complete preflight.
-# Do not repeat the same ASIC scan before every read-only sample.
+# These entrypoints already run the platform's own complete qualification
+# checks. Do not repeat the same ASIC scan before every read-only sample.
 case "${1:-}" in
-    preflight|probe-primary|wan-indicator|commission-token) platform "$1"; exit $?;;
+    preflight|probe-primary|wan-indicator|commission-token|verify-return|verify-takeover) platform "$1"; exit $?;;
 esac
 # Mutating transition orchestration retains the original outer gate.
 platform preflight || exit 1

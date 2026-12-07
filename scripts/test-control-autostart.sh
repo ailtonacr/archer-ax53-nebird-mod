@@ -158,3 +158,79 @@ cmp -s "$tmp/armed-policy" "$d/boot-desired.conf"
 sh "$CLI" set-observe
 [ ! -e "$d/boot-desired.conf" ]
 echo 'PASS: saved NORMAL auto policy retained without valid authorization and explicit cancellation'
+
+# Automatic FAILOVER / interrupted-transition boot recovery:
+# pre-PHY fencing, DHCP 360s safety wait (exit 75), and L3/monitoring resumption.
+cat > "$GF_LIB_ROOT/board-adapter" <<'MOCK2'
+#!/bin/sh
+set -eu
+d="$GF_DATA_ROOT/gateway-failover"
+. "$GF_LIB_ROOT/process-lock.sh"
+. "$GF_LIB_ROOT/control-profile.sh"
+. "$GF_LIB_ROOT/vid1-transition.sh"
+. "$GF_LIB_ROOT/transaction-profile.sh"
+case "$1" in
+    preflight)
+        [ -f "$d/control.profile" ] && [ -f "$d/fenced.marker" ] ;;
+    rebuild-fallback-reset-prephy)
+        [ -f "$GF_RUN_ROOT/gateway-failover.arm.pending" ] || exit 1
+        gf_control_load "$d/board.conf"
+        printf 'pending:takeover\n' > "$d/journal"
+        printf '%s install primary %s %s\n' "$GF_CONTROL_VID" "$(gf_vid1_profile_digest "$d")" "$(gf_boot_id_current)" > "$d/vid1.owner"
+        : > "$d/fenced.marker"
+        printf 'fence-prephy\n' >> "$GF_DATA_ROOT/fb-trace";;
+    restore-control-boot)
+        [ -f "$d/fenced.marker" ] || exit 1
+        cp "$d/board.conf" "$d/control.profile"
+        printf 'control-boot\n' >> "$GF_DATA_ROOT/fb-trace";;
+    cleanup-control-boot) exit 0;;
+    verify-fenced) [ -f "$d/fenced.marker" ];;
+    rebuild-fallback-l3)
+        [ -f "$d/fenced.marker" ] || exit 1
+        gf_boot_id_record "$d/transaction.boot"
+        : > "$d/l3.marker"
+        printf 'l3-rebuilt\n' >> "$GF_DATA_ROOT/fb-trace";;
+    verify-takeover) [ -f "$d/fenced.marker" ] && [ -f "$d/l3.marker" ];;
+    commission-token)
+        cat "$d/commissioned.digest" 2>/dev/null || exit 1;;
+    *) exit 1;;
+esac
+MOCK2
+chmod +x "$GF_LIB_ROOT/board-adapter"
+# Use mode=lab so commission-profile host paths are not required, while still
+# exercising the exact fail-closed transaction seal, boot ID, pre-PHY fence,
+# control boot restore, 360s DHCP wait (exit 75), and L3 completion flow.
+sed 's/^mode=.*/mode=lab/' "$d/config" > "$tmp/lab-policy"
+cp "$tmp/lab-policy" "$d/config"
+rm -f "$d/control.profile" "$d/fenced.marker" "$d/l3.marker" "$GF_DATA_ROOT/fb-trace"
+printf 'pending:return\n' > "$d/journal"
+printf '99 install primary %s %s\n' "$(gf_vid1_profile_digest "$d")" 12345678-1234-1234-1234-123456789abc > "$d/vid1.owner"
+# Without a valid transaction.seal, boot-policy-stage and boot-fallback-fence MUST fail closed.
+reject sh "$CLI" boot-policy-stage
+reject sh "$CLI" boot-fallback-fence
+# Stage a valid prior-boot transaction snapshot.
+cp "$d/platform.conf" "$d/transaction.profile"
+cp "$d/board.conf" "$d/transaction.board"
+cp "$GF_DATA_ROOT/managed-switch/config" "$d/transaction.managed"
+printf '12345678-1234-1234-1234-123456789abc\n' > "$d/transaction.boot"
+gf_txn_digest "$d" > "$d/transaction.seal"
+# Now boot-policy-stage defers cleanly and boot-fallback-fence fences pre-PHY.
+sh "$CLI" boot-policy-stage
+sh "$CLI" boot-fallback-fence
+[ "$(cat "$GF_DATA_ROOT/fb-trace")" = "$(printf 'fence-prephy\ncontrol-boot')" ]
+[ "$(cat "$d/journal")" = pending:takeover ]
+# boot-control is an idempotent no-op after pre-PHY fallback fence.
+sh "$CLI" boot-control
+# Before 360s uptime, boot-fallback-l3 returns exit code 75 (DHCP safety wait).
+printf '120.50 100.00\n' > "$tmp/clock"
+rc=0
+GF_CLOCK_FILE="$tmp/clock" sh "$CLI" boot-fallback-l3 || rc=$?
+[ "$rc" -eq 75 ]
+[ ! -e "$d/l3.marker" ]
+# At >= 360s uptime, boot-fallback-l3 rebuilds L3/DHCP and stabilizes FAILOVER.
+printf '361.25 300.00\n' > "$tmp/clock"
+GF_CLOCK_FILE="$tmp/clock" sh "$CLI" boot-fallback-l3
+[ "$(cat "$d/journal")" = stable:FAILOVER ]
+[ -f "$d/l3.marker" ]
+grep -q '^FAILOVER ' "$GF_RUN_ROOT/gateway-failover.state"
+echo 'PASS: automatic FAILOVER/interrupted boot recovery (pre-PHY fence, 360s DHCP wait, L3 restore)'

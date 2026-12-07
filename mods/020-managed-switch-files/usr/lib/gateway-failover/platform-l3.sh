@@ -553,3 +553,18 @@ gf_l3_off() {
     gf_chain_absent filter AX53GF_FWD &&
     gf_chain_absent nat AX53GF_NAT
 }
+
+# DHCP lease safety gate after cold boot/power loss.
+# AX53 has no battery-backed RTC (wall clock resets/jumps across power loss)
+# and stock dnsmasq writes epoch-based leases without fsync on UBIFS.
+# Persisting dhcp.leases cannot prove lease completeness or expiration across
+# an arbitrary power cut, so duplicate-IP safety requires waiting at least
+# 360 monotonic seconds (300s 5m fallback lease + 60s margin) of THIS boot
+# before reissuing DHCP leases. Fail closed on unreadable/invalid uptime.
+gf_fallback_dhcp_wait_ready() {
+    local clock="${1:-${GF_CLOCK_FILE:-/proc/uptime}}" elapsed
+    [ -r "$clock" ] || return 1
+    elapsed=$(awk 'NR==1&&$1~/^[0-9]+([.][0-9]+)?$/{sub(/[.].*/,"",$1);print $1;ok=1}END{exit !ok}' "$clock") || return 1
+    case "$elapsed" in ''|*[!0-9]*) return 1;; esac
+    [ "$elapsed" -ge 360 ]
+}
