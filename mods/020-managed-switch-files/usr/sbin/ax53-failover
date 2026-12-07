@@ -73,7 +73,7 @@ acquire() {
     local admin_wait="" admin_id="" attempts=0 rc=0
     mkdir -p "$RUN"
     case "${requested_command:-}" in
-        stop-monitor|set-lab|set-auto|set-observe|set-disabled|set-auto-return|manual-takeover|manual-return|authorize-auto|set-network-profile|set-wan-led-policy|set-control-boot-policy|set-offload-boot-policy|set-native-l3-boot-policy|reconcile-normal|reconcile-fallback|recover-isolated|recover-primary|restore-*|install-vid1|remove-vid1|prepare-*|boot-*)
+        stop-monitor|set-lab|set-auto|set-observe|set-disabled|set-auto-return|manual-takeover|manual-return|authorize-auto|set-network-profile|set-wan-led-policy|set-control-boot-policy|set-offload-boot-policy|set-native-l3-boot-policy|reconcile-normal|reconcile-fallback|recover-isolated|recover-primary|recover-normal|restore-*|install-vid1|remove-vid1|prepare-*|boot-*)
             admin_id=$(gf_identity "$$" 2>/dev/null) || admin_id=""
             if [ -n "$admin_id" ]; then
                 admin_wait="$RUN/ax53-admin.waiting.$$"
@@ -1390,21 +1390,44 @@ case "${1:-}" in
         sync
         reset_samples; save_state
         ;;
-    recover-isolated|recover-primary)
+    recover-isolated|recover-primary|recover-normal)
+        if [ "$1" = recover-normal ]; then
+            [ "$#" -eq 2 ] && [ "$2" = --confirmed-local-lab ] || die "local recovery access required"
+        fi
         acquire; read_conf
         [ "$mode" = auto ] || [ "$mode" = lab ] || die "recovery requires owned policy"
+        if [ "$1" = recover-normal ]; then
+            [ "$mode" = lab ] || die "combined recovery requires disarmed lab policy"
+        fi
         [ ! -f "$SWITCH_PENDING" ] || die "managed-switch transition pending"
         gf_journal_pending "$JOURNAL" || die "journal not pending or invalid"
         if [ "$mode" = auto ]; then auto_allowed || die "invalid commissioning"; fi
-        if [ "$1" = recover-isolated ]; then
+        # Combined operator rollback holds one network lock throughout.
+        # Stop scheduled work before touching the journal or hardware.
+        if [ "$1" = recover-normal ]; then
+            rm -f "$MONITOR_REQUEST" "$RUN/ax53-wan-led.state" || die "cannot stop monitor"
+            # An interrupted pre-fencing attempt can already be NORMAL.
+            # Only fresh physical verification permits journal reconciliation.
+            if adapter_ok && bounded_adapter 25 verify-return; then
+                gf_journal_write "$JOURNAL" stable:NORMAL || die "cannot persist journal"
+                policy="$mode:$interval:$fail_samples:$recovery_samples:$auto_return"
+                phase=NORMAL; reset_samples; save_state
+                say "verified primary already normal"
+                exit 0
+            fi
+        fi
+        if [ "$1" = recover-isolated ] || [ "$1" = recover-normal ]; then
             # Allow recover-isolated to clean up a proven stock WAN udhcpc
             # lease before running full preflight + isolated recovery.
             bounded_adapter 90 recover-isolated && bounded_adapter 25 verify-isolated ||
                 die "isolated recovery incomplete; journal retained"
             say "verified isolated state; journal retained, primary not reconnected"
-        else
-            adapter_ok || die "unqualified platform"
-            bounded_adapter 25 verify-isolated || die "recover-isolated required"
+        fi
+        if [ "$1" != recover-isolated ]; then
+            if [ "$1" = recover-primary ]; then
+                adapter_ok || die "unqualified platform"
+                bounded_adapter 25 verify-isolated || die "recover-isolated required"
+            fi
             # Operator explicitly requests return; the adapter must freshly
             # verify isolated primary readiness before reconnecting.
             gf_journal_write "$JOURNAL" "pending:return" || die "cannot persist journal"
@@ -1638,5 +1661,5 @@ case "${1:-}" in
         load_state; reconcile
         ;;
     runner-policy) read_conf; printf '%s %s\n' "$mode" "$interval" ;;
-    *) die "usage: ax53-failover control-boot-policy|set-control-boot-policy managed|manual|boot-control|wan-led-policy|set-wan-led-policy stock|managed --confirmed-local-lab|wan-led-refresh|offload-boot-policy|set-offload-boot-policy stock|software-only --confirmed-local-lab|native-l3-boot-policy|set-native-l3-boot-policy stock|l2-only --confirmed-local-lab|network-profile|set-network-profile REVISION_OR_NONE WAN_IP PREFIX UPSTREAM PRIMARY_WAN_OR_NONE PRIMARY_START PRIMARY_END FALLBACK_START FALLBACK_END DNS1 DNS2 ALIAS_OR_NONE|init|status|tick|run|run-auto|install-vid1 --confirmed-local-lab|remove-vid1 --confirmed-local-lab|restore-vid1-normal-boot --confirmed-local-lab|prepare-control-linux --confirmed-local-lab|remove-control-linux --confirmed-local-lab|recover-control-linux --confirmed-local-lab|restore-control-boot --confirmed-local-lab|cleanup-control-boot --confirmed-local-lab|restore-fallback-boot --confirmed-local-lab|prepare-ecm --confirmed-local-lab|wan-indicator|wan-led-plan|set-lab --confirmed-local-lab|authorize-auto --validated-local-lab|set-auto|set-auto-return 0|1|manual-takeover --confirmed-local-lab|manual-return|set-observe|set-disabled|reconcile-normal|reconcile-fallback|recover-isolated|recover-primary|diagnose-rtl --confirmed-local-lab ABI CONTROL_VID|diagnose-full-layout --confirmed-local-lab SECONDS|diagnose-vid1-state --confirmed-local-lab SECONDS CONTROL_VID|diagnostics|lock-status|recover-locks --confirmed-quiescent" ;;
+    *) die "usage: ax53-failover control-boot-policy|set-control-boot-policy managed|manual|boot-control|wan-led-policy|set-wan-led-policy stock|managed --confirmed-local-lab|wan-led-refresh|offload-boot-policy|set-offload-boot-policy stock|software-only --confirmed-local-lab|native-l3-boot-policy|set-native-l3-boot-policy stock|l2-only --confirmed-local-lab|network-profile|set-network-profile REVISION_OR_NONE WAN_IP PREFIX UPSTREAM PRIMARY_WAN_OR_NONE PRIMARY_START PRIMARY_END FALLBACK_START FALLBACK_END DNS1 DNS2 ALIAS_OR_NONE|init|status|tick|run|run-auto|install-vid1 --confirmed-local-lab|remove-vid1 --confirmed-local-lab|restore-vid1-normal-boot --confirmed-local-lab|prepare-control-linux --confirmed-local-lab|remove-control-linux --confirmed-local-lab|recover-control-linux --confirmed-local-lab|restore-control-boot --confirmed-local-lab|cleanup-control-boot --confirmed-local-lab|restore-fallback-boot --confirmed-local-lab|prepare-ecm --confirmed-local-lab|wan-indicator|wan-led-plan|set-lab --confirmed-local-lab|authorize-auto --validated-local-lab|set-auto|set-auto-return 0|1|manual-takeover --confirmed-local-lab|manual-return|set-observe|set-disabled|reconcile-normal|reconcile-fallback|recover-isolated|recover-primary|recover-normal --confirmed-local-lab|diagnose-rtl --confirmed-local-lab ABI CONTROL_VID|diagnose-full-layout --confirmed-local-lab SECONDS|diagnose-vid1-state --confirmed-local-lab SECONDS CONTROL_VID|diagnostics|lock-status|recover-locks --confirmed-quiescent" ;;
 esac
