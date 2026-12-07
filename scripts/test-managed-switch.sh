@@ -319,3 +319,45 @@ cmp scripts/rtl-vlan-batch.awk "$fake_root/usr/lib/gateway-failover/rtl-vlan-bat
 cmp scripts/rtl-snapshot.awk "$fake_root/usr/lib/gateway-failover/rtl-snapshot.awk"
 python3 scripts/test-rtl-live-parser.py
 echo "OK: managed-switch CLI + stock TP-Link SPA/API contract + native route/nav menu model"
+
+# Test the actual packaged rc.common boot functions without running stock
+# hardware commands. Only paths and the final start callback are fixtures.
+(
+    data="$tmp/boot-fixture"
+    run="$data/run"
+    mkdir -p "$run" "$data/managed-switch"
+    export GF_DATA_ROOT="$data" GF_RUN_ROOT="$run" GF_LIB_ROOT="$fake_root/usr/lib/gateway-failover"
+    ready="$run/ax53-managed-switch.boot-ready"
+    sed -e "s|/usr/lib/gateway-failover|$GF_LIB_ROOT|g" \
+        -e "s|/var/run/ax53-managed-switch.boot-ready|$ready|g" \
+        "$fake_root/etc/init.d/managed-switch" > "$data/managed-init"
+    sed -e "s|/usr/lib/gateway-failover|$GF_LIB_ROOT|g" \
+        -e "s|/var/run/ax53-managed-switch.boot-ready|$ready|g" \
+        "$fake_root/etc/init.d/phyport" > "$data/phy-init"
+    printf 'enabled=1\n' > "$data/managed-switch/config"
+    . "$data/managed-init"
+    start() { return 0; }
+    boot
+    [ "$(cat "$ready")" = "$(gf_boot_id_current)" ] || fail "missing current boot receipt"
+    . "$data/phy-init"
+    start() { printf 'PHY\n' >> "$data/trace"; }
+    boot
+    [ "$(cat "$data/trace")" = PHY ] || fail "PHY boot not admitted after managed success"
+    rm "$data/trace"
+    # A failed managed boot must erase prior readiness even if rcS proceeds.
+    . "$data/managed-init"
+    start() { return 1; }
+    if boot; then fail "failed managed boot accepted"; fi
+    [ ! -e "$ready" ] || fail "old readiness retained"
+    . "$data/phy-init"
+    start() { printf 'PHY\n' >> "$data/trace"; }
+    if boot; then fail "PHY boot admitted without managed readiness"; fi
+    [ ! -e "$data/trace" ] || fail "PHY started after failed managed boot"
+    printf '12345678-1234-1234-1234-123456789abc\n' > "$ready"
+    if boot; then fail "PHY boot admitted stale boot receipt"; fi
+    rm "$ready"
+    printf 'enabled=0\n' > "$data/managed-switch/config"
+    boot
+    [ "$(cat "$data/trace")" = PHY ] || fail "stock PHY boot regressed"
+)
+echo 'OK: packaged rcS managed boot receipt and PHY ordering; failed, stale and stock cases'

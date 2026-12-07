@@ -87,6 +87,22 @@ for service, methods in native_services.items():
         edits.append(("\n" + name + "() {\n", "\n" + name + "() {\n    " + marker + "\n    " +
                       extra + source + "\n    " + service_guard + "\n"))
     patch("etc/init.d/" + service, edits)
+# Preserve runtime PHY start/stop guards. Only rcS boot requires the
+# managed-switch completion receipt. Factory mode remains stock.
+patch("etc/init.d/phyport", [
+    ("\nstart() {\n", "\nboot() {\n"
+     "    . /usr/lib/gateway-failover/vendor-guard.sh || return 1\n"
+     "    local managed ready current\n"
+     "    managed=$(ax53_vendor_managed_state) || return 1\n"
+     "    if [ \"$managed\" = active ]; then\n"
+     "        . /usr/lib/gateway-failover/process-lock.sh || return 1\n"
+     "        ready=$(gf_boot_id_read /var/run/ax53-managed-switch.boot-ready) || return 1\n"
+     "        current=$(gf_boot_id_current) || return 1\n"
+     "        [ \"$ready\" = \"$current\" ] || return 1\n"
+     "    fi\n"
+     "    start\n"
+     "}\n\nstart() {\n"),
+])
 # Exactly the stock autoload list and service helper paths observed in the
 # original ROM. Keep all other module entries, including Wi-Fi/NSS drivers.
 boot_load = 'load_modules "$(ls /etc/modules.d/* | grep -v -e 33-qca-wifi-* -e button-poll)"'

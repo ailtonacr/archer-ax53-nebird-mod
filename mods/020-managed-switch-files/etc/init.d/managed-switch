@@ -3,6 +3,18 @@
 START=99
 STOP=5
 
+# rcS continues after a failed service; PHY boot must require a successful
+# managed-switch boot in this same kernel generation, not merely no intent.
+boot()
+{
+    . /usr/lib/gateway-failover/process-lock.sh || return 1
+    ready=/var/run/ax53-managed-switch.boot-ready
+    [ ! -L "$ready" ] || return 1
+    if [ -e "$ready" ]; then [ -f "$ready" ] && rm -f "$ready" || return 1; fi
+    start || return 1
+    gf_boot_id_record "$ready"
+}
+
 start()
 {
     # Interrupted or armed ownership still requires explicit recovery.
