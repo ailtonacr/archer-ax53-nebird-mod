@@ -29,7 +29,7 @@ start-dns-dhcp
 verify-fenced
 verify-local-gateway'
 ret='verify-fenced
-verify-local-gateway
+verify-return-source
 primary-ready-isolated
 stop-dns-dhcp
 stop-routing
