@@ -456,15 +456,29 @@ gf_l3_wan_dhcp_stop() {
         fi
     done
     rm -f "$GF_RUN/udhcpc.pid" "$GF_RUN/udhcpc.identity" &&
-        rm -rf "$GF_RUN/dhcp-events"
+        gf_wan_queue_reset
 }
+
+# Keep the publisher lock inode for the entire boot. An already-running
+# callback may still hold/open it after its DHCP parent has exited.
+gf_wan_queue_reset() (
+    local qdir="$GF_RUN/dhcp-events" lock
+    [ ! -L "$qdir" ] || return 1
+    [ -d "$qdir" ] || return 0
+    lock="$qdir/.seq.lock"
+    [ ! -L "$lock" ] && { [ ! -e "$lock" ] || [ -f "$lock" ]; } || return 1
+    : >> "$lock" || return 1
+    exec 8<>"$lock"
+    flock -x 8 || return 1
+    rm -f "$qdir"/ev-* "$qdir"/.ev.tmp.* "$qdir"/.seq.tmp.* "$qdir/.seq"
+)
 
 gf_l3_wan_dhcp_start() {
     local lib="${GF_LIB_ROOT:-/usr/lib/gateway-failover}" pid id n=0
     mkdir -p "$GF_RUN/dhcp-events" || return 1
     [ ! -e "$GF_RUN/udhcpc.pid" ] && [ ! -L "$GF_RUN/udhcpc.pid" ] &&
         [ ! -e "$GF_RUN/udhcpc.identity" ] && [ ! -L "$GF_RUN/udhcpc.identity" ] || return 1
-    rm -f "$GF_RUN/dhcp-events"/ev-* || return 1
+    gf_wan_queue_reset || return 1
     # Keep the actual client in foreground mode but start it asynchronously.
     # BusyBox -b may acquire a lease before daemonizing and change its PID
     # after the bound callback; a single PID for its lifetime avoids this.
