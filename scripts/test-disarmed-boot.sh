@@ -161,7 +161,28 @@ reject gf_native_switch_lock_init "$run/directory"
 # can be archived after a new boot; a manual pending operation cannot.
 cp "$data/board.conf" "$tmp/board"
 rm -rf "$backup"
-gf_control_boot_intent_write "$data/control-boot.intent" "$digest" "$previous"
+# The control intent is distinct from the ASIC owner: profile, key and
+# policy changes must invalidate interrupted automatic setup.
+printf 'synthetic platform profile\n' > "$data/platform.conf"
+printf 'mode=l2-only\n' > "$data/native-l3-boot.conf"
+printf 'mode=software-only\n' > "$data/offload-boot.conf"
+printf 'managed\n' > "$data/control-autostart.conf"
+printf '%064d\n' 123 > "$data/control.key"
+chmod 600 "$data/control.key"
+auto_digest=$(gf_control_boot_digest "$data")
+[ "$auto_digest" != "$digest" ]
+gf_control_boot_intent_write "$data/control-boot.intent" "$auto_digest" "$previous"
+cp "$data/platform.conf" "$tmp/platform"
+printf 'changed\n' >> "$data/platform.conf"
+reject gf_boot_disarmed_gate "$data" "$run"
+cp "$tmp/platform" "$data/platform.conf"
+printf 'manual\n' > "$data/control-autostart.conf"
+reject gf_boot_disarmed_gate "$data" "$run"
+printf 'managed\n' > "$data/control-autostart.conf"
+printf 'enabled\n' > "$data/wan-led.conf"
+reject gf_boot_disarmed_gate "$data" "$run"
+rm "$data/wan-led.conf"
+[ "$(gf_control_boot_digest "$data")" = "$auto_digest" ]
 gf_vid1_intent_record "$data/vid1.pending" 99 install stock "$digest" "$previous"
 gf_vid1_intent_record "$data/vid1.pending" 99 install vid1-cleared "$digest" "$previous"
 gf_boot_disarmed_gate "$data" "$run"

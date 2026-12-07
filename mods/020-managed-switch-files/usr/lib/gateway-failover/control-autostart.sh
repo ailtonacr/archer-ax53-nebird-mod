@@ -65,6 +65,33 @@ gf_control_boot_ready() {
         [ "$(gf_boot_id_read "$run/ax53-phy.boot-ready")" = "$current" ]
 }
 
+# Automatic enrollment recovery must bind the entire desired topology,
+# not just the narrower ASIC ownership identity. Never emit the key or its
+# standalone hash; only the composite digest is returned.
+gf_control_boot_digest() (
+    set -o pipefail || return 1
+    local d="$1" f h digest
+    digest=$(
+        {
+            printf '%s\n' AX53-CONTROL-BOOT-V2
+            for f in board.conf platform.conf config native-l3-boot.conf offload-boot.conf control-autostart.conf control.key ../managed-switch/config; do
+                h=$(gf_txn_hash "$d/$f") || exit 1
+                printf '%s=%s\n' "$f" "$h"
+            done
+            f=wan-led.conf
+            if [ -e "$d/$f" ] || [ -L "$d/$f" ]; then
+                h=$(gf_txn_hash "$d/$f") || exit 1
+                printf '%s=%s\n' "$f" "$h"
+            else
+                printf '%s=stock\n' "$f"
+            fi
+        } | sha256sum
+    ) || return 1
+    digest=${digest%% *}
+    case "$digest" in ''|*[!0-9a-f]*) return 1;; esac
+    [ "${#digest}" -eq 64 ] || return 1
+    printf '%s\n' "$digest"
+)
 gf_control_boot_intent_read() {
     local file="$1" digest boot extra
     if [ ! -e "$file" ] && [ ! -L "$file" ]; then echo none; return 0; fi

@@ -664,7 +664,7 @@ case "${1:-}" in
         [ "$mode" = disabled ] || die "disable monitoring and gateway ownership before editing"
         gf_journal_normal_or_absent "$JOURNAL" || die "gateway journal pending or invalid"
         [ "$(gf_lock_state "$RUNNER")" = absent ] || die "monitor runner not stopped"
-        for pending_file in "$SWITCH_PENDING" "$DATA/gateway-failover/control.pending" "$ARM" "$MONITOR_REQUEST"; do
+        for pending_file in "$SWITCH_PENDING" "$DATA/gateway-failover/control.pending" "$DATA/gateway-failover/control-boot.intent" "$ARM" "$MONITOR_REQUEST"; do
             [ ! -e "$pending_file" ] && [ ! -L "$pending_file" ] || die "network operation pending"
         done
         load_network_validators
@@ -755,7 +755,7 @@ case "${1:-}" in
             if adapter_ok; then
                 intent=$(gf_control_boot_intent_read "$d/control-boot.intent") || die "invalid automatic control intent"
                 if [ "$intent" != none ]; then
-                    [ "$intent" = "$(gf_vid1_profile_digest "$d") $(gf_boot_id_current)" ] ||
+                    [ "$intent" = "$(gf_control_boot_digest "$d") $(gf_boot_id_current)" ] ||
                         die "automatic intent does not match current ownership"
                     rm -f "$d/control-boot.intent" && sync || die "cannot finish automatic control intent"
                 fi
@@ -766,7 +766,7 @@ case "${1:-}" in
         fi
         [ ! -e "$d/control.profile" ] && [ ! -L "$d/control.profile" ] || die "orphan control ownership"
         gf_control_migrate_board_abi "$d" || die "board ABI migration refused"
-        digest=$(gf_vid1_profile_digest "$d") && boot=$(gf_boot_id_current) || die "control profile identity unavailable"
+        digest=$(gf_control_boot_digest "$d") && boot=$(gf_boot_id_current) || die "control profile identity unavailable"
         gf_control_boot_intent_write "$d/control-boot.intent" "$digest" "$boot" || die "cannot persist automatic control intent"
         bounded_adapter 90 install-vid1 || die "automatic VLAN control install incomplete"
         bounded_adapter 90 prepare-control-linux || die "automatic Linux control setup incomplete"

@@ -80,7 +80,7 @@ gf_boot_disarmed_gate() {
         boot_owner_present=yes
     fi
     if [ "$intent" != none ]; then
-        [ "${intent%% *}" = "$boot_digest" ] || return 1
+        [ "${intent%% *}" = "$(gf_control_boot_digest "$data")" ] || return 1
         [ -z "$boot_previous" ] || [ "$boot_previous" = "${intent##* }" ] || return 1
         boot_previous=${intent##* }
         boot_auto_interrupted=yes
@@ -99,7 +99,7 @@ gf_boot_disarmed_gate() {
             boot_previous=${record##* }
         else
             record=$(gf_control_boot_intent_read "$backup/control-boot.intent") || return 1
-            [ "$record" = "$boot_digest $boot_intent" ] || return 1
+            [ "$record" = "$(gf_control_boot_digest "$data") $boot_intent" ] || return 1
             boot_previous=$boot_intent
         fi
     fi
