@@ -382,40 +382,77 @@ gf_l3_wan_dhcp_identity() {
     fi
 }
 
-# Terminate controller-owned udhcpc AND sweep any orphan udhcpc running with
-# wan-dhcp.script so no orphan DHCP client can survive across transitions.
+# A process that no longer exists, has been reaped/reused, or is a zombie
+# cannot execute DHCP writes. Unreadable identity is not proof of exit.
+gf_wan_client_exited() {
+    local pid="$1" identity="$2" current line
+    [ -d "/proc/$pid" ] || return 0
+    current=$(gf_identity "$pid" 2>/dev/null) || return 1
+    [ "$current" = "$identity" ] || return 0
+    IFS= read -r line 2>/dev/null < "/proc/$pid/stat" || return 1
+    line=${line##*) }
+    case "$line" in Z\ *|X\ *|x\ *) return 0;; esac
+    return 1
+}
+
+gf_wan_client_matches() {
+    local pid="$1" identity="$2"
+    [ "$(gf_identity "$pid" 2>/dev/null || :)" = "$identity" ] || return 1
+    [ -r "/proc/$pid/cmdline" ] || return 1
+    tr '\000' '\n' < "/proc/$pid/cmdline" 2>/dev/null | awk -v s="${GF_LIB_ROOT:-/usr/lib/gateway-failover}/wan-dhcp.script" -v wan="$GF_WAN" '
+        NR==1 && ($0=="udhcpc" || $0=="/sbin/udhcpc") {u=1}
+        previous=="-s" && $0==s {cb=1}
+        previous=="-i" && $0==wan {iface=1}
+        {previous=$0}
+        END {exit !(u && cb && iface)}' || return 1
+    [ "$(gf_identity "$pid" 2>/dev/null || :)" = "$identity" ]
+}
+
+gf_wan_client_stop() {
+    local pid="$1" identity="$2" n=0
+    gf_wan_client_exited "$pid" "$identity" && return 0
+    gf_wan_client_matches "$pid" "$identity" || return 1
+    kill "$pid" 2>/dev/null || { gf_wan_client_exited "$pid" "$identity"; return $?; }
+    until gf_wan_client_exited "$pid" "$identity"; do
+        [ "$n" -lt 5 ] || break
+        n=$((n+1)); sleep 1
+    done
+    gf_wan_client_exited "$pid" "$identity" && return 0
+    gf_wan_client_matches "$pid" "$identity" || return 1
+    kill -9 "$pid" 2>/dev/null || { gf_wan_client_exited "$pid" "$identity"; return $?; }
+    n=0
+    until gf_wan_client_exited "$pid" "$identity"; do
+        [ "$n" -lt 5 ] || return 1
+        n=$((n+1)); sleep 1
+    done
+}
+
 gf_l3_wan_dhcp_stop() {
-    local pid id n=0 f cpid before
+    local pid id f
+    # Stop the recorded client first, then check for orphaned clients. Keep
+    # ownership and queue records if any verified client cannot be stopped.
     if pid=$(gf_l3_wan_dhcp_pid 2>/dev/null); then
-        id=$(gf_identity "$pid" 2>/dev/null || :)
-        if [ -n "$id" ] && [ "$(gf_l3_wan_dhcp_pid 2>/dev/null || :)" = "$pid" ] &&
-            [ "$(gf_identity "$pid" 2>/dev/null || :)" = "$id" ]; then
-            kill "$pid" 2>/dev/null || :
-            while [ -d "/proc/$pid" ] && [ "$(gf_identity "$pid" 2>/dev/null || :)" = "$id" ] && [ "$n" -lt 5 ]; do
-                n=$((n + 1)); sleep 1
-            done
-            [ "$(gf_identity "$pid" 2>/dev/null || :)" != "$id" ] || kill -9 "$pid" 2>/dev/null || :
-        fi
+        id=$(gf_identity "$pid") || return 1
+        gf_wan_client_stop "$pid" "$id" || return 1
     fi
     for f in /proc/[0-9]*/cmdline; do
         [ -r "$f" ] || continue
-        cpid=${f#/proc/}; cpid=${cpid%/cmdline}
-        [ "$cpid" -gt 1 ] 2>/dev/null || continue
-        if tr '\000' '\n' < "$f" 2>/dev/null | awk -v s="${GF_LIB_ROOT:-/usr/lib/gateway-failover}/wan-dhcp.script" -v wan="$GF_WAN" '
-            NR==1 && ($0=="udhcpc" || $0=="/sbin/udhcpc") {u=1}
-            previous=="-s" && $0==s {cb=1}
-            previous=="-i" && $0==wan {iface=1}
-            {previous=$0}
-            END {exit !(u && cb && iface)}'; then
-            before=$(gf_identity "$cpid" 2>/dev/null || :)
-            [ -n "$before" ] || continue
-            kill "$cpid" 2>/dev/null || :
-            sleep 1
-            [ "$(gf_identity "$cpid" 2>/dev/null || :)" != "$before" ] || kill -9 "$cpid" 2>/dev/null || :
+        pid=${f#/proc/}; pid=${pid%/cmdline}
+        id=$(gf_identity "$pid" 2>/dev/null) || continue
+        if gf_wan_client_matches "$pid" "$id"; then
+            gf_wan_client_stop "$pid" "$id" || return 1
         fi
     done
-    rm -f "$GF_RUN/udhcpc.pid" "$GF_RUN/udhcpc.identity"
-    rm -rf "$GF_RUN/dhcp-events" 2>/dev/null || :
+    for f in /proc/[0-9]*/cmdline; do
+        [ -r "$f" ] || continue
+        pid=${f#/proc/}; pid=${pid%/cmdline}
+        id=$(gf_identity "$pid" 2>/dev/null) || continue
+        if gf_wan_client_matches "$pid" "$id"; then
+            return 1
+        fi
+    done
+    rm -f "$GF_RUN/udhcpc.pid" "$GF_RUN/udhcpc.identity" &&
+        rm -rf "$GF_RUN/dhcp-events"
 }
 
 gf_l3_wan_dhcp_start() {
@@ -741,15 +778,15 @@ gf_l3_claim() {
     gf_legacy_off || return 1
     if [ "$GF_WAN_MODE" = dhcp ]; then
         mkdir -p "$GF_RUN" || return 1
-        gf_wan_lease_clear
-        gf_l3_wan_dhcp_stop
+        gf_l3_wan_dhcp_stop || return 1
+        gf_wan_lease_clear || return 1
         gf_wan_addrs_clear_owned || return 1
         gf_ip link set "$GF_WAN" up || return 1
         gf_l3_wan_dhcp_start || return 1
         while ! gf_wan_applied_load 2>/dev/null; do
             gf_wan_process_events claim >/dev/null 2>&1 || :
             if gf_wan_applied_load 2>/dev/null; then break; fi
-            [ "$n" -lt 15 ] || { gf_l3_wan_dhcp_stop; gf_wan_deconfig_apply >/dev/null 2>&1 || :; return 1; }
+            [ "$n" -lt 15 ] || { gf_l3_wan_dhcp_stop || return 1; gf_wan_deconfig_apply >/dev/null 2>&1 || :; return 1; }
             n=$((n + 1)); sleep 1
         done
         gf_ip addr add "$GF_GW/24" dev "$GF_LAN" &&
@@ -943,13 +980,13 @@ gf_l3_release() {
     [ ! -e "$GF_RUN/dnsmasq.pid" ] && [ ! -e "$GF_RUN/dnsmasq.identity" ] || return 1
     [ "$(gf_forwarding_get)" = 0 ] || return 1
     if [ "$GF_WAN_MODE" = dhcp ]; then
-        gf_l3_wan_dhcp_stop
+        gf_l3_wan_dhcp_stop || return 1
         gf_legacy_release &&
         gf_addr_remove "$GF_LAN" "$GF_GW/24" &&
         gf_wan_addrs_clear_owned &&
         gf_wan_lease_clear
     else
-        gf_l3_wan_dhcp_stop
+        gf_l3_wan_dhcp_stop || return 1
         gf_legacy_release &&
         gf_addr_remove "$GF_LAN" "$GF_GW/24" &&
         { [ -z "$GF_WAN_IP" ] || gf_addr_remove "$GF_WAN" "$GF_WAN_IP/$GF_WAN_PREFIX"; } &&
@@ -961,7 +998,7 @@ gf_l3_release() {
 }
 
 gf_l3_recover() {
-    gf_l3_wan_dhcp_stop
+    gf_l3_wan_dhcp_stop || return 1
     gf_l3_stop_dns && gf_l3_stop_routing && gf_l3_release && gf_l3_off
 }
 
