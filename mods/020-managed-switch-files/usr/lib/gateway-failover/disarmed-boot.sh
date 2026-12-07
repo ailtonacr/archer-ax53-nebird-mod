@@ -158,3 +158,44 @@ gf_boot_archive_disarmed() {
     rm -f "$data/vid1.owner" && sync || return 1
     rm -f "$data/control-boot.intent" && sync
 }
+
+# Journal for canonical L2 application at boot, distinct from an ordinary
+# runtime apply or an operation that installed failover ownership.
+gf_boot_apply_record() {
+    local managed="$1" boot digest
+    gf_managed_profile_matches "$managed/config" || return 1
+    boot=$(gf_boot_id_current) && digest=$(gf_txn_hash "$managed/config") || return 1
+    printf 'apply-boot:%s:%s\n' "$boot" "$digest"
+}
+gf_boot_apply_read() {
+    local file="$1" record
+    gf_txn_regular "$file" && [ "$(wc -c < "$file")" -eq 113 ] || return 1
+    IFS= read -r record < "$file" || return 1
+    printf '%s\n' "$record" | LC_ALL=C awk -F: '
+        NF==3 && $1=="apply-boot" && length($2)==36 &&
+        $2~/^[a-f0-9]+-[a-f0-9]+-[a-f0-9]+-[a-f0-9]+-[a-f0-9]+$/ &&
+        length($3)==64 && $3~/^[a-f0-9]+$/ {
+            split($2,a,"-")
+            if(length(a[1])==8 && length(a[2])==4 && length(a[3])==4 &&
+               length(a[4])==4 && length(a[5])==12){print $2, $3;ok=1}
+        } END{exit !(NR==1 && ok)}'
+}
+gf_boot_apply_gate() {
+    local managed="$1" data="$2" run="$3" record current digest file
+    gf_managed_profile_matches "$managed/config" || return 1
+    gf_journal_normal_or_absent "$data/journal" || return 1
+    for file in "$data/vid1.owner" "$data/vid1.pending" "$data/control.profile" \
+        "$data/control.pending" "$data/control-boot.intent" \
+        "$run/gateway-failover.monitor-request" "$run/gateway-failover.monitor-active"; do
+        gf_boot_absent "$file" || return 1
+    done
+    [ "$(gf_lock_state "$run/gateway-failover.runner")" = absent ] || return 1
+    if ! gf_boot_absent "$data/config"; then
+        gf_txn_regular "$data/config" || return 1
+        [ "$(sed -n 's/^mode=//p' "$data/config")" = disabled ] ||
+            [ "$(sed -n 's/^mode=//p' "$data/config")" = observe ] || return 1
+    fi
+    record=$(gf_boot_apply_read "$managed/transition.pending") || return 1
+    current=$(gf_boot_id_current) && digest=$(gf_txn_hash "$managed/config") || return 1
+    [ "${record%% *}" != "$current" ] && [ "${record#* }" = "$digest" ]
+}

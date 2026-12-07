@@ -15,7 +15,7 @@ ax53_vendor_policy_allows() {
     if [ -e "$switch_pending" ]; then
         [ -f "$switch_pending" ] && [ "$(wc -c < "$switch_pending")" -le 128 ] || return 1
         switch_intent=$(cat "$switch_pending") || return 1
-        case "$switch_intent" in boot-reconcile:*) return 1;; esac
+        case "$switch_intent" in boot-reconcile:*|apply-boot:*) return 1;; esac
     fi
     . "${GF_LIB_ROOT:-/usr/lib/gateway-failover}/process-lock.sh" || return 1
     gf_journal_normal_or_absent "$data/journal" || return 1

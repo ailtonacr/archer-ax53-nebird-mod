@@ -495,6 +495,8 @@ Usage:
   ax53-switch physical-status
   ax53-switch boot-reconcile (internal disarmed boot recovery)
   ax53-switch boot-reconcile-early (internal interrupted boot recovery)
+  ax53-switch boot-apply (internal canonical L2 boot)
+  ax53-switch boot-apply-recover (internal interrupted canonical L2 boot)
   ax53-switch set <wan_vid|lan_vid|trunk_port|access_ports|cpu_lan|cpu_wan> <value>
   ax53-switch configure <wan_vid> <lan_vid> <trunk_port> "<access_ports>" <cpu_lan> <cpu_wan>
   ax53-switch apply [--force]
@@ -618,16 +620,77 @@ boot_reconcile_disarmed()
     printf '%s\n' "$raw" | gf_boot_layout "$GF_CONTROL_VID" baseline || die "boot baseline verification failed"
     finish_change
 )
+# Both boot stages hold the custom network lock. No L3 ownership or
+# ambiguous transition is ever admitted through the L2 recovery path.
+boot_apply_managed()
+(
+    set +f
+    local stage="$1" lib=/usr/lib/gateway-failover
+    local freeze="$RUN_ROOT/gateway-failover.arm.pending" raw reset=no n=0
+    . "$lib/managed-profile.sh"
+    . "$lib/transaction-profile.sh"
+    . "$lib/control-profile.sh"
+    . "$lib/disarmed-boot.sh"
+    . "$lib/vendor-guard.sh"
+    [ "$TP_DATA_ROOT" = /tp_data ] &&
+        awk '$2=="/tp_data" && $3=="ubifs"{n++}END{exit !(n==1)}' /proc/mounts ||
+        die "persistent data unavailable"
+    guard_failover
+    gf_managed_profile_matches "$CONF" || die "unsupported boot profile"
+    case "$stage" in
+        fresh) gf_boot_absent "$PENDING" || die "boot transaction pending";;
+        recover) gf_boot_apply_gate "$STATE_DIR" "$FAILOVER_DIR" "$RUN_ROOT" ||
+            die "interrupted apply is not eligible for recovery";;
+        *) die "invalid apply stage";;
+    esac
+    control=99
+    if ! gf_boot_absent "$FAILOVER_DIR/board.conf"; then
+        gf_control_load "$FAILOVER_DIR/board.conf" || die "invalid board profile"
+        control=$GF_CONTROL_VID
+    fi
+    gf_boot_absent "$freeze" || die "writer freeze already present"
+    (set -C; cat "$NETWORK_LOCK/owner" > "$freeze") || die "cannot freeze writers"
+    trap 'rm -f "$freeze"' EXIT
+    trap 'exit 1' HUP INT TERM PIPE
+    until ax53_vendor_quiescent; do
+        [ "$n" -lt 4 ] || die "stock writer active"
+        n=$((n+1)); sleep 1
+    done
+    gf_native_switch_lock_init "$RUN_ROOT/switch-set.lock" || die "native lock unavailable"
+    if [ "$stage" = recover ]; then
+        gf_boot_apply_gate "$STATE_DIR" "$FAILOVER_DIR" "$RUN_ROOT" || die "apply recovery identity changed"
+        raw=$(timeout -k 2 20 /usr/lib/managed-switch/rtl-readback 2 4094 "$control") || die "apply reset readback unavailable"
+        if printf '%s\n' "$raw" | gf_boot_layout "$control" reset; then
+            reset=yes
+        else
+            printf '%s\n' "$raw" | gf_boot_layout "$control" baseline ||
+                die "unknown ASIC state; interrupted apply preserved"
+        fi
+    else
+        record=$(gf_boot_apply_record "$STATE_DIR") || die "cannot identify boot apply"
+        begin_change "$record"
+        reset=yes
+    fi
+    if [ "$reset" = yes ]; then
+        apply_profile || die "boot apply failed; intent retained"
+    fi
+    raw=$(timeout -k 2 20 /usr/lib/managed-switch/rtl-readback 2 4094 "$control") || die "boot baseline readback unavailable"
+    printf '%s\n' "$raw" | gf_boot_layout "$control" baseline || die "boot baseline verification failed"
+    ax53_vendor_quiescent || die "writer appeared during verification"
+    finish_change
+    rm -f "$RUN_ROOT/ax53-reapply.required"
+)
+
 cmd="${1:-}"
 case "$cmd" in
-    init|check|status|physical-status|boot-reconcile|boot-reconcile-early|set|configure|apply|activate|enable|disable|rollback)
+    init|check|status|physical-status|boot-reconcile|boot-reconcile-early|boot-apply|boot-apply-recover|set|configure|apply|activate|enable|disable|rollback)
         acquire_network
         ensure_config
         ;;
     *) usage; exit 2;;
 esac
 case "$cmd" in
-    init|check|status|physical-status|boot-reconcile|boot-reconcile-early) ;;
+    init|check|status|physical-status|boot-reconcile|boot-reconcile-early|boot-apply|boot-apply-recover) ;;
     *)
         guard_failover
         if [ -e "$PENDING" ] || [ -L "$PENDING" ]; then
@@ -668,6 +731,12 @@ case "$cmd" in
         stage=normal
         [ "$cmd" != boot-reconcile-early ] || stage=early
         boot_reconcile_disarmed "$stage" || die "boot recovery stopped"
+        ;;
+    boot-apply|boot-apply-recover)
+        [ "$#" = 1 ] && [ -z "$TEST_LOG" ] || die "boot apply requires live device"
+        stage=fresh
+        [ "$cmd" != boot-apply-recover ] || stage=recover
+        boot_apply_managed "$stage" || die "boot apply stopped"
         ;;
     apply)
         case "${2:-}" in

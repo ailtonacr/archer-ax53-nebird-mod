@@ -3,6 +3,13 @@ START=20
 boot() {
     d=/tp_data/gateway-failover
     pending=/tp_data/managed-switch/transition.pending
+    if [ -f "$pending" ] && [ ! -L "$pending" ] && grep -q '^apply-boot:' "$pending"; then
+        /usr/sbin/ax53-switch boot-apply-recover || {
+            logger -t ax53-switch "interrupted canonical boot apply refused; evidence preserved"
+            return 1
+        }
+        return 0
+    fi
     if [ -e "$d/control-boot.intent" ] || [ -L "$d/control-boot.intent" ] ||
         { [ -f "$pending" ] && [ ! -L "$pending" ] && grep -q '^boot-reconcile:' "$pending"; }; then
         /usr/sbin/ax53-switch boot-reconcile-early || {

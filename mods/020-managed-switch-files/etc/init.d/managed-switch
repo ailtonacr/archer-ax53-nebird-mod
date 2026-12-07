@@ -40,8 +40,16 @@ start()
         /etc/init.d/gateway-failover start
         return $?
     fi
+    if [ "${1:-}" = boot ]; then
+        . /usr/lib/gateway-failover/managed-profile.sh || return 1
+        if gf_managed_profile_matches /tp_data/managed-switch/config; then
+            /usr/sbin/ax53-switch boot-apply
+        else
+            /usr/sbin/ax53-switch apply
+        fi
+        return $?
+    fi
     /usr/sbin/ax53-switch apply || return 1
-    [ "${1:-}" != boot ] || return 0
     /etc/init.d/gateway-failover start
 }
 

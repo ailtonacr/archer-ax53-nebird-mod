@@ -199,4 +199,19 @@ cp "$tmp/platform" "$data/platform.conf"
 gf_boot_disarmed_gate "$data" "$run"
 rm "$managed/transition.pending"
 reject gf_boot_disarmed_gate "$data" "$run"
-echo 'PASS: disarmed boot recovery, automatic interrupted enrollment, board ABI, ownership, archive and native lock'
+# A typed canonical apply record can be recovered only after reboot,
+# with the original switch profile and no other transition or ownership.
+( current=$previous; gf_boot_apply_record "$managed" ) > "$managed/transition.pending"
+gf_boot_apply_gate "$managed" "$data" "$run"
+reject ax53_vendor_policy_allows
+( current=$previous; reject gf_boot_apply_gate "$managed" "$data" "$run" )
+cp "$managed/config" "$tmp/managed-original"
+printf '# changed bytes\n' >> "$managed/config"
+reject gf_boot_apply_gate "$managed" "$data" "$run"
+cp "$tmp/managed-original" "$managed/config"
+printf 'stable:FAILOVER\n' > "$data/journal"
+reject gf_boot_apply_gate "$managed" "$data" "$run"
+rm "$data/journal"
+printf 'apply\n' > "$managed/transition.pending"
+reject gf_boot_apply_gate "$managed" "$data" "$run"
+echo 'PASS: disarmed boot recovery, automatic interrupted enrollment, typed boot apply, board ABI, ownership, archive and native lock'

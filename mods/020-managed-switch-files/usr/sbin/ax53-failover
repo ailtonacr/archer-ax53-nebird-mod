@@ -85,7 +85,7 @@ acquire() {
             [ ! -e "$DATA/gateway-failover/control-boot.intent" ] && [ ! -L "$DATA/gateway-failover/control-boot.intent" ] || die "automatic control boot pending"
             if [ -e "$SWITCH_PENDING" ] || [ -L "$SWITCH_PENDING" ]; then
                 [ -f "$SWITCH_PENDING" ] && [ ! -L "$SWITCH_PENDING" ] || die "invalid switch intent"
-                case "$(cat "$SWITCH_PENDING")" in boot-reconcile:*) die "boot recovery pending";; esac
+                case "$(cat "$SWITCH_PENDING")" in boot-reconcile:*|apply-boot:*) die "boot recovery pending";; esac
             fi;;
     esac
     # An unresolved physical migration blocks configuration and ownership
