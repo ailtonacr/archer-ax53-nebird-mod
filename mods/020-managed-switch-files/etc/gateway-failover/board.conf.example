@@ -4,4 +4,6 @@
 control_vid=
 control_ip=
 peer_ip=
-firmware_sha256=
+# Stable board ABI; the full image still binds the commissioning receipt.
+# For legacy exact-image profiles use firmware_sha256 instead (not both).
+board_abi=ax53-v1-rtl8367s-1

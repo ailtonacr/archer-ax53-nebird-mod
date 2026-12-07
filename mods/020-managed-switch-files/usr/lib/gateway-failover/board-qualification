@@ -28,9 +28,15 @@ gf_control_load "$DATA/board.conf" || fail "missing/invalid board.conf"
 gf_l3_load "$DATA/platform.conf" || fail "missing/invalid platform.conf"
 firmware_matches() {
     local digest
-    digest=$(sha256sum /etc/partition_config/soft-version) || return 1
-    [ "${digest%% *}" = "$GF_FIRMWARE_HASH" ] || return 1
-    grep -Eq '^soft_ver:1\.7\.1.*(20260213|switch mod)' /etc/partition_config/soft-version
+    grep -Eq '^soft_ver:1\.7\.1.*(20260213|switch mod)' /etc/partition_config/soft-version || return 1
+    if [ -n "$GF_BOARD_ABI" ]; then
+        [ "$GF_BOARD_ABI" = ax53-v1-rtl8367s-1 ] || return 1
+        digest=$(sha256sum /lib/modules/4.4.60/qca-ssdk.ko) || return 1
+        [ "${digest%% *}" = f7f8c2968a11fdf3ec8e85ea59e8e476315f84a0a0f773541a5a27a5401fb428 ]
+    else
+        digest=$(sha256sum /etc/partition_config/soft-version) || return 1
+        [ "${digest%% *}" = "$GF_FIRMWARE_HASH" ]
+    fi
 }
 # Each decision consumes one fresh canonical classification. Never try
 # every possible state with a separate ASIC scan.
@@ -96,7 +102,7 @@ prepare_ecm() {
     # arbitrary holders. Refuse an incomplete plan BEFORE the first stop.
     plan=$(gf_offload_stop_plan /proc/modules /sys/module) || return 1
     [ -n "$plan" ] || return 1
-    if printf '%s\n' "$plan" | grep -Fxq stop-shortcut-fe; then
+    if printf '%s\n' "$plan" | awk -v needle=stop-shortcut-fe '$0==needle {found=1} END{exit !found}' ; then
         remaining=$(gf_offload_stop_plan /proc/modules /sys/module) || return 1
         [ "$remaining" = "$plan" ] && [ -x /etc/init.d/shortcut-fe ] || return 1
         /etc/init.d/shortcut-fe stop || return 1
@@ -104,7 +110,7 @@ prepare_ecm() {
         remaining=$(gf_offload_stop_plan /proc/modules /sys/module) || return 1
         [ "$remaining" = "$(printf '%s\n' "$plan" | sed '/^stop-shortcut-fe$/d')" ] || return 1
     fi
-    if printf '%s\n' "$plan" | grep -Fxq stop-qca-nss-ecm; then
+    if printf '%s\n' "$plan" | awk -v needle=stop-qca-nss-ecm '$0==needle {found=1} END{exit !found}' ; then
         remaining=$(gf_offload_stop_plan /proc/modules /sys/module) || return 1
         [ "$remaining" = stop-qca-nss-ecm ] &&
             [ -d /sys/module/ecm ] && [ -x /etc/init.d/qca-nss-ecm ] || return 1
@@ -547,6 +553,7 @@ case "${1:-}" in
     verify-layout) [ "$#" -eq 3 ] && [ "$3" = "$GF_CONTROL_VID" ] && layout_matches "$2";;
     verify-native-services-off) native_off && ax53_vendor_quiescent;;
     verify-l3-off) native_off && gf_l3_off;;
+    verify-disarmed-boot-clean) control_linux_absent && native_off && gf_l3_off && ax53_vendor_quiescent;;
     verify-l3-fallback) native_off && owned_rules && gf_probe_available && gf_l3_verify;;
     verify-recovery-ownership)
         [ "$#" -eq 2 ] && [ "$2" = "$DATA/transaction.profile" ] &&

@@ -7,6 +7,15 @@ ax53_vendor_policy_allows() {
         [ ! -e "$run/gateway-failover.arm.pending" ] && [ ! -L "$run/gateway-failover.arm.pending" ] &&
         [ ! -e "$data/control.pending" ] && [ ! -L "$data/control.pending" ] &&
         [ ! -e "$data/vid1.pending" ] && [ ! -L "$data/vid1.pending" ] || return 1
+    # A disarmed boot recovery has durable intent even after the owner is
+    # archived. Keep stock writers fenced until verified baseline publication.
+    local switch_pending="$data/../managed-switch/transition.pending" switch_intent
+    [ ! -L "$switch_pending" ] || return 1
+    if [ -e "$switch_pending" ]; then
+        [ -f "$switch_pending" ] && [ "$(wc -c < "$switch_pending")" -le 128 ] || return 1
+        switch_intent=$(cat "$switch_pending") || return 1
+        case "$switch_intent" in boot-reconcile:*) return 1;; esac
+    fi
     . "${GF_LIB_ROOT:-/usr/lib/gateway-failover}/process-lock.sh" || return 1
     gf_journal_normal_or_absent "$data/journal" || return 1
     [ ! -L "$data/config" ] || return 1

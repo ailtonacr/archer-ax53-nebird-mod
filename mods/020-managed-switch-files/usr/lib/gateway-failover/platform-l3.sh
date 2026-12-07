@@ -285,7 +285,7 @@ gf_l3_dns_pid() {
     identity=$(gf_identity "$pid") || return 1
     [ "$identity" = "$recorded" ] || return 1
     [ -r "/proc/$pid/cmdline" ] &&
-        tr '\000' '\n' < "/proc/$pid/cmdline" | grep -Fxq "$GF_RUN/dnsmasq.conf" || return 1
+        tr '\000' '\n' < "/proc/$pid/cmdline" | awk -v needle="$GF_RUN/dnsmasq.conf" '$0==needle {found=1} END{exit !found}' || return 1
     identity=$(gf_identity "$pid") || return 1
     [ "$identity" = "$recorded" ] || return 1
     printf '%s\n' "$pid"
@@ -296,7 +296,7 @@ gf_l3_dns_record() {
     pid=$(cat "$GF_RUN/dnsmasq.pid") || return 1
     identity=$(gf_identity "$pid") || return 1
     [ -r "/proc/$pid/cmdline" ] &&
-        tr '\000' '\n' < "/proc/$pid/cmdline" | grep -Fxq "$GF_RUN/dnsmasq.conf" || return 1
+        tr '\000' '\n' < "/proc/$pid/cmdline" | awk -v needle="$GF_RUN/dnsmasq.conf" '$0==needle {found=1} END{exit !found}' || return 1
     printf '%s\n' "$identity" > "$GF_RUN/dnsmasq.identity"
 }
 gf_dns_config() {
@@ -395,7 +395,7 @@ gf_remove_chain() {
     gf_ipt -t "$table" -F "$chain" &&
     gf_ipt -t "$table" -X "$chain" || return 1
     listing=$(gf_ipt -t "$table" -S) || return 1
-    ! printf '%s\n' "$listing" | grep -Fxq -- "-N $chain"
+    printf '%s\n' "$listing" | awk -v needle="-N $chain" '$0==needle {found=1} END{exit found ? 1 : 0}'
 }
 gf_l3_routing_dns_off() {
     [ ! -e "$GF_RUN/dnsmasq.pid" ] && [ ! -e "$GF_RUN/dnsmasq.identity" ] &&

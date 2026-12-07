@@ -86,7 +86,7 @@ gf_observer_pid() {
     [ "$(gf_proc_start "$pid")" = "$start" ] || return 1
     [ -r "/proc/$pid/cmdline" ] || return 1
     # Both the executable argument and the observe-only runner verb must match.
-    tr '\000' '\n' < "/proc/$pid/cmdline" | grep -Fxq /usr/sbin/ax53-failover || return 1
+    tr '\000' '\n' < "/proc/$pid/cmdline" | awk -v needle=/usr/sbin/ax53-failover '$0==needle {found=1} END{exit !found}' || return 1
     case "${2:-}" in
         observe) verb=run;;
         auto) verb=run-auto;;
@@ -204,3 +204,14 @@ gf_boot_id_record() {
     fi
     sync && [ "$(gf_boot_id_read "$file")" = "$value" ]
 }
+
+# Initialize the shared native lock inode only when absent.
+gf_native_switch_lock_init() (
+    umask 077
+    local file="$1"
+    [ ! -L "$file" ] || return 1
+    if [ ! -e "$file" ]; then
+        (set -C; : > "$file") 2>/dev/null || :
+    fi
+    [ -f "$file" ] && [ ! -L "$file" ]
+)

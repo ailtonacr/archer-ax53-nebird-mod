@@ -1,0 +1,146 @@
+#!/bin/sh
+# Host-only fixtures. Never call the live switch or write network interfaces.
+set -eu
+ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+LIB="$ROOT/mods/020-managed-switch-files/usr/lib/gateway-failover"
+for name in process-lock.sh control-profile.sh managed-profile.sh transaction-profile.sh vid1-transition.sh disarmed-boot.sh vendor-guard.sh; do
+    . "$LIB/$name"
+done
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT HUP INT TERM
+data="$tmp/gateway-failover"
+run="$tmp/run"
+managed="$tmp/managed-switch"
+mkdir "$data" "$run" "$managed"
+GF_DATA_ROOT="$tmp"; GF_RUN_ROOT="$run"; GF_LIB_ROOT="$LIB"
+export GF_DATA_ROOT GF_RUN_ROOT GF_LIB_ROOT
+previous=12345678-1234-1234-1234-123456789abc
+current=87654321-4321-4321-4321-cba987654321
+gf_boot_id_current(){ printf '%s\n' "$current"; }
+reject(){ if "$@"; then echo "Unexpected success: $*" >&2; exit 1; fi; }
+cat > "$data/config" <<'CONFIG'
+mode=disabled
+interval=5
+fail_samples=6
+recovery_samples=24
+auto_return=0
+CONFIG
+cat > "$managed/config" <<'CONFIG'
+enabled=1
+profile=router-on-a-stick
+wan_vid=4094
+lan_vid=2
+trunk_port=1
+access_ports="2 3 4"
+cpu_lan=1
+cpu_wan=0
+CONFIG
+cat > "$data/board.conf" <<'CONFIG'
+control_vid=99
+control_ip=192.168.250.1
+peer_ip=192.168.250.2
+board_abi=ax53-v1-rtl8367s-1
+CONFIG
+gf_control_load "$data/board.conf"
+[ "$GF_BOARD_ABI" = ax53-v1-rtl8367s-1 ] && [ -z "$GF_FIRMWARE_HASH" ]
+cp "$data/board.conf" "$tmp/abi"
+sed 's/ax53-v1-rtl8367s-1/ax53-v1-rtl8367s-2/' "$tmp/abi" > "$tmp/bad"
+reject gf_control_load "$tmp/bad"
+sed '/^board_abi=/d' "$tmp/abi" > "$tmp/legacy"
+printf 'firmware_sha256=%064d\n' 1 >> "$tmp/legacy"
+gf_control_load "$tmp/legacy"
+[ -z "$GF_BOARD_ABI" ] && [ "${#GF_FIRMWARE_HASH}" -eq 64 ]
+cat "$tmp/abi" >> "$tmp/legacy"
+reject gf_control_load "$tmp/legacy"
+cp "$data/board.conf" "$data/control.profile"
+digest=$(gf_vid1_profile_digest "$data")
+printf '99 install primary %s %s\n' "$digest" "$previous" > "$data/vid1.owner"
+gf_boot_disarmed_gate "$data" "$run"
+[ "$boot_intent" = none ] && [ "$boot_owner_present" = yes ]
+# Refuse armed/observe, wrong boot, corrupted or unrelated durable state.
+for mode in auto lab observe; do
+    sed "s/^mode=disabled/mode=$mode/" "$data/config" > "$tmp/config"
+    cp "$data/config" "$tmp/disabled"
+    cp "$tmp/config" "$data/config"
+    reject gf_boot_disarmed_gate "$data" "$run"
+    cp "$tmp/disabled" "$data/config"
+done
+( current=$previous; reject gf_boot_disarmed_gate "$data" "$run" )
+( gf_boot_id_current(){ return 1; }; reject gf_boot_disarmed_gate "$data" "$run" )
+for file in "$data/vid1.pending" "$data/control.pending" "$run/gateway-failover.monitor-request"; do
+    : > "$file"
+    reject gf_boot_disarmed_gate "$data" "$run"
+    rm "$file"
+done
+printf 'stable:FAILOVER\n' > "$data/journal"
+reject gf_boot_disarmed_gate "$data" "$run"
+rm "$data/journal"
+printf 'apply\n' > "$managed/transition.pending"
+reject gf_boot_disarmed_gate "$data" "$run"
+rm "$managed/transition.pending"
+printf 'bad\n' >> "$data/control.profile"
+reject gf_boot_disarmed_gate "$data" "$run"
+cp "$data/board.conf" "$data/control.profile"
+cat > "$tmp/reset" <<'LAYOUT'
+vlan|1|196639|196639
+vlan|2|0|0
+vlan|3|0|0
+vlan|4|0|0
+vlan|5|0|0
+vlan|4094|0|0
+vlan|99|0|0
+port|0|1|0
+port|1|1|0
+port|2|1|0
+port|3|1|0
+port|4|1|0
+port|16|1|0
+port|17|1|0
+ingress|1961|223
+LAYOUT
+gf_boot_layout 99 reset < "$tmp/reset"
+reject gf_boot_layout 99 baseline < "$tmp/reset"
+sed -e 's/vlan|2|0|0/vlan|2|65566|28/' -e 's/vlan|4094|0|0/vlan|4094|3|1/' \
+    -e 's/port|0|1|0/port|0|4094|0/' -e 's/port|1|1|0/port|1|2|0/' \
+    -e 's/port|2|1|0/port|2|2|0/' -e 's/port|3|1|0/port|3|2|0/' \
+    -e 's/port|4|1|0/port|4|2|0/' -e 's/port|16|1|0/port|16|1|1/' "$tmp/reset" > "$tmp/baseline"
+gf_boot_layout 99 baseline < "$tmp/baseline"
+reject gf_boot_layout 99 reset < "$tmp/baseline"
+sed 's/vlan|99|0|0/vlan|99|3|1/' "$tmp/reset" > "$tmp/dirty"
+reject gf_boot_layout 99 reset < "$tmp/dirty"
+sed '$d' "$tmp/reset" > "$tmp/short"
+reject gf_boot_layout 99 reset < "$tmp/short"
+# Interrupted recovery: durable intent still fences stock after archive.
+gf_boot_disarmed_gate "$data" "$run"
+printf 'boot-reconcile:%s\n' "$previous" > "$managed/transition.pending"
+gf_boot_disarmed_gate "$data" "$run"
+[ "$boot_intent" = "$previous" ]
+reject ax53_vendor_policy_allows
+printf 'receipt\n' > "$data/commissioned.digest"
+printf 'receipt\n' > "$data/lab-return.digest"
+gf_boot_archive_disarmed "$data"
+backup="$data/recovery-boot-$previous"
+[ ! -e "$data/vid1.owner" ] && [ ! -e "$data/control.profile" ]
+[ ! -e "$data/commissioned.digest" ] && [ ! -e "$data/lab-return.digest" ]
+[ -f "$backup/vid1.owner" ] && [ -f "$backup/control.profile" ]
+gf_boot_disarmed_gate "$data" "$run"
+[ "$boot_owner_present" = no ]
+reject ax53_vendor_policy_allows
+printf 'bad\n' >> "$backup/managed.conf"
+reject gf_boot_disarmed_gate "$data" "$run"
+cp "$managed/config" "$backup/managed.conf"
+gf_boot_disarmed_gate "$data" "$run"
+rm "$managed/transition.pending"
+reject gf_boot_disarmed_gate "$data" "$run"
+ax53_vendor_policy_allows
+# Lock creation is idempotent and never truncates a native inode.
+lock="$run/switch-set.lock"
+gf_native_switch_lock_init "$lock"
+printf 'preserve\n' > "$lock"
+gf_native_switch_lock_init "$lock"
+[ "$(cat "$lock")" = preserve ]
+ln -s "$lock" "$run/link"
+reject gf_native_switch_lock_init "$run/link"
+mkdir "$run/directory"
+reject gf_native_switch_lock_init "$run/directory"
+echo 'PASS: disarmed boot recovery, board ABI, ownership, archive and native lock'

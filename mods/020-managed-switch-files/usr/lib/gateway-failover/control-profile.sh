@@ -15,7 +15,7 @@ gf_control_load() {
                 (a[1]==192 && a[2]==168 && a[3]!=0 && a[3]!=10)
         }
         /^#/ || /^$/ {next}
-        NF!=2 || $1 !~ /^(control_vid|control_ip|peer_ip|firmware_sha256)$/ || seen[$1]++ {bad=1;next}
+        NF!=2 || $1 !~ /^(control_vid|control_ip|peer_ip|firmware_sha256|board_abi)$/ || seen[$1]++ {bad=1;next}
         {v[$1]=$2}
         END {
             if(bad || v["control_vid"]!~/^[1-9][0-9]?[0-9]?[0-9]?$/ ||
@@ -23,15 +23,18 @@ gf_control_load() {
                 !ipv4(v["control_ip"]) || !ipv4(v["peer_ip"]) ||
                 !private(v["control_ip"]) || !private(v["peer_ip"]) ||
                 v["control_ip"]==v["peer_ip"] ||
-                v["firmware_sha256"]!~/^[a-f0-9]+$/ || length(v["firmware_sha256"])!=64)exit 1
+                (seen["firmware_sha256"]+seen["board_abi"]!=1) ||
+                (seen["firmware_sha256"] && (v["firmware_sha256"]!~/^[a-f0-9]+$/ || length(v["firmware_sha256"])!=64)) ||
+                (seen["board_abi"] && v["board_abi"]!="ax53-v1-rtl8367s-1"))exit 1
             split(v["control_ip"],a,".");split(v["peer_ip"],b,".")
             if(a[1]!=b[1] || a[2]!=b[2] || a[3]!=b[3] ||
                 int(a[4]/4)!=int(b[4]/4) || a[4]%4<1 || a[4]%4>2 ||
                 b[4]%4<1 || b[4]%4>2)exit 1
-            print v["control_vid"],v["control_ip"],v["peer_ip"],v["firmware_sha256"]
+            print v["control_vid"],v["control_ip"],v["peer_ip"],(seen["board_abi"] ? v["board_abi"] : v["firmware_sha256"])
         }' "$1") || return 1
     set -- $row
     [ "$#" -eq 4 ] || return 1
-    GF_CONTROL_VID=$1 GF_CONTROL_IP=$2 GF_PEER_IP=$3 GF_FIRMWARE_HASH=$4
+    GF_CONTROL_VID=$1 GF_CONTROL_IP=$2 GF_PEER_IP=$3 GF_FIRMWARE_HASH= GF_BOARD_ABI=
+    case "$4" in ax53-v1-rtl8367s-1) GF_BOARD_ABI=$4;; *) GF_FIRMWARE_HASH=$4;; esac
     GF_CONTROL_IF="eth1.$GF_CONTROL_VID"
 }

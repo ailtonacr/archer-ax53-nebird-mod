@@ -146,11 +146,11 @@ gf_control_remove_partial() {
     local listing
     gf_control_partial_owned || return 1
     listing=$(gf_ipt -t filter -S) || return 1
-    if printf '%s\n' "$listing" | grep -Fxq -- "-A INPUT -i $GF_CONTROL_IF -j AX53CTRL_IN"; then
+    if printf '%s\n' "$listing" | awk -v needle="-A INPUT -i $GF_CONTROL_IF -j AX53CTRL_IN" '$0==needle {found=1} END{exit !found}' ; then
         gf_ipt -D INPUT -i "$GF_CONTROL_IF" -j AX53CTRL_IN || return 1
     fi
     for direction in -i -o; do
-        if printf '%s\n' "$listing" | grep -Fxq -- "-A FORWARD $direction $GF_CONTROL_IF -j AX53CTRL_FWD"; then
+        if printf '%s\n' "$listing" | awk -v needle="-A FORWARD $direction $GF_CONTROL_IF -j AX53CTRL_FWD" '$0==needle {found=1} END{exit !found}' ; then
             gf_ipt -D FORWARD "$direction" "$GF_CONTROL_IF" -j AX53CTRL_FWD || return 1
         fi
     done

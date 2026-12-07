@@ -255,6 +255,7 @@ apply_profile()
         return $?
     fi
 
+    gf_native_switch_lock_init /var/run/switch-set.lock || die "native lock unavailable"
     lock /var/run/switch-set.lock || die "cannot acquire switch lock"
     trap 'lock -u /var/run/switch-set.lock >/dev/null 2>&1 || true' EXIT
     trap 'exit 1' HUP INT TERM PIPE
@@ -295,6 +296,7 @@ restore_stock()
         return $?
     fi
 
+    gf_native_switch_lock_init /var/run/switch-set.lock || die "native lock unavailable"
     lock /var/run/switch-set.lock || die "cannot acquire switch lock for fallback restore"
     trap 'lock -u /var/run/switch-set.lock >/dev/null 2>&1 || true' EXIT
     trap 'exit 1' HUP INT TERM PIPE
@@ -491,6 +493,7 @@ Usage:
   ax53-switch check
   ax53-switch status
   ax53-switch physical-status
+  ax53-switch boot-reconcile (internal disarmed boot recovery)
   ax53-switch set <wan_vid|lan_vid|trunk_port|access_ports|cpu_lan|cpu_wan> <value>
   ax53-switch configure <wan_vid> <lan_vid> <trunk_port> "<access_ports>" <cpu_lan> <cpu_wan>
   ax53-switch apply [--force]
@@ -559,16 +562,60 @@ finish_change()
     rm -f "$PENDING" && sync || die "cannot clear switch intent"
 }
 
+boot_reconcile_disarmed()
+(
+    # The CLI normally disables glob expansion; vendor lease scanning requires it.
+    set +f
+    local lib=/usr/lib/gateway-failover freeze="$RUN_ROOT/gateway-failover.arm.pending" raw
+    . "$lib/control-profile.sh"
+    . "$lib/managed-profile.sh"
+    . "$lib/transaction-profile.sh"
+    . "$lib/vid1-transition.sh"
+    . "$lib/vendor-guard.sh"
+    . "$lib/disarmed-boot.sh"
+    gf_boot_disarmed_gate "$FAILOVER_DIR" "$RUN_ROOT" || die "boot reconciliation not admitted"
+    gf_boot_absent "$freeze" || die "writer freeze already present"
+    (set -C; cat "$NETWORK_LOCK/owner" > "$freeze") || die "cannot freeze writers"
+    trap 'rm -f "$freeze"' EXIT
+    trap 'exit 1' HUP INT TERM PIPE
+    ax53_vendor_quiescent || die "stock writer active"
+    gf_native_switch_lock_init "$RUN_ROOT/switch-set.lock" || die "native lock unavailable"
+    "$lib/board-qualification" verify-disarmed-boot-clean || die "boot Linux state not clean"
+    raw=$(timeout -k 2 20 /usr/lib/managed-switch/rtl-readback 2 4094 "$GF_CONTROL_VID") || die "boot reset readback unavailable"
+    local reset=no
+    if printf '%s\n' "$raw" | gf_boot_layout "$GF_CONTROL_VID" reset; then
+        reset=yes
+    else
+        printf '%s\n' "$raw" | gf_boot_layout "$GF_CONTROL_VID" baseline ||
+            die "unknown ASIC state; preserve ownership"
+    fi
+    gf_boot_disarmed_gate "$FAILOVER_DIR" "$RUN_ROOT" && ax53_vendor_quiescent || die "boot state changed"
+    if [ "$boot_intent" = none ]; then
+        begin_change "boot-reconcile:$boot_previous"
+    fi
+    if [ "$boot_owner_present" = yes ]; then
+        gf_boot_archive_disarmed "$FAILOVER_DIR" || die "cannot archive previous boot ownership"
+    fi
+    guard_failover
+    load_config; validate_config
+    # Keep the writer freeze and network lock until the post-apply readback.
+    if [ "$reset" = yes ]; then
+        apply_profile || die "boot apply failed; transition retained"
+    fi
+    raw=$(timeout -k 2 20 /usr/lib/managed-switch/rtl-readback 2 4094 "$GF_CONTROL_VID") || die "boot baseline readback unavailable"
+    printf '%s\n' "$raw" | gf_boot_layout "$GF_CONTROL_VID" baseline || die "boot baseline verification failed"
+    finish_change
+)
 cmd="${1:-}"
 case "$cmd" in
-    init|check|status|physical-status|set|configure|apply|activate|enable|disable|rollback)
+    init|check|status|physical-status|boot-reconcile|set|configure|apply|activate|enable|disable|rollback)
         acquire_network
         ensure_config
         ;;
     *) usage; exit 2;;
 esac
 case "$cmd" in
-    init|check|status|physical-status) ;;
+    init|check|status|physical-status|boot-reconcile) ;;
     *)
         guard_failover
         if [ -e "$PENDING" ] || [ -L "$PENDING" ]; then
@@ -603,6 +650,10 @@ case "$cmd" in
     configure)
         [ "$#" -eq 7 ] || { usage; exit 2; }
         write_full_config "$2" "$3" "$4" "$5" "$6" "$7"
+        ;;
+    boot-reconcile)
+        [ "$#" = 1 ] && [ -z "$TEST_LOG" ] || die "boot-reconcile requires live device"
+        boot_reconcile_disarmed || die "boot recovery stopped"
         ;;
     apply)
         case "${2:-}" in

@@ -392,8 +392,8 @@ monitor_active() {
     [ -z "${1:-}" ] || [ "$1" = "$selected" ] || return 1
     current=$(gf_proc_start "$pid") || return 1
     [ "$current" = "$birth" ] && [ "$(gf_proc_parent "$pid")" = 1 ] || return 1
-    tr '\000' '\n' < "/proc/$pid/cmdline" | grep -Fxq /usr/sbin/ax53-failover || return 1
-    tr '\000' '\n' < "/proc/$pid/cmdline" | grep -Fxq supervise || return 1
+    tr '\000' '\n' < "/proc/$pid/cmdline" | awk -v needle=/usr/sbin/ax53-failover '$0==needle {found=1} END{exit !found}' || return 1
+    tr '\000' '\n' < "/proc/$pid/cmdline" | awk -v needle=supervise '$0==needle {found=1} END{exit !found}' || return 1
     [ "$(gf_proc_start "$pid")" = "$birth" ]
 }
 supervise() {

@@ -5,14 +5,19 @@ STOP=5
 
 start()
 {
-    # An owned or interrupted ASIC migration must not be overwritten by
-    # stock apply. Volatile Linux control and authoritative readback must
-    # be restored separately before requesting a monitor.
-    for file in /tp_data/gateway-failover/vid1.owner /tp_data/gateway-failover/vid1.pending; do
-        if [ -e "$file" ] || [ -L "$file" ]; then
-            logger -t ax53-switch "ASIC ownership retained; explicit boot reconciliation required"
-            return 0
-        fi
+    # Interrupted or armed ownership still requires explicit recovery.
+    # Only the disarmed previous-boot/reset contract may archive stale state.
+    if [ -e /tp_data/gateway-failover/vid1.owner ] || [ -L /tp_data/gateway-failover/vid1.owner ] ||
+        { [ -f /tp_data/managed-switch/transition.pending ] && [ ! -L /tp_data/managed-switch/transition.pending ] &&
+          grep -q '^boot-reconcile:' /tp_data/managed-switch/transition.pending; }; then
+        /usr/sbin/ax53-switch boot-reconcile || {
+            logger -t ax53-switch "boot reconciliation refused; ownership retained or transition pending"
+            return 1
+        }
+        return 0
+    fi
+    for file in /tp_data/gateway-failover/vid1.pending /tp_data/gateway-failover/control.pending /tp_data/gateway-failover/control.profile; do
+        [ ! -e "$file" ] && [ ! -L "$file" ] || return 1
     done
     # Never reset a commissioned or interrupted gateway layout during boot.
     status=$(/usr/sbin/ax53-failover status) || return 1

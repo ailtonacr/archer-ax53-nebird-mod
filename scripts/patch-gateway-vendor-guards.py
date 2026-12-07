@@ -80,6 +80,10 @@ for service, methods in native_services.items():
             extra = offload_start_guard + "\n    "
         elif name in ("start", "restart") and service in ("dnsmasq", "radvd", "dhcp6s"):
             extra = native_l3_start_guard + "\n    "
+        elif service == "phyport" and name in ("start", "restart", "reload"):
+            extra = ('[ ! -e /tp_data/managed-switch/transition.pending ] && '
+                     '[ ! -L /tp_data/managed-switch/transition.pending ] || return 1 # AX53_PHY_BOOT_FENCE'
+                     "\n    ")
         edits.append(("\n" + name + "() {\n", "\n" + name + "() {\n    " + marker + "\n    " +
                       extra + source + "\n    " + service_guard + "\n"))
     patch("etc/init.d/" + service, edits)
