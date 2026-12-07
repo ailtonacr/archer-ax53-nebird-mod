@@ -187,7 +187,7 @@ local function gateway_status()
     local modes = {disabled=true, observe=true, lab=true, auto=true}
     local phases = {NORMAL=true, SUSPECT=true, FAILOVER=true, RECOVERY=true, ERROR=true}
     if not modes[data.mode] or not phases[data.phase]
-        or (data.adapter ~= "qualified" and data.adapter ~= "unqualified") then
+        or (data.adapter ~= "qualified" and data.adapter ~= "unqualified" and data.adapter ~= "unverified") then
         return nil, "invalid gateway status"
     end
     local freshness = {disabled=true, never=true, recent=true, stale=true}
@@ -198,7 +198,7 @@ local function gateway_status()
         ["pending:takeover"]=true, ["pending:return"]=true}
     if not freshness[data.freshness] or not probes[data.probe] or not actions[data.action]
         or not journals[data.journal] or (data.running ~= "yes" and data.running ~= "no")
-        or (data.commissioned ~= "yes" and data.commissioned ~= "no")
+        or (data.commissioned ~= "yes" and data.commissioned ~= "no" and data.commissioned ~= "unknown")
         or (data.auto_return ~= "0" and data.auto_return ~= "1") then
         return nil, "invalid gateway status fields" end
     for _, key in ipairs({"consecutive", "first_sample", "last_sample"}) do
@@ -251,6 +251,9 @@ local network_keys = {"wan_ip", "wan_prefix", "upstream_gateway", "primary_wan_o
 
 local function network_value(key, value)
     if type(value) ~= "string" or #value > 15 then return false end
+    if (key == "wan_ip" or key == "wan_prefix" or key == "upstream_gateway") and value == "dhcp" then
+        return true
+    end
     if key == "wan_prefix" then
         return value:match("^[1-9]%d?$") and tonumber(value)>=8 and tonumber(value)<=30
     end

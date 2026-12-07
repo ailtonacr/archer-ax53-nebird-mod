@@ -3,7 +3,10 @@
 # No key material is read or emitted. Caller holds the network lock.
 gf_commission_paths() {
     local data="$1" lib="$2" root="$3" name
-    printf '%s\n' "$data/board.conf" "$data/platform.conf" "$data/../managed-switch/config"
+    # Bind commissioning to the qualified runtime implementation and guarded
+    # stock writer entrypoints — NOT to board.conf or platform.conf (so WAN IP,
+    # DHCP mode, DNS, or gateway changes do not force full lab re-commissioning).
+    printf '%s\n' "$data/../managed-switch/config"
     for name in board-adapter qualified-platform board-qualification rtl-readback rtl-ownership rtl-readback.awk rtl-getter-probe rtl-full-diagnostic rtl-vlan-batch.awk rtl-snapshot.awk rtl-getter.awk rtl-log-delta.awk control-profile.sh control-contract.sh health-auth.sh core.sh layout.sh rtl8367s.sh vid1-transition.sh transition.sh vendor-guard.sh platform-l3.sh primary-probe.sh process-lock.sh transaction-profile.sh offload-policy.sh offload-boot.sh native-l3-boot.sh wan-led-bridge.sh led-shim/ledcli managed-profile.sh commission-profile.sh disarmed-boot.sh control-autostart.sh wan-dhcp.script; do
         printf '%s\n' "$lib/$name"
     done
@@ -30,14 +33,13 @@ gf_commission_paths() {
     done
 }
 gf_commission_digest() (
-    set -o pipefail || return 1
-    local list digest policy native_l3_policy led_policy
+    if (set -o pipefail) 2>/dev/null; then set -o pipefail; fi
+    local list digest policy native_l3_policy
     policy=$(gf_offload_boot_read "$1/offload-boot.conf") || return 1
     native_l3_policy=$(gf_native_l3_boot_read "$1/native-l3-boot.conf") || return 1
-    led_policy=$(gf_led_bridge_policy "$1/wan-led.conf") || return 1
     list=$(gf_commission_paths "$1" "$2" "$3") || return 1
     digest=$(
-        { printf '%s\n' AX53-COMMISSION-V6 "offload_boot=$policy" "native_l3_boot=$native_l3_policy" "wan_led=$led_policy" &&
+        { printf '%s\n' AX53-COMMISSION-V7 "offload_boot=$policy" "native_l3_boot=$native_l3_policy" &&
             printf '%s\n' "$list" | while IFS= read -r path; do
                 [ -f "$path" ] && [ ! -L "$path" ] && [ -s "$path" ] || exit 1
                 sha256sum "$path" || exit 1

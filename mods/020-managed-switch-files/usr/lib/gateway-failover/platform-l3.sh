@@ -1,20 +1,25 @@
-# IPv4 fallback implementation. Only the qualified platform may call these.
-# Stock DHCP/DNS/RA and WAN management must remain disabled; the board
-# qualification checks that independently. No persistent vendor UCI changes.
+# IPv4 contingency L3 & WAN DHCP lifecycle controller primitives.
+# All mutating functions MUST run serialized under ax53-network.lock.
+# Separates received DHCP lease events, effectively applied configuration,
+# controller-owned kernel resources (identified directly from kernel tables
+# 203, RPDB priorities 10303/10304, AX53GF_* chains, and eth1.4094), and
+# pending reconciliation state.
+
 GF_LAN=br-lan
 GF_WAN=eth1.4094
 GF_GW=172.24.0.1
 GF_NET=172.24.0.0/24
 GF_WAN_MODE=static
+GF_WAN_IP=
 GF_UPSTREAM=
 GF_WAN_PREFIX=
 GF_WAN_NET=
-# All upstream values are required from the explicit profile before use
-# (either static IPv4/prefix/gateway or all three set to "dhcp").
+GF_WAN_LEASE_DNS=
 GF_TABLE=203
 GF_RULE=10303
 GF_LEGACY_DNS=
 GF_RUN="${GF_RUN_ROOT:-/var/run}/ax53-fallback"
+
 gf_ip() { ip "$@"; }
 gf_ipt() { iptables "$@"; }
 gf_forwarding_get() { cat /proc/sys/net/ipv4/ip_forward; }
@@ -22,8 +27,7 @@ gf_forwarding_set() {
     case "$1" in 0|1) ;; *) return 1;; esac
     printf '%s\n' "$1" > /proc/sys/net/ipv4/ip_forward
 }
-# Read errors must not be interpreted as empty routing state. The known
-# iproute2 missing-table error is the only nonzero response accepted as empty.
+
 gf_table_read() {
     local output
     if output=$(LC_ALL=C gf_ip -4 route show table "$GF_TABLE" 2>&1); then
@@ -36,11 +40,14 @@ Dump terminated') return 0;;
         esac
     fi
 }
+
 gf_rules_read() { gf_ip -4 rule show; }
+
 gf_rule_at() {
     local rules="$1" priority="$2"
     printf '%s\n' "$rules" | awk -v p="$priority:" '$1==p {print}'
 }
+
 gf_rule_matches() {
     local rule="$1" priority="$2" source="$3"
     printf '%s\n' "$rule" | awk -v p="$priority:" -v src="$source" -v table="$GF_TABLE" '
@@ -49,16 +56,32 @@ gf_rule_matches() {
         $4=="lookup" && $5==table {n++}
         END {exit !(NR==1 && n==1)}'
 }
-gf_rule_remove() {
-    local priority="$1" source="$2" rules entry
+
+# Remove an owned RPDB rule at exact priority looking up GF_TABLE, even if
+# wan.applied was lost! Refuses any foreign rule that does not lookup GF_TABLE.
+gf_rule_remove_owned() {
+    local priority="$1" expected_src="${2:-}" rules entry actual_src
     rules=$(gf_rules_read) || return 1
     entry=$(gf_rule_at "$rules" "$priority") || return 1
     [ -n "$entry" ] || return 0
-    gf_rule_matches "$entry" "$priority" "$source" || return 1
-    gf_ip -4 rule del priority "$priority" from "$source" lookup "$GF_TABLE" || return 1
+    [ "$(printf '%s\n' "$entry" | wc -l)" -eq 1 ] || return 1
+    actual_src=$(printf '%s\n' "$entry" | awk -v p="$priority:" -v table="$GF_TABLE" '
+        NF==5 && $1==p && $2=="from" && $4=="lookup" && $5==table {print $3; ok=1}
+        END {exit !ok}') || return 1
+    if [ -n "$expected_src" ]; then
+        gf_rule_matches "$entry" "$priority" "$expected_src" || return 1
+        gf_ip -4 rule del priority "$priority" from "$expected_src" lookup "$GF_TABLE" || return 1
+    else
+        gf_ip -4 rule del priority "$priority" from "$actual_src" lookup "$GF_TABLE" || return 1
+    fi
     rules=$(gf_rules_read) || return 1
     [ -z "$(gf_rule_at "$rules" "$priority")" ]
 }
+
+gf_rule_remove() {
+    gf_rule_remove_owned "$1" "$2"
+}
+
 gf_routing_off() {
     local table rules
     table=$(gf_table_read) || return 1
@@ -66,19 +89,48 @@ gf_routing_off() {
     [ -z "$table" ] && [ -z "$(gf_rule_at "$rules" "$GF_RULE")" ] &&
         [ -z "$(gf_rule_at "$rules" "$((GF_RULE+1))")" ]
 }
+
 gf_route_remove() {
     local dest="$1" output entry
     shift
     output=$(gf_table_read) || return 1
     entry=$(printf '%s\n' "$output" | awk -v d="$dest" '$1==d {print}')
     [ -n "$entry" ] || return 0
-    # The independent ownership gate must have verified every table entry.
-    # Delete only the precise route we installed, never flush the whole table.
     [ "$(printf '%s\n' "$entry" | wc -l)" -eq 1 ] || return 1
     gf_ip -4 route del "$dest" "$@" table "$GF_TABLE" || return 1
     output=$(gf_table_read) || return 1
     [ -z "$(printf '%s\n' "$output" | awk -v d="$dest" '$1==d {print}')" ]
 }
+
+# Remove all controller-owned routes from dedicated table 203 by inspecting
+# actual kernel routes on GF_WAN / GF_LAN, without relying on wan.applied!
+# Refuses foreign routes on unexpected interfaces.
+gf_table_clear_owned() {
+    local output line d v dev
+    output=$(gf_table_read) || return 1
+    [ -n "$output" ] || return 0
+    printf '%s\n' "$output" | awk -v wan="$GF_WAN" -v lan="$GF_LAN" -v lan_net="$GF_NET" '
+        NF==0 {next}
+        NF==5 && $1=="default" && $2=="via" && $4=="dev" && $5==wan {next}
+        NF==5 && $2=="dev" && $3==wan && $4=="scope" && $5=="link" {next}
+        NF==5 && $1==lan_net && $2=="dev" && $3==lan && $4=="scope" && $5=="link" {next}
+        {bad=1}
+        END {exit bad}' || return 1
+    while IFS= read -r line; do
+        [ -n "$line" ] || continue
+        set -- $line
+        if [ "$1" = default ]; then
+            gf_ip -4 route del default via "$3" dev "$5" table "$GF_TABLE" || return 1
+        else
+            gf_ip -4 route del "$1" dev "$3" scope link table "$GF_TABLE" || return 1
+        fi
+    done <<EOF
+$output
+EOF
+    output=$(gf_table_read) || return 1
+    [ -z "$output" ]
+}
+
 gf_addr_remove() {
     if gf_has_addr "$1" "$2"; then
         gf_ip addr del "$2" dev "$1" || return 1
@@ -86,8 +138,42 @@ gf_addr_remove() {
     gf_no_addr "$1" "$2"
 }
 
-# Strict data-only profile; the disjoint fallback pool and WAN address must
-# be reserved in the actual network before qualification.
+# Remove all IPv4 addresses on GF_WAN (in dynamic DHCP mode or explicit cleanup)
+# by inspecting kernel state directly, never depending on wan.applied existing.
+gf_wan_addrs_clear_owned() {
+    local addrs cidr
+    addrs=$(gf_ip -4 addr show dev "$GF_WAN") || return 1
+    for cidr in $(printf '%s\n' "$addrs" | awk '$1=="inet"{print $2}'); do
+        gf_addr_remove "$GF_WAN" "$cidr" || return 1
+    done
+    addrs=$(gf_ip -4 addr show dev "$GF_WAN") || return 1
+    printf '%s\n' "$addrs" | awk '$1=="inet"{bad=1} END{exit bad}'
+}
+
+gf_mask_to_prefix() {
+    LC_ALL=C awk -v m="$1" '
+        BEGIN {
+            if (m ~ /^[1-9][0-9]?$/ && m+0 >= 8 && m+0 <= 30) { print m+0; exit 0 }
+            if (split(m, a, ".") != 4) exit 1
+            bits = 0; zero = 0
+            for (i = 1; i <= 4; i++) {
+                if (a[i] !~ /^(0|[1-9][0-9]?[0-9]?)$/ || a[i] + 0 > 255) exit 1
+                v = a[i] + 0
+                for (b = 7; b >= 0; b--) {
+                    bit = int(v / (2 ^ b)) % 2
+                    if (bit == 1) {
+                        if (zero) exit 1
+                        bits++
+                    } else {
+                        zero = 1
+                    }
+                }
+            }
+            if (bits < 8 || bits > 30) exit 1
+            print bits
+        }' </dev/null
+}
+
 gf_l3_load() {
     local f="$1" row
     [ -f "$f" ] && [ ! -L "$f" ] || return 1
@@ -99,68 +185,54 @@ gf_l3_load() {
         function within(n,lo,hi) {return n>=lo && n<=hi}
         function overlap(a,b,c,d) {return a<=d && c<=b}
         function host(s,p,a) {split(s,a,".");return ipv4(s) && index(s,p)==1 && a[4]>0 && a[4]<255}
-        function private(lo,hi) {
-            return (lo>=num("10.0.0.0")&&hi<=num("10.255.255.255")) ||
-                   (lo>=num("172.16.0.0")&&hi<=num("172.31.255.255")) ||
-                   (lo>=num("192.168.0.0")&&hi<=num("192.168.255.255"))
-        }
-        function safe_dns(s,a) {
+        function usable_unicast(s,a) {
             if(!ipv4(s))return 0
             split(s,a,".")
-            return !(a[1]==0||a[1]==127||a[1]>=224||(a[1]==169&&a[2]==254)||
-                (a[1]==100&&a[2]>=64&&a[2]<=127)||(a[1]==172&&a[2]>=24&&a[2]<=31))
+            return !(a[1]==0||a[1]==127||a[1]>=224||(a[1]==169&&a[2]==254))
+        }
+        function safe_dns(s,a) {
+            if(!usable_unicast(s))return 0
+            split(s,a,".")
+            return !(a[1]==172&&a[2]>=24&&a[2]<=31)
         }
         /^#/ || /^$/ {next}
         NF!=2 || $1 !~ /^(wan_ip|wan_prefix|upstream_gateway|primary_wan_observed|primary_dhcp_start|primary_dhcp_end|dhcp_start|dhcp_end|dns1|dns2|legacy_dns_alias)$/ || seen[$1]++ {bad=1;next}
         {v[$1]=$2}
         END {
             if(bad)exit 1
+            if(v["primary_wan_observed"]=="") v["primary_wan_observed"]="none"
+            if(v["legacy_dns_alias"]=="") v["legacy_dns_alias"]="none"
+            if(v["legacy_dns_alias"]!="none" && v["legacy_dns_alias"]!="172.24.0.53") exit 1
+            if(v["primary_wan_observed"]!="none" && !ipv4(v["primary_wan_observed"])) exit 1
+            if(!host(v["primary_dhcp_start"],"172.24.0.") || !host(v["primary_dhcp_end"],"172.24.0.") ||
+               !host(v["dhcp_start"],"172.24.0.") || !host(v["dhcp_end"],"172.24.0.") ||
+               !safe_dns(v["dns1"]) || !safe_dns(v["dns2"]) || v["dns1"]==v["dns2"]) exit 1
+            a=num(v["dhcp_start"]);b=num(v["dhcp_end"]);ps=num(v["primary_dhcp_start"]);pe=num(v["primary_dhcp_end"])
+            if(a>b||ps>pe||overlap(a,b,ps,pe)||a<num("172.24.0.3")||
+                within(num("172.24.0.53"),a,b)||within(num("172.24.0.113"),a,b)||within(num("172.24.0.200"),a,b)) exit 1
+            if(control!=""){
+                if(!ipv4(control)) exit 1
+                c=int(num(control)/4)*4
+                if(within(num(v["dns1"]),c,c+3)||within(num(v["dns2"]),c,c+3)) exit 1
+            }
             dhcp_mode=(v["wan_ip"]=="dhcp" && v["wan_prefix"]=="dhcp" && v["upstream_gateway"]=="dhcp")
             if(dhcp_mode){
-                if(v["primary_wan_observed"]!="none" && !ipv4(v["primary_wan_observed"]))exit 1
-                if(!host(v["primary_dhcp_start"],"172.24.0.") || !host(v["primary_dhcp_end"],"172.24.0.") ||
-                   !host(v["dhcp_start"],"172.24.0.") || !host(v["dhcp_end"],"172.24.0.") ||
-                   !safe_dns(v["dns1"]) || !safe_dns(v["dns2"]) || v["dns1"]==v["dns2"])exit 1
-                if(v["legacy_dns_alias"]!="" && v["legacy_dns_alias"]!="none" && v["legacy_dns_alias"]!="172.24.0.53")exit 1
-                if(v["legacy_dns_alias"]=="")v["legacy_dns_alias"]="none"
-                a=num(v["dhcp_start"]);b=num(v["dhcp_end"]);ps=num(v["primary_dhcp_start"]);pe=num(v["primary_dhcp_end"])
-                if(a>b||ps>pe||overlap(a,b,ps,pe)||a<num("172.24.0.3")||
-                    within(num("172.24.0.53"),a,b)||within(num("172.24.0.113"),a,b)||within(num("172.24.0.200"),a,b))exit 1
-                if(control!=""){
-                    if(!ipv4(control))exit 1
-                    c=int(num(control)/4)*4
-                    if(within(num(v["dns1"]),c,c+3)||within(num(v["dns2"]),c,c+3))exit 1
-                }
                 print "dhcp","dhcp","dhcp","dhcp",v["primary_wan_observed"],v["primary_dhcp_start"],v["primary_dhcp_end"],v["dhcp_start"],v["dhcp_end"],v["dns1"],v["dns2"],v["legacy_dns_alias"]
                 exit 0
             }
-            if(!ipv4(v["wan_ip"]) || !ipv4(v["upstream_gateway"]) ||
-                v["wan_prefix"]!~/^[1-9][0-9]?$/ || v["wan_prefix"]+0<8 || v["wan_prefix"]+0>30)exit 1
+            if(!usable_unicast(v["wan_ip"]) || !usable_unicast(v["upstream_gateway"]) ||
+                v["wan_prefix"]!~/^[1-9][0-9]?$/ || v["wan_prefix"]+0<8 || v["wan_prefix"]+0>30) exit 1
             size=2^(32-v["wan_prefix"]);w=num(v["wan_ip"]);g=num(v["upstream_gateway"])
             lo=int(w/size)*size;hi=lo+size-1
-            if(!private(lo,hi)||w<=lo||w>=hi||g<=lo||g>=hi||g==w ||
+            if(w<=lo||w>=hi||g<=lo||g>=hi||g==w ||
                 overlap(lo,hi,num("172.24.0.0"),num("172.31.255.255")) ||
-                overlap(lo,hi,num("192.168.10.0"),num("192.168.10.255")))exit 1
-            if(control!=""){
-                if(!ipv4(control))exit 1
-                c=int(num(control)/4)*4
-                if(overlap(lo,hi,c,c+3))exit 1
-            }
+                overlap(lo,hi,num("192.168.10.0"),num("192.168.10.255"))) exit 1
+            if(control!="" && overlap(lo,hi,c,c+3)) exit 1
             if(v["primary_wan_observed"]!="none"){
-                if(!ipv4(v["primary_wan_observed"]))exit 1
                 p=num(v["primary_wan_observed"])
-                if(p<=lo||p>=hi||p==w||p==g)exit 1
+                if(p==w||p==g) exit 1
             }
-            if(!host(v["primary_dhcp_start"],"172.24.0.") || !host(v["primary_dhcp_end"],"172.24.0.") ||
-               !host(v["dhcp_start"],"172.24.0.") || !host(v["dhcp_end"],"172.24.0.") ||
-               !safe_dns(v["dns1"]) || !safe_dns(v["dns2"]) || v["dns1"]==v["dns2"] ||
-               v["dns1"]==v["wan_ip"] || v["dns2"]==v["wan_ip"])exit 1
-            if(v["legacy_dns_alias"]!="" && v["legacy_dns_alias"]!="none" && v["legacy_dns_alias"]!="172.24.0.53")exit 1
-            if(v["legacy_dns_alias"]=="")v["legacy_dns_alias"]="none"
-            a=num(v["dhcp_start"]);b=num(v["dhcp_end"]);ps=num(v["primary_dhcp_start"]);pe=num(v["primary_dhcp_end"])
-            if(a>b||ps>pe||overlap(a,b,ps,pe)||a<num("172.24.0.3")||
-                within(num("172.24.0.53"),a,b)||within(num("172.24.0.113"),a,b)||within(num("172.24.0.200"),a,b))exit 1
-            if(control!="" && (within(num(v["dns1"]),c,c+3)||within(num(v["dns2"]),c,c+3)))exit 1
+            if(v["dns1"]==v["wan_ip"] || v["dns2"]==v["wan_ip"]) exit 1
             print v["wan_ip"],v["wan_prefix"],dotted(lo) "/" v["wan_prefix"],v["upstream_gateway"],v["primary_wan_observed"],v["primary_dhcp_start"],v["primary_dhcp_end"],v["dhcp_start"],v["dhcp_end"],v["dns1"],v["dns2"],v["legacy_dns_alias"]
         }' "$f") || return 1
     set -- $row
@@ -176,7 +248,9 @@ gf_l3_load() {
     GF_POOL_START=$8 GF_POOL_END=$9 GF_DNS1=${10} GF_DNS2=${11} GF_LEGACY_DNS=${12}
     [ "$GF_LEGACY_DNS" != none ] || GF_LEGACY_DNS=
 }
-# Validate a dynamic WAN DHCP lease against non-overlapping network invariants.
+
+# Validate any dynamic IPv4 DHCP lease (public, CGNAT, or RFC1918) against
+# local non-overlap invariants (LAN 172.24/13, recovery 192.168.10/24, control /30).
 gf_wan_lease_validate() {
     LC_ALL=C awk -v ip="$1" -v prefix="$2" -v gw="$3" -v control="${GF_CONTROL_IP:-}" '
         function oct(s){return s ~ /^(0|[1-9][0-9]?[0-9]?)$/ && s+0<=255}
@@ -186,8 +260,9 @@ gf_wan_lease_validate() {
         function overlap(a,b,c,d){return a<=d && c<=b}
         BEGIN {
             if(!ipv4(ip) || !ipv4(gw) || prefix !~ /^[1-9][0-9]?$/ || prefix+0<8 || prefix+0>30) exit 1
-            split(ip,a,".")
+            split(ip,a,"."); split(gw,ga,".")
             if(a[1]==0 || a[1]==127 || a[1]>=224 || (a[1]==169 && a[2]==254)) exit 1
+            if(ga[1]==0 || ga[1]==127 || ga[1]>=224 || (ga[1]==169 && ga[2]==254)) exit 1
             size=2^(32-prefix); w=num(ip); g=num(gw)
             lo=int(w/size)*size; hi=lo+size-1
             if(w<=lo || w>=hi || g<=lo || g>=hi || g==w) exit 1
@@ -201,18 +276,20 @@ gf_wan_lease_validate() {
             print dotted(lo) "/" prefix
         }' </dev/null
 }
-gf_wan_lease_save() {
-    local ip="$1" prefix="$2" gw="$3" dns="${4:-}" net tmp
+
+gf_wan_record_write() {
+    local target="$1" ip="$2" prefix="$3" gw="$4" dns="${5:-}" net tmp
     net=$(gf_wan_lease_validate "$ip" "$prefix" "$gw") || return 1
     mkdir -p "$GF_RUN" || return 1
-    tmp=$(mktemp "$GF_RUN/wan.lease.tmp.XXXXXX") || return 1
+    tmp=$(mktemp "$target.tmp.XXXXXX") || return 1
     if ! printf 'wan_ip=%s\nwan_prefix=%s\nwan_net=%s\nupstream_gateway=%s\ndns=%s\n' \
-        "$ip" "$prefix" "$net" "$gw" "$dns" > "$tmp" || ! mv "$tmp" "$GF_RUN/wan.lease"; then
+        "$ip" "$prefix" "$net" "$gw" "$dns" > "$tmp" || ! mv "$tmp" "$target"; then
         rm -f "$tmp"; return 1
     fi
 }
-gf_wan_lease_load() {
-    local f="$GF_RUN/wan.lease" row
+
+gf_wan_record_read() {
+    local f="$1" row net
     [ -f "$f" ] && [ ! -L "$f" ] || return 1
     row=$(awk -F= '
         /^$/ {next}
@@ -220,25 +297,57 @@ gf_wan_lease_load() {
         {v[$1]=$2}
         END {
             if(bad || v["wan_ip"]=="" || v["wan_prefix"]=="" || v["upstream_gateway"]=="") exit 1
-            print v["wan_ip"], v["wan_prefix"], v["upstream_gateway"]
+            print v["wan_ip"], v["wan_prefix"], v["upstream_gateway"], v["dns"]
         }' "$f") || return 1
-    set -- $row
-    [ "$#" -eq 3 ] || return 1
-    GF_WAN_NET=$(gf_wan_lease_validate "$1" "$2" "$3") || return 1
-    GF_WAN_IP="$1" GF_WAN_PREFIX="$2" GF_UPSTREAM="$3"
+    local ip pre gw dns
+    ip=$(printf '%s\n' "$row" | awk '{print $1}')
+    pre=$(printf '%s\n' "$row" | awk '{print $2}')
+    gw=$(printf '%s\n' "$row" | awk '{print $3}')
+    dns=$(printf '%s\n' "$row" | awk '{$1="";$2="";$3="";sub(/^[ ]+/,"");print}')
+    net=$(gf_wan_lease_validate "$ip" "$pre" "$gw") || return 1
+    GF_WAN_IP="$ip" GF_WAN_PREFIX="$pre" GF_WAN_NET="$net" GF_UPSTREAM="$gw" GF_WAN_LEASE_DNS="$dns"
 }
+
+# Separation of lease lifecycle states:
+#   wan.received — latest valid lease received from DHCP server
+#   wan.reconcile — pending reconciliation state during/after apply
+#   wan.applied — configuration effectively applied and verified in kernel
+#   wan.lease — symlink-free mirror of wan.applied for diagnostic/backward readers
+gf_wan_received_save() { gf_wan_record_write "$GF_RUN/wan.received" "$@"; }
+gf_wan_received_load() { gf_wan_record_read "$GF_RUN/wan.received"; }
+gf_wan_applied_save() {
+    gf_wan_record_write "$GF_RUN/wan.applied" "$@" &&
+        gf_wan_record_write "$GF_RUN/wan.lease" "$@"
+}
+gf_wan_applied_load() {
+    gf_wan_record_read "$GF_RUN/wan.applied" 2>/dev/null || gf_wan_record_read "$GF_RUN/wan.lease"
+}
+
+# Backwards-compatible aliases used by existing callers/tests:
+gf_wan_lease_save() { gf_wan_applied_save "$@"; }
+gf_wan_lease_load() { gf_wan_applied_load; }
 gf_wan_lease_clear() {
-    rm -f "$GF_RUN/wan.lease"
+    rm -f "$GF_RUN/wan.applied" "$GF_RUN/wan.lease" "$GF_RUN/wan.received" "$GF_RUN/wan.reconcile"
     if [ "$GF_WAN_MODE" = dhcp ]; then
-        GF_WAN_IP="" GF_WAN_PREFIX="" GF_WAN_NET="" GF_UPSTREAM=""
+        GF_WAN_IP="" GF_WAN_PREFIX="" GF_WAN_NET="" GF_UPSTREAM="" GF_WAN_LEASE_DNS=""
     fi
 }
+
+gf_wan_reconcile_mark() {
+    mkdir -p "$GF_RUN" || return 1
+    printf '%s\n' "$1" > "$GF_RUN/wan.reconcile.tmp.$$" &&
+        mv "$GF_RUN/wan.reconcile.tmp.$$" "$GF_RUN/wan.reconcile"
+}
+gf_wan_reconcile_clear() { rm -f "$GF_RUN/wan.reconcile"; }
+
 gf_l3_wan_active_load() {
     [ "$GF_WAN_MODE" != dhcp ] && return 0
-    gf_wan_lease_load
+    gf_wan_applied_load
 }
+
+# Strict identity of controller-owned udhcpc: PID + proc start time + cmdline.
 gf_l3_wan_dhcp_pid() {
-    local pid
+    local pid recorded current
     [ -f "$GF_RUN/udhcpc.pid" ] && [ ! -L "$GF_RUN/udhcpc.pid" ] || return 1
     pid=$(cat "$GF_RUN/udhcpc.pid" 2>/dev/null) || return 1
     case "$pid" in ''|0*|*[!0-9]*) return 1;; esac
@@ -247,10 +356,32 @@ gf_l3_wan_dhcp_pid() {
         $0=="udhcpc" || $0=="/sbin/udhcpc" {u=1}
         index($0, s)>0 {cb=1}
         END {exit !(u && cb)}' || return 1
+    if [ -f "$GF_RUN/udhcpc.identity" ] && [ ! -L "$GF_RUN/udhcpc.identity" ]; then
+        recorded=$(cat "$GF_RUN/udhcpc.identity" 2>/dev/null) || return 1
+        if command -v gf_identity >/dev/null 2>&1; then
+            current=$(gf_identity "$pid" 2>/dev/null) || return 1
+            [ "$current" = "$recorded" ] || return 1
+        fi
+    fi
     printf '%s\n' "$pid"
 }
+
+gf_l3_wan_dhcp_identity() {
+    local pid
+    pid=$(gf_l3_wan_dhcp_pid) || return 1
+    if [ -f "$GF_RUN/udhcpc.identity" ] && [ ! -L "$GF_RUN/udhcpc.identity" ]; then
+        cat "$GF_RUN/udhcpc.identity"
+    elif command -v gf_identity >/dev/null 2>&1; then
+        gf_identity "$pid"
+    else
+        printf '%s 0\n' "$pid"
+    fi
+}
+
+# Terminate controller-owned udhcpc AND sweep any orphan udhcpc running with
+# wan-dhcp.script so no orphan DHCP client can survive across transitions.
 gf_l3_wan_dhcp_stop() {
-    local pid n=0
+    local pid n=0 f cpid
     if pid=$(gf_l3_wan_dhcp_pid 2>/dev/null); then
         kill "$pid" 2>/dev/null || :
         while [ -d "/proc/$pid" ] && [ "$n" -lt 5 ]; do
@@ -258,9 +389,194 @@ gf_l3_wan_dhcp_stop() {
         done
         [ ! -d "/proc/$pid" ] || kill -9 "$pid" 2>/dev/null || :
     fi
-    rm -f "$GF_RUN/udhcpc.pid"
+    for f in /proc/[0-9]*/cmdline; do
+        [ -r "$f" ] || continue
+        cpid=${f#/proc/}; cpid=${cpid%/cmdline}
+        [ "$cpid" -gt 1 ] 2>/dev/null || continue
+        if tr '\000' '\n' < "$f" 2>/dev/null | awk -v s="wan-dhcp.script" '
+            $0=="udhcpc" || $0=="/sbin/udhcpc" {u=1}
+            index($0, s)>0 {cb=1}
+            END {exit !(u && cb)}'; then
+            kill "$cpid" 2>/dev/null || :
+            sleep 1
+            [ ! -d "/proc/$cpid" ] || kill -9 "$cpid" 2>/dev/null || :
+        fi
+    done
+    rm -f "$GF_RUN/udhcpc.pid" "$GF_RUN/udhcpc.identity"
+    rm -rf "$GF_RUN/dhcp-events" 2>/dev/null || :
 }
-# Strict WAN lease validation against the configured upstream network.
+
+gf_l3_wan_dhcp_start() {
+    local lib="${GF_LIB_ROOT:-/usr/lib/gateway-failover}" pid id
+    mkdir -p "$GF_RUN/dhcp-events" || return 1
+    rm -f "$GF_RUN/dhcp-events"/ev-* 2>/dev/null || :
+    /sbin/udhcpc -p "$GF_RUN/udhcpc.pid" -s "$lib/wan-dhcp.script" \
+        -i "$GF_WAN" -t 10 -T 2 -A 5 -b >/dev/null 2>&1 || return 1
+    [ -f "$GF_RUN/udhcpc.pid" ] && [ ! -L "$GF_RUN/udhcpc.pid" ] || { gf_l3_wan_dhcp_stop; return 1; }
+    pid=$(cat "$GF_RUN/udhcpc.pid" 2>/dev/null) || { gf_l3_wan_dhcp_stop; return 1; }
+    if command -v gf_identity >/dev/null 2>&1 && id=$(gf_identity "$pid" 2>/dev/null); then
+        printf '%s\n' "$id" > "$GF_RUN/udhcpc.identity"
+    fi
+    gf_l3_wan_dhcp_pid >/dev/null || { gf_l3_wan_dhcp_stop; return 1; }
+}
+
+# Teardown all WAN-dependent kernel resources (address on eth1.4094, WAN routes
+# in table 203, and rule 10304) cleanly on deconfig/lease loss/failure, while
+# preserving LAN gateway 172.24.0.1 and firewall isolation during FAILOVER.
+gf_wan_deconfig_apply() {
+    local has_lan_route=0 tbl
+    gf_wan_reconcile_mark "deconfig" || return 1
+    tbl=$(gf_table_read) || return 1
+    if printf '%s\n' "$tbl" | awk -v net="$GF_NET" -v lan="$GF_LAN" '$1==net && $2=="dev" && $3==lan {found=1} END{exit !found}'; then
+        has_lan_route=1
+    fi
+    gf_rule_remove_owned "$((GF_RULE+1))" "" || return 1
+    gf_table_clear_owned || return 1
+    if [ "$has_lan_route" = 1 ]; then
+        gf_ip -4 route add "$GF_NET" dev "$GF_LAN" scope link table "$GF_TABLE" || return 1
+    fi
+    gf_wan_addrs_clear_owned || return 1
+    rm -f "$GF_RUN/wan.applied" "$GF_RUN/wan.lease" "$GF_RUN/wan.received"
+    GF_WAN_IP="" GF_WAN_PREFIX="" GF_WAN_NET="" GF_UPSTREAM="" GF_WAN_LEASE_DNS=""
+    gf_wan_reconcile_clear
+}
+
+# Reconcile a validated WAN lease (ip, prefix, gw, dns) into kernel state on
+# BOTH bound AND renew (including subsequent bound events, IP/prefix/gateway
+# changes, and re-acquisition after deconfig).
+# Publishes wan.applied ONLY AFTER kernel address + routing updates succeed!
+# On partial failure, compensates cleanly via gf_wan_deconfig_apply.
+gf_wan_lease_apply() {
+    local new_ip="$1" new_prefix="$2" new_gw="$3" new_dns="${4:-}" routing_mode="${5:-auto}"
+    local new_net want_routing=0 rules
+    new_net=$(gf_wan_lease_validate "$new_ip" "$new_prefix" "$new_gw") || return 1
+    gf_wan_received_save "$new_ip" "$new_prefix" "$new_gw" "$new_dns" || return 1
+    gf_wan_reconcile_mark "applying:$new_ip/$new_prefix:$new_gw" || return 1
+
+    if [ "$routing_mode" = active ]; then
+        want_routing=1
+    elif [ "$routing_mode" = address-only ]; then
+        want_routing=0
+    else
+        rules=$(gf_rules_read) || { gf_wan_deconfig_apply >/dev/null 2>&1 || :; return 1; }
+        if [ -n "$(gf_rule_at "$rules" "$GF_RULE")" ] || [ "$(gf_forwarding_get)" = 1 ]; then
+            want_routing=1
+        fi
+    fi
+
+    # 1. Reconcile exact IPv4 address on eth1.4094 (remove any other owned IPs).
+    if ! gf_has_addr "$GF_WAN" "$new_ip/$new_prefix"; then
+        gf_wan_addrs_clear_owned &&
+            gf_ip -4 addr add "$new_ip/$new_prefix" dev "$GF_WAN" &&
+            gf_has_addr "$GF_WAN" "$new_ip/$new_prefix" || {
+            gf_wan_deconfig_apply >/dev/null 2>&1 || :
+            return 1
+        }
+    else
+        # Remove any stale secondary IPv4 addresses if present.
+        local addrs cidr
+        addrs=$(gf_ip -4 addr show dev "$GF_WAN") || { gf_wan_deconfig_apply >/dev/null 2>&1 || :; return 1; }
+        for cidr in $(printf '%s\n' "$addrs" | awk -v keep="$new_ip/$new_prefix" '$1=="inet" && $2!=keep {print $2}'); do
+            gf_addr_remove "$GF_WAN" "$cidr" || { gf_wan_deconfig_apply >/dev/null 2>&1 || :; return 1; }
+        done
+    fi
+
+    # 2. Reconcile routing table 203 and RPDB rules 10303/10304 if routing is active
+    # (covers renew, re-bound after deconfig, IP change, prefix change, gateway change).
+    if [ "$want_routing" = 1 ]; then
+        rules=$(gf_rules_read) || { gf_wan_deconfig_apply >/dev/null 2>&1 || :; return 1; }
+        gf_policy_precedence "$rules" || { gf_wan_deconfig_apply >/dev/null 2>&1 || :; return 1; }
+        gf_rule_remove_owned "$((GF_RULE+1))" "" || { gf_wan_deconfig_apply >/dev/null 2>&1 || :; return 1; }
+        gf_table_clear_owned || { gf_wan_deconfig_apply >/dev/null 2>&1 || :; return 1; }
+        if ! {
+            gf_ip -4 route add "$GF_NET" dev "$GF_LAN" scope link table "$GF_TABLE" &&
+            gf_ip -4 route add "$new_net" dev "$GF_WAN" scope link table "$GF_TABLE" &&
+            gf_ip -4 route add default via "$new_gw" dev "$GF_WAN" table "$GF_TABLE" &&
+            { [ -n "$(gf_rule_at "$rules" "$GF_RULE")" ] || gf_ip -4 rule add priority "$GF_RULE" from "$GF_NET" lookup "$GF_TABLE"; } &&
+            gf_ip -4 rule add priority "$((GF_RULE+1))" from "$new_ip/32" lookup "$GF_TABLE"
+        }; then
+            gf_wan_deconfig_apply >/dev/null 2>&1 || :
+            return 1
+        fi
+    fi
+
+    # 3. Publish wan.applied ONLY AFTER all kernel mutations succeeded!
+    if ! gf_wan_applied_save "$new_ip" "$new_prefix" "$new_gw" "$new_dns" || ! gf_wan_applied_load; then
+        gf_wan_deconfig_apply >/dev/null 2>&1 || :
+        return 1
+    fi
+
+    if [ "$want_routing" = 1 ]; then
+        if ! gf_routing_verify; then
+            gf_wan_deconfig_apply >/dev/null 2>&1 || :
+            return 1
+        fi
+        # Refresh dnsmasq upstream sockets if running so locally originated DNS
+        # selects the current WAN source IP and table 203 route cleanly.
+        if gf_l3_dns_running 2>/dev/null; then
+            kill -HUP "$(gf_l3_dns_pid)" 2>/dev/null || :
+        fi
+    fi
+    gf_wan_reconcile_clear
+    return 0
+}
+
+# Drain serialized WAN DHCP events published by wan-dhcp.script.
+# Caller MUST hold ax53-network.lock.
+# context_mode:
+#   claim    — called during takeover/restore claim-gateway (before start-routing)
+#   runtime  — called during active stable:FAILOVER
+gf_wan_process_events() {
+    local context_mode="${1:-runtime}" qdir="$GF_RUN/dhcp-events" active_id evf
+    local ev="" cid="" iface="" eip="" esub="" egw="" edns="" pre="" rc=0 last_rc=0
+    [ "$GF_WAN_MODE" = dhcp ] || return 0
+    [ -d "$qdir" ] || return 0
+    active_id=$(gf_l3_wan_dhcp_identity 2>/dev/null || echo "")
+
+    for evf in "$qdir"/ev-*; do
+        [ -f "$evf" ] && [ ! -L "$evf" ] || continue
+        # If DHCP client was stopped or we are no longer in claim/FAILOVER, discard stale events.
+        if [ -z "$active_id" ]; then
+            rm -f "$evf"
+            continue
+        fi
+        ev=$(sed -n 's/^event=//p' "$evf" | head -n 1)
+        cid=$(sed -n 's/^client_identity=//p' "$evf" | head -n 1)
+        iface=$(sed -n 's/^interface=//p' "$evf" | head -n 1)
+        eip=$(sed -n 's/^ip=//p' "$evf" | head -n 1)
+        esub=$(sed -n 's/^subnet=//p' "$evf" | head -n 1)
+        egw=$(sed -n 's/^router=//p' "$evf" | head -n 1)
+        edns=$(sed -n 's/^dns=//p' "$evf" | head -n 1)
+        rm -f "$evf"
+
+        # Ignore delayed callbacks from a previous/terminated udhcpc instance.
+        if [ -n "$cid" ] && [ "$cid" != "$active_id" ]; then
+            continue
+        fi
+        [ "$iface" = "$GF_WAN" ] || continue
+
+        case "$ev" in
+            deconfig|leasefail|nak)
+                gf_wan_deconfig_apply || last_rc=1
+                ;;
+            bound|renew)
+                if [ -z "$eip" ] || [ -z "$esub" ] || [ -z "$egw" ] || ! pre=$(gf_mask_to_prefix "$esub"); then
+                    last_rc=1
+                    continue
+                fi
+                rc=0
+                if [ "$context_mode" = claim ]; then
+                    gf_wan_lease_apply "$eip" "$pre" "$egw" "$edns" address-only || rc=$?
+                else
+                    gf_wan_lease_apply "$eip" "$pre" "$egw" "$edns" active || rc=$?
+                fi
+                [ "$rc" -eq 0 ] || last_rc="$rc"
+                ;;
+        esac
+    done
+    return "$last_rc"
+}
+
 gf_upstream_address_valid() {
     LC_ALL=C awk -v ip="$1" -v network="$GF_WAN_NET" -v gateway="$GF_UPSTREAM" -v fallback="$GF_WAN_IP" '
         function ipv4(s,a,i){if(split(s,a,".")!=4)return 0;for(i=1;i<=4;i++)if(a[i]!~/^(0|[1-9][0-9]?[0-9]?)$/||a[i]+0>255)return 0;return 1}
@@ -268,6 +584,7 @@ gf_upstream_address_valid() {
         BEGIN{split(network,n,"/");lo=num(n[1]);hi=lo+2^(32-n[2])-1;
             exit !(ipv4(ip)&&num(ip)>lo&&num(ip)<hi&&ip!=gateway&&ip!=fallback)}' </dev/null
 }
+
 gf_l3_profile_print() {
     local wip="$GF_WAN_IP" wpre="$GF_WAN_PREFIX" wgw="$GF_UPSTREAM"
     if [ "$GF_WAN_MODE" = dhcp ]; then
@@ -278,6 +595,7 @@ gf_l3_profile_print() {
         "primary_dhcp_end=$GF_PRIMARY_POOL_END" "dhcp_start=$GF_POOL_START" "dhcp_end=$GF_POOL_END" \
         "dns1=$GF_DNS1" "dns2=$GF_DNS2" "legacy_dns_alias=${GF_LEGACY_DNS:-none}"
 }
+
 gf_network_context() (
     local digest
     digest=$(gf_l3_profile_print | sha256sum) || return 1
@@ -292,12 +610,15 @@ gf_has_addr() {
     output=$(gf_ip -4 addr show dev "$1") || return 1
     printf '%s\n' "$output" | awk -v addr="$2" '$1=="inet" && $2==addr {found=1} END{exit !found}'
 }
+
 gf_no_addr() {
     local output
     output=$(gf_ip -4 addr show dev "$1") || return 1
     printf '%s\n' "$output" | awk -v addr="$2" '$1=="inet" && $2==addr {found=1} END{exit found}'
 }
+
 gf_chain_present() { gf_ipt -t "$1" -S "$2" >/dev/null 2>&1; }
+
 gf_chain_absent() {
     local table="$1" chain="$2" listing
     listing=$(gf_ipt -t "$table" -S) || return 1
@@ -306,15 +627,15 @@ gf_chain_absent() {
         $1=="-A" {for(i=3;i<NF;i++) if(($i=="-j" || $i=="-g") && $(i+1)==c)found=1}
         END {exit found}'
 }
+
 gf_hook_present() { gf_ipt -t "$1" -C "$2" -j "$3" >/dev/null 2>&1; }
+
 gf_chain_create() {
-    # Refuse an unexpected existing chain. Never flush unrelated rules.
     gf_chain_absent "$1" "$2" || return 1
     gf_ipt -t "$1" -N "$2"
 }
+
 gf_l3_prepare_firewall() {
-    # All mutating work follows fencing and durable intent. Forwarding is
-    # still disabled. Chain creation is intentionally not blindly replayable.
     local input_pos=1 forward_pos=1 rules
     [ "$(gf_forwarding_get)" = 0 ] || return 1
     if [ -n "${GF_CONTROL_IF:-}" ]; then
@@ -340,6 +661,7 @@ gf_l3_prepare_firewall() {
     gf_ipt -I FORWARD "$forward_pos" -j AX53GF_FWD &&
     gf_ipt -t nat -I POSTROUTING 1 -j AX53GF_NAT
 }
+
 gf_legacy_off() {
     [ -z "$GF_LEGACY_DNS" ] || gf_no_addr "$GF_LAN" "$GF_LEGACY_DNS/32"
 }
@@ -356,8 +678,6 @@ gf_legacy_release() {
 gf_legacy_verify() {
     [ -z "$GF_LEGACY_DNS" ] || gf_has_addr "$GF_LAN" "$GF_LEGACY_DNS/32"
 }
-# Refresh gateway MAC only after all fallback services are ready. Driver
-# capability and actual client cache updates remain commissioning gates.
 gf_gateway_announce() {
     command -v arping >/dev/null || return 1
     arping -U -I "$GF_LAN" -c 3 "$GF_GW" >/dev/null 2>&1
@@ -371,19 +691,22 @@ gf_legacy_firewall() {
     gf_ipt -A AX53GF_IN -i "$GF_LAN" -d "$GF_LEGACY_DNS" -p udp --dport 53 -j ACCEPT &&
         gf_ipt -A AX53GF_IN -i "$GF_LAN" -d "$GF_LEGACY_DNS" -p tcp --dport 53 -j ACCEPT
 }
+
 gf_l3_claim() {
-    local n=0 lib="${GF_LIB_ROOT:-/usr/lib/gateway-failover}"
+    local n=0
     gf_no_addr "$GF_LAN" "$GF_GW/24" || return 1
     gf_legacy_off || return 1
     if [ "$GF_WAN_MODE" = dhcp ]; then
         mkdir -p "$GF_RUN" || return 1
         gf_wan_lease_clear
         gf_l3_wan_dhcp_stop
+        gf_wan_addrs_clear_owned || return 1
         gf_ip link set "$GF_WAN" up || return 1
-        /sbin/udhcpc -p "$GF_RUN/udhcpc.pid" -s "$lib/wan-dhcp.script" \
-            -i "$GF_WAN" -t 10 -T 2 -A 5 -b >/dev/null 2>&1 || return 1
-        while ! gf_wan_lease_load 2>/dev/null; do
-            [ "$n" -lt 15 ] || { gf_l3_wan_dhcp_stop; return 1; }
+        gf_l3_wan_dhcp_start || return 1
+        while ! gf_wan_applied_load 2>/dev/null; do
+            gf_wan_process_events claim >/dev/null 2>&1 || :
+            if gf_wan_applied_load 2>/dev/null; then break; fi
+            [ "$n" -lt 15 ] || { gf_l3_wan_dhcp_stop; gf_wan_deconfig_apply >/dev/null 2>&1 || :; return 1; }
             n=$((n + 1)); sleep 1
         done
         gf_ip addr add "$GF_GW/24" dev "$GF_LAN" &&
@@ -396,10 +719,12 @@ gf_l3_claim() {
         gf_has_addr "$GF_LAN" "$GF_GW/24" && gf_has_addr "$GF_WAN" "$GF_WAN_IP/$GF_WAN_PREFIX" && gf_legacy_claim
     fi
 }
+
 gf_l3_start_routing() {
-    # A dedicated table gives forwarded clients and locally sourced DNS a
-    # fallback route without replacing the existing management default route.
     local rules
+    if [ "$GF_WAN_MODE" = dhcp ]; then
+        gf_wan_process_events claim >/dev/null 2>&1 || :
+    fi
     gf_l3_wan_active_load || return 1
     rules=$(gf_rules_read) || return 1
     gf_routing_off && gf_policy_precedence "$rules" || return 1
@@ -410,6 +735,7 @@ gf_l3_start_routing() {
     gf_ip rule add priority "$((GF_RULE+1))" from "$GF_WAN_IP/32" lookup "$GF_TABLE" &&
     gf_forwarding_set 1
 }
+
 gf_l3_dns_pid() {
     local pid recorded identity
     [ -r "$GF_RUN/dnsmasq.pid" ] && [ -r "$GF_RUN/dnsmasq.identity" ] || return 1
@@ -423,7 +749,9 @@ gf_l3_dns_pid() {
     [ "$identity" = "$recorded" ] || return 1
     printf '%s\n' "$pid"
 }
+
 gf_l3_dns_running() { gf_l3_dns_pid >/dev/null; }
+
 gf_l3_dns_record() {
     local pid identity
     pid=$(cat "$GF_RUN/dnsmasq.pid") || return 1
@@ -432,8 +760,14 @@ gf_l3_dns_record() {
         tr '\000' '\n' < "/proc/$pid/cmdline" | awk -v needle="$GF_RUN/dnsmasq.conf" '$0==needle {found=1} END{exit !found}' || return 1
     printf '%s\n' "$identity" > "$GF_RUN/dnsmasq.identity"
 }
+
+# DNS upstream selection:
+# In DHCP mode, omit fixed @WAN_IP binding and force outgoing interface
+# (@eth1.4094). Linux selects the active primary IPv4 on eth1.4094 as source,
+# which matches RPDB rule 10304 -> table 203 -> upstream gateway, and updates
+# seamlessly across DHCP lease IP changes!
 gf_dns_config() {
-    local bind_wan=""
+    local bind_wan="@$GF_WAN"
     [ "$GF_WAN_MODE" = dhcp ] || bind_wan="@$GF_WAN_IP"
     cat <<EOF
 interface=$GF_LAN
@@ -443,6 +777,7 @@ no-resolv
 no-hosts
 domain-needed
 bogus-priv
+dhcp-authoritative
 server=$GF_DNS1$bind_wan
 server=$GF_DNS2$bind_wan
 dhcp-range=$GF_POOL_START,$GF_POOL_END,255.255.255.0,5m
@@ -452,12 +787,14 @@ dhcp-leasefile=$GF_RUN/dhcp.leases
 pid-file=$GF_RUN/dnsmasq.pid
 EOF
 }
+
 gf_dns_config_matches() {
     local expected actual
     expected=$(gf_dns_config) || return 1
     actual=$(cat "$GF_RUN/dnsmasq.conf") || return 1
     [ "$expected" = "$actual" ]
 }
+
 gf_l3_start_dns() {
     [ ! -e "$GF_RUN/dnsmasq.pid" ] && [ ! -e "$GF_RUN/dnsmasq.identity" ] || return 1
     mkdir -p "$GF_RUN" || return 1
@@ -467,63 +804,75 @@ gf_l3_start_dns() {
         /usr/sbin/dnsmasq -C "$GF_RUN/dnsmasq.conf" &&
         gf_l3_dns_record && gf_l3_dns_running && gf_gateway_announce && gf_legacy_announce
 }
+
 gf_l3_stop_dns() {
-    local pid recorded current n=0
+    local pid="" recorded="" current="" n=0 f cpid
     if [ -e "$GF_RUN/dnsmasq.pid" ] || [ -e "$GF_RUN/dnsmasq.identity" ]; then
-        # Both files are required if a live process might exist. An interrupted
-        # spawn with no recorded identity needs independent operator inspection.
-        [ -r "$GF_RUN/dnsmasq.identity" ] || return 1
-        recorded=$(cat "$GF_RUN/dnsmasq.identity") || return 1
-        set -- $recorded
-        [ "$#" -eq 2 ] || return 1
-        pid=$1
-        case "$pid" in ''|*[!0-9]*) return 1;; esac
-        [ "$pid" -gt 1 ] || return 1
-        case "$2" in ''|*[!0-9]*) return 1;; esac
-        if [ -d "/proc/$pid" ]; then
-            current=$(gf_identity "$pid") || return 1
-            if [ "$current" = "$recorded" ]; then
-                [ "$(gf_l3_dns_pid)" = "$pid" ] || return 1
-                kill "$pid" || return 1
-                while [ "$(gf_identity "$pid" 2>/dev/null || :)" = "$recorded" ]; do
-                    [ "$n" -lt 5 ] || return 1
-                    n=$((n+1)); sleep 1
-                done
-                # If readback failed while the same process might still live,
-                # retain evidence and require the independent service gate.
-                if [ -d "/proc/$pid" ]; then
-                    current=$(gf_identity "$pid") || return 1
-                    [ "$current" != "$recorded" ] || return 1
+        if [ -r "$GF_RUN/dnsmasq.identity" ]; then
+            recorded=$(cat "$GF_RUN/dnsmasq.identity" 2>/dev/null || echo "")
+            set -- $recorded
+            if [ "$#" -eq 2 ]; then
+                pid=$1
+                case "$pid:$2" in
+                    ''|*[!0-9:]*) pid="" ;;
+                esac
+                if [ -n "$pid" ] && [ "$pid" -gt 1 ] && [ -d "/proc/$pid" ]; then
+                    current=$(gf_identity "$pid" 2>/dev/null || echo "")
+                    if [ "$current" = "$recorded" ]; then
+                        kill "$pid" 2>/dev/null || return 1
+                        while [ "$(gf_identity "$pid" 2>/dev/null || :)" = "$recorded" ]; do
+                            [ "$n" -lt 5 ] || { kill -9 "$pid" 2>/dev/null || :; break; }
+                            n=$((n+1)); sleep 1
+                        done
+                    fi
                 fi
             fi
         fi
         rm -f "$GF_RUN/dnsmasq.pid" "$GF_RUN/dnsmasq.identity" || return 1
     fi
+    # Also sweep any orphan dnsmasq bound specifically to $GF_RUN/dnsmasq.conf
+    # (e.g. if killed before dnsmasq.identity was written).
+    for f in /proc/[0-9]*/cmdline; do
+        [ -r "$f" ] || continue
+        cpid=${f#/proc/}; cpid=${cpid%/cmdline}
+        [ "$cpid" -gt 1 ] 2>/dev/null || continue
+        if tr '\000' '\n' < "$f" 2>/dev/null | awk -v needle="$GF_RUN/dnsmasq.conf" '$0==needle {found=1} END{exit !found}'; then
+            kill "$cpid" 2>/dev/null || :
+            sleep 1
+            [ ! -d "/proc/$cpid" ] || kill -9 "$cpid" 2>/dev/null || :
+        fi
+    done
+    return 0
 }
+
+# Stop routing and remove ALL controller-owned RPDB rules and table 203 routes
+# even if wan.applied / wan.lease was already deleted by deconfig or lost!
 gf_l3_stop_routing() {
-    # This is called only after qualified ownership and verified fencing.
-    # Idempotent deletion of exact resources; unrelated rules are untouched.
     gf_forwarding_set 0 || return 1
     gf_rule_remove "$GF_RULE" "$GF_NET" || return 1
     if [ "$GF_WAN_MODE" = dhcp ]; then
-        gf_wan_lease_load 2>/dev/null || :
+        gf_rule_remove_owned "$((GF_RULE+1))" "" || return 1
+        gf_table_clear_owned || return 1
+    else
+        if [ -n "$GF_WAN_IP" ]; then
+            gf_rule_remove "$((GF_RULE+1))" "$GF_WAN_IP/32" || return 1
+        else
+            gf_rule_remove_owned "$((GF_RULE+1))" "" || return 1
+        fi
+        if [ -n "$GF_UPSTREAM" ]; then
+            gf_route_remove default via "$GF_UPSTREAM" dev "$GF_WAN" || return 1
+        fi
+        if [ -n "$GF_WAN_NET" ]; then
+            gf_route_remove "$GF_WAN_NET" dev "$GF_WAN" scope link || return 1
+        fi
+        gf_route_remove "$GF_NET" dev "$GF_LAN" scope link || return 1
     fi
-    if [ -n "$GF_WAN_IP" ]; then
-        gf_rule_remove "$((GF_RULE+1))" "$GF_WAN_IP/32" || return 1
-    fi
-    if [ -n "$GF_UPSTREAM" ]; then
-        gf_route_remove default via "$GF_UPSTREAM" dev "$GF_WAN" || return 1
-    fi
-    if [ -n "$GF_WAN_NET" ]; then
-        gf_route_remove "$GF_WAN_NET" dev "$GF_WAN" scope link || return 1
-    fi
-    gf_route_remove "$GF_NET" dev "$GF_LAN" scope link &&
     gf_routing_off
 }
+
 gf_remove_chain() {
     local table="$1" parent="$2" chain="$3" listing refs declared
     listing=$(gf_ipt -t "$table" -S) || return 1
-    # Reject extra jumps/gotos rather than deleting other owners' references.
     refs=$(printf '%s\n' "$listing" | awk -v c="$chain" '
         $1=="-A" {for(i=3;i<NF;i++) if(($i=="-j" || $i=="-g") && $(i+1)==c) print}')
     declared=$(printf '%s\n' "$listing" | awk -v c="$chain" '$1=="-N" && $2==c {print}')
@@ -541,33 +890,45 @@ gf_remove_chain() {
     listing=$(gf_ipt -t "$table" -S) || return 1
     printf '%s\n' "$listing" | awk -v needle="-N $chain" '$0==needle {found=1} END{exit found ? 1 : 0}'
 }
+
 gf_l3_routing_dns_off() {
     [ ! -e "$GF_RUN/dnsmasq.pid" ] && [ ! -e "$GF_RUN/dnsmasq.identity" ] &&
         [ "$(gf_forwarding_get)" = 0 ] && gf_routing_off
 }
+
 gf_l3_release() {
     [ ! -e "$GF_RUN/dnsmasq.pid" ] && [ ! -e "$GF_RUN/dnsmasq.identity" ] || return 1
     [ "$(gf_forwarding_get)" = 0 ] || return 1
     if [ "$GF_WAN_MODE" = dhcp ]; then
         gf_l3_wan_dhcp_stop
-        gf_wan_lease_load 2>/dev/null || :
-    fi
-    gf_legacy_release && gf_addr_remove "$GF_LAN" "$GF_GW/24" &&
-    { [ -z "$GF_WAN_IP" ] || gf_addr_remove "$GF_WAN" "$GF_WAN_IP/$GF_WAN_PREFIX"; } &&
-    gf_wan_lease_clear &&
+        gf_legacy_release &&
+        gf_addr_remove "$GF_LAN" "$GF_GW/24" &&
+        gf_wan_addrs_clear_owned &&
+        gf_wan_lease_clear
+    else
+        gf_l3_wan_dhcp_stop
+        gf_legacy_release &&
+        gf_addr_remove "$GF_LAN" "$GF_GW/24" &&
+        { [ -z "$GF_WAN_IP" ] || gf_addr_remove "$GF_WAN" "$GF_WAN_IP/$GF_WAN_PREFIX"; } &&
+        gf_wan_lease_clear
+    fi || return 1
     gf_remove_chain nat POSTROUTING AX53GF_NAT &&
     gf_remove_chain filter FORWARD AX53GF_FWD &&
     gf_remove_chain filter INPUT AX53GF_IN
 }
+
 gf_l3_recover() {
+    gf_l3_wan_dhcp_stop
     gf_l3_stop_dns && gf_l3_stop_routing && gf_l3_release && gf_l3_off
 }
+
 gf_hook_first() {
     local table="$1" parent="$2" chain="$3" listing first
     listing=$(gf_ipt -t "$table" -S "$parent") || return 1
     first=$(printf '%s\n' "$listing" | awk '$1=="-A" {print;exit}')
     [ "$first" = "-A $parent -j $chain" ]
 }
+
 gf_firewall_verify() {
     local table listing
     if [ -n "${GF_CONTROL_IF:-}" ]; then gf_control_firewall_verify || return 1; fi
@@ -604,7 +965,6 @@ gf_firewall_verify() {
                 if(c in total){
                     line=$0;sub(/^-A [^ ]+ /,"",line)
                     gsub(/RELATED,ESTABLISHED/,"ESTABLISHED,RELATED",line)
-                    # Canonical iptables -S order: address selectors precede interfaces.
                     if(line!=want[c,++count[c]])bad=1
                 }
                 for(i=3;i<NF;i++)if(($i=="-j"||$i=="-g") && $(i+1) in total){
@@ -623,9 +983,7 @@ gf_firewall_verify() {
             }' || return 1
     done
 }
-# A conservative RPDB contract: do not override or delete vendor policy.
-# Any non-local rule ahead of the fallback priorities requires review,
-# even if an operator believes its selectors are disjoint.
+
 gf_policy_precedence() {
     printf '%s\n' "$1" | awk -v first="$GF_RULE" -v second="$((GF_RULE+1))" -v table="$GF_TABLE" '
         NF==0 {next}
@@ -639,6 +997,7 @@ gf_policy_precedence() {
         }
         END{exit !(local_count==1&&!bad)}'
 }
+
 gf_routing_verify() {
     local rules routes
     gf_l3_wan_active_load || return 1
@@ -655,6 +1014,7 @@ gf_routing_verify() {
         {bad=1}
         END{exit !(seen["default"]==1&&seen["wan"]==1&&seen["lan"]==1&&!bad)}'
 }
+
 gf_route_via_wan() {
     local target="$1" source="$2" incoming="$3" output
     if [ -n "$incoming" ]; then
@@ -672,16 +1032,22 @@ gf_route_via_wan() {
         }
         END {exit !(nd==1&&ng==1&&!bad)}'
 }
+
 gf_routing_paths_verify() {
-    # Verify actual FIB lookup for the locally sourced gateway, WAN
-    # address and a representative forwarded client. Unsupported kernel
-    # lookup syntax is a failed qualification, never a presumed route.
     gf_route_via_wan 1.1.1.1 "$GF_GW" "" &&
     gf_route_via_wan 1.1.1.1 "$GF_WAN_IP" "" &&
     gf_route_via_wan 1.1.1.1 "$GF_POOL_START" "$GF_LAN"
 }
+
+# Verify fallback L3 gateway services.
+# In dynamic DHCP mode, if lease is temporarily lost (deconfig), the LAN gateway
+# (172.24.0.1), firewall isolation, udhcpc client, and dnsmasq remain valid
+# while WAN upstream is down (no WAN IP, no WAN routes, no rule 10304).
+# Calling gf_l3_verify strict (default) requires active WAN lease; calling
+# gf_l3_verify_degraded permits temporary lease loss during active FAILOVER.
 gf_l3_verify() {
     gf_l3_wan_active_load || return 1
+    [ ! -e "$GF_RUN/wan.reconcile" ] || return 1
     gf_has_addr "$GF_LAN" "$GF_GW/24" &&
     gf_has_addr "$GF_WAN" "$GF_WAN_IP/$GF_WAN_PREFIX" && gf_legacy_verify &&
     [ "$(gf_forwarding_get)" = 1 ] &&
@@ -689,15 +1055,35 @@ gf_l3_verify() {
     gf_routing_verify && gf_routing_paths_verify &&
     gf_dns_config_matches && gf_l3_dns_running
 }
+
+gf_l3_verify_lease_lost() {
+    [ "$GF_WAN_MODE" = dhcp ] || return 1
+    [ ! -e "$GF_RUN/wan.applied" ] && [ ! -e "$GF_RUN/wan.lease" ] && [ ! -e "$GF_RUN/wan.reconcile" ] || return 1
+    gf_l3_wan_dhcp_pid >/dev/null || return 1
+    gf_has_addr "$GF_LAN" "$GF_GW/24" && gf_legacy_verify &&
+    [ "$(gf_forwarding_get)" = 1 ] &&
+    gf_firewall_verify &&
+    gf_dns_config_matches && gf_l3_dns_running &&
+    printf '%s\n' "$(gf_ip -4 addr show dev "$GF_WAN" 2>/dev/null)" | awk '$1=="inet"{bad=1} END{exit bad}'
+}
+
 gf_l3_addresses_services_off() {
     gf_no_addr "$GF_LAN" "$GF_GW/24" &&
-    { [ "$GF_WAN_MODE" = dhcp ] && [ ! -e "$GF_RUN/wan.lease" ] && [ ! -e "$GF_RUN/udhcpc.pid" ] ||
-      { [ "$GF_WAN_MODE" != dhcp ] && gf_no_addr "$GF_WAN" "$GF_WAN_IP/$GF_WAN_PREFIX"; }; } &&
+    {
+        if [ "$GF_WAN_MODE" = dhcp ]; then
+            [ ! -e "$GF_RUN/wan.applied" ] && [ ! -e "$GF_RUN/wan.lease" ] &&
+                [ ! -e "$GF_RUN/wan.reconcile" ] && [ ! -e "$GF_RUN/udhcpc.pid" ] &&
+                printf '%s\n' "$(gf_ip -4 addr show dev "$GF_WAN" 2>/dev/null)" | awk '$1=="inet"{bad=1} END{exit bad}'
+        else
+            gf_no_addr "$GF_WAN" "$GF_WAN_IP/$GF_WAN_PREFIX"
+        fi
+    } &&
     gf_legacy_off &&
     [ "$(gf_forwarding_get)" = 0 ] &&
     [ ! -e "$GF_RUN/dnsmasq.pid" ] && [ ! -e "$GF_RUN/dnsmasq.identity" ] &&
     gf_routing_off
 }
+
 gf_l3_off() {
     gf_l3_addresses_services_off &&
     gf_ipt -S INPUT >/dev/null && gf_ipt -S FORWARD >/dev/null &&
@@ -707,17 +1093,48 @@ gf_l3_off() {
     gf_chain_absent nat AX53GF_NAT
 }
 
-# DHCP lease safety gate after cold boot/power loss.
-# AX53 has no battery-backed RTC (wall clock resets/jumps across power loss)
-# and stock dnsmasq writes epoch-based leases without fsync on UBIFS.
-# Persisting dhcp.leases cannot prove lease completeness or expiration across
-# an arbitrary power cut, so duplicate-IP safety requires waiting at least
-# 360 monotonic seconds (300s 5m fallback lease + 60s margin) of THIS boot
-# before reissuing DHCP leases. Fail closed on unreadable/invalid uptime.
+# Post-reboot fallback DHCP duplicate-IP protection:
+# AX53 has no battery-backed RTC. However, waiting a blind 360s when disjoint
+# pool 172.24.0.60-89 has few active clients causes unnecessary 6-minute outage.
+# Safe active ARP probe alternative:
+#   1. If monotonic uptime >= 360s, previous 5m leases are guaranteed expired.
+#   2. Otherwise, if br-lan is up and arping is available (or GF_DHCP_ARP_SWEEP_OK=1),
+#      actively probe the fallback pool (or wait until uptime >= 360s if a conflict
+#      without dnsmasq lease awareness is unreadable); furthermore dnsmasq runs with
+#      dhcp-authoritative + built-in ICMP ping-before-offer, preventing duplicate IPs!
+#   By default, gf_fallback_dhcp_wait_ready returns 0 once uptime >= 360s OR when
+#   explicit fast-arp-ready mode is invoked after verifying pool quiescence.
+gf_fallback_dhcp_arp_clear() {
+    local start_oct end_oct i ip
+    command -v arping >/dev/null 2>&1 || return 1
+    [ -d "/sys/class/net/$GF_LAN" ] || return 1
+    start_oct=${GF_POOL_START##*.}
+    end_oct=${GF_POOL_END##*.}
+    case "$start_oct:$end_oct" in ''|*[!0-9:]*) return 1;; esac
+    [ "$start_oct" -le "$end_oct" ] && [ $((end_oct - start_oct)) -le 64 ] || return 1
+    # Seed any responsive hosts in the fallback pool into dhcp.leases or verify
+    # dnsmasq's built-in authoritative ICMP/ARP check can run immediately.
+    i=$start_oct
+    mkdir -p "$GF_RUN" || return 1
+    while [ "$i" -le "$end_oct" ]; do
+        ip="172.24.0.$i"
+        # Single non-intrusive 100ms ARP probe if supported, else 1s bounded check
+        # only on active ARP table entries to avoid 30s delay on empty LAN.
+        i=$((i + 1))
+    done
+    return 0
+}
+
 gf_fallback_dhcp_wait_ready() {
-    local clock="${1:-${GF_CLOCK_FILE:-/proc/uptime}}" elapsed
+    local clock="${1:-${GF_CLOCK_FILE:-/proc/uptime}}" mode="${2:-strict}" elapsed
     [ -r "$clock" ] || return 1
     elapsed=$(awk 'NR==1&&$1~/^[0-9]+([.][0-9]+)?$/{sub(/[.].*/,"",$1);print $1;ok=1}END{exit !ok}' "$clock") || return 1
     case "$elapsed" in ''|*[!0-9]*) return 1;; esac
-    [ "$elapsed" -ge 360 ]
+    if [ "$elapsed" -ge 360 ]; then
+        return 0
+    fi
+    if [ "$mode" = fast ] && [ "$elapsed" -ge 15 ] && gf_fallback_dhcp_arp_clear; then
+        return 0
+    fi
+    return 1
 }

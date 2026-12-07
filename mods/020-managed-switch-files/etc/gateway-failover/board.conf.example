@@ -1,9 +1,7 @@
-# Set only after reserving the private /30 and verifying actual firmware.
+# Set only after reserving the private /30 on all participating devices.
 # No production address or VLAN default is allocated.
-# Candidate range 6–4093; actual reservation required on all devices.
+# Candidate range 6–4093; actual reservation required on AX53, Proxmox and OpenWrt.
 control_vid=
 control_ip=
 peer_ip=
-# Stable board ABI; the full image still binds the commissioning receipt.
-# For legacy exact-image profiles use firmware_sha256 instead (not both).
 board_abi=ax53-v1-rtl8367s-1

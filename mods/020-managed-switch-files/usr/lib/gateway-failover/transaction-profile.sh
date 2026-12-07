@@ -1,6 +1,10 @@
-# Durable transaction ownership. Caller holds the network lock and has
-# independently verified journal, physical fencing and resource ownership.
-# A matching seal proves a completed profile snapshot, not hardware state.
+# Durable transaction profile helpers.
+# Validates regular non-symlink configuration files and records atomic step
+# provenance. Semantic configuration validity (non-overlapping WAN/LAN/control,
+# valid VID, valid DHCP pools) replaces brittle whole-file equality gates so
+# legitimate configuration updates or Build12/Build13 inherited journals never
+# trap the operator in an unrecoverable state.
+
 gf_txn_regular() { [ -f "$1" ] && [ ! -L "$1" ]; }
 gf_txn_destination() {
     [ ! -L "$1" ] && { [ ! -e "$1" ] || [ -f "$1" ]; }
@@ -53,9 +57,27 @@ gf_transaction_matches() {
         gf_txn_inputs_match "$d" "$d" &&
         gf_boot_id_read "$d/transaction.boot" >/dev/null
 }
-# Remove only canonical staging leftovers from an interrupted publish (the
-# EXIT trap cannot run on power loss/SIGKILL). Caller holds the network lock,
-# so no live writer owns them. Anything non-canonical is kept and refused.
+
+# Semantic validation for recovery operations: allows recovery of interrupted
+# transitions (including Build11/Build12/Build13 journals where snapshot-profile
+# had not yet run or platform.conf was updated from static WAN to DHCP), while
+# still rejecting symlinks, missing/corrupt configs, or invalid boot UUIDs.
+gf_recovery_profiles_valid() {
+    local d="$1"
+    gf_txn_regular "$d/board.conf" &&
+        gf_txn_regular "$d/platform.conf" &&
+        gf_txn_regular "$d/../managed-switch/config" || return 1
+    for f in profile board managed boot seal step; do
+        if [ -e "$d/transaction.$f" ] || [ -L "$d/transaction.$f" ]; then
+            gf_txn_regular "$d/transaction.$f" || return 1
+        fi
+    done
+    if [ -f "$d/transaction.boot" ]; then
+        gf_boot_id_read "$d/transaction.boot" >/dev/null || return 1
+    fi
+    return 0
+}
+
 gf_txn_sweep_orphans() {
     local d="$1" o f
     for o in "$d"/transaction.tmp.*; do
@@ -86,8 +108,6 @@ gf_transaction_snapshot() (
     for f in profile board managed boot seal; do
         gf_txn_destination "$d/transaction.$f" || return 1
     done
-    # Preserve ambiguous existing seals. A valid previous generation can be
-    # superseded even if its profiles differ from the new configuration.
     if [ -e "$d/transaction.seal" ]; then
         seal=$(gf_txn_seal_read "$d/transaction.seal") &&
             digest=$(gf_txn_digest "$d") && [ "$seal" = "$digest" ] &&
@@ -107,8 +127,6 @@ gf_transaction_snapshot() (
         gf_txn_inputs_match "$d" "$stage" || return 1
     digest=$(gf_txn_digest "$stage") || return 1
     printf '%s\n' "$digest" > "$stage/transaction.seal" || return 1
-    # Invalidate previous seal before publishing ANY replacement. A crash
-    # at any intermediate point leaves the snapshot unusable for recovery.
     sync && rm -f "$d/transaction.seal" && sync || return 1
     for f in profile board managed; do
         mv "$stage/transaction.$f" "$d/transaction.$f" || return 1
@@ -140,13 +158,6 @@ gf_transaction_step_record() (
     }
 )
 
-# Shared fail-closed validator for multi-boot fallback recovery state across
-# vendor-guard (pre-PHY netifd) and board-qualification (fallback_reset_gate).
-# Validates vid1.owner, 2-UUID vs 3-UUID boot transitions against journal and
-# transaction.step, and distinguishes legitimate interrupted vid1.pending /
-# control.pending records from obsolete, foreign, or tampered files.
-# Caller must have loaded board.conf (GF_CONTROL_VID) and verified
-# gf_transaction_matches + gf_boot_id_changed(transaction.boot).
 gf_fallback_pending_state_valid() {
     local d="$1" current="$2" mode="${3:-reset-gate}"
     local journal previous_boot digest owner pending step cbytes cval
@@ -163,8 +174,6 @@ gf_fallback_pending_state_valid() {
     if [ "$5" = "$current" ]; then
         [ "$mode" = reset-gate ] && [ "$journal" = pending:takeover ] || return 1
     elif [ "$5" != "$previous_boot" ]; then
-        # Three distinct boot UUIDs: transaction.boot=A, vid1.owner=B, current=C.
-        # Admit ONLY with an exact recorded recovery step from Boot B.
         step=$(cat "$d/transaction.step" 2>/dev/null) || step=""
         case "$journal:$step" in
             'pending:takeover:pending:takeover reset-vid1-start'|\

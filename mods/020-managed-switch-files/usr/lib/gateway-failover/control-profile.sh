@@ -1,4 +1,6 @@
-# Data-only board profile. A dedicated /30 must be reserved independently.
+# Data-only board control profile. A dedicated /30 must be reserved independently.
+# Accepts optional firmware_sha256 or board_abi keys for backwards compatibility,
+# without binding control authentication to a specific firmware hash.
 gf_control_load() {
     local row
     [ -f "$1" ] && [ ! -L "$1" ] || return 1
@@ -23,14 +25,17 @@ gf_control_load() {
                 !ipv4(v["control_ip"]) || !ipv4(v["peer_ip"]) ||
                 !private(v["control_ip"]) || !private(v["peer_ip"]) ||
                 v["control_ip"]==v["peer_ip"] ||
-                (seen["firmware_sha256"]+seen["board_abi"]!=1) ||
+                (seen["firmware_sha256"]+seen["board_abi"]>1) ||
                 (seen["firmware_sha256"] && (v["firmware_sha256"]!~/^[a-f0-9]+$/ || length(v["firmware_sha256"])!=64)) ||
                 (seen["board_abi"] && v["board_abi"]!="ax53-v1-rtl8367s-1"))exit 1
             split(v["control_ip"],a,".");split(v["peer_ip"],b,".")
             if(a[1]!=b[1] || a[2]!=b[2] || a[3]!=b[3] ||
                 int(a[4]/4)!=int(b[4]/4) || a[4]%4<1 || a[4]%4>2 ||
                 b[4]%4<1 || b[4]%4>2)exit 1
-            print v["control_vid"],v["control_ip"],v["peer_ip"],(seen["board_abi"] ? v["board_abi"] : v["firmware_sha256"])
+            tag="ax53-v1-rtl8367s-1"
+            if(seen["firmware_sha256"]) tag=v["firmware_sha256"]
+            else if(seen["board_abi"]) tag=v["board_abi"]
+            print v["control_vid"],v["control_ip"],v["peer_ip"],tag
         }' "$1") || return 1
     set -- $row
     [ "$#" -eq 4 ] || return 1

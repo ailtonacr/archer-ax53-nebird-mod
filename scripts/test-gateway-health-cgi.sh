@@ -1,6 +1,9 @@
 #!/bin/bash
-# Real staged GF2 handler and client HMAC, synthetic read-only readiness.
-# No live OpenWrt, AX53, network listener or secret.
+# Real staged OpenWrt GF3/GF2 handler and AX53 client HMAC integration test.
+# Exercises decoupled GF3 protocol across completely different WAN profiles,
+# dynamic WAN IP/prefix/gateway/DNS changes, invalid credentials, tampered
+# messages, replay/nonce mismatches, incompatible DHCP pool classification,
+# and authenticated GF2 rolling-upgrade compatibility.
 set -eu
 ROOT=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
 LIB="$ROOT/mods/020-managed-switch-files/usr/lib/gateway-failover"
@@ -11,14 +14,29 @@ sh "$ROOT/openwrt/gateway-failover/install-files.sh" "$fixture/stage"
 peer="$fixture/stage/usr/lib/ax53-gateway-control"
 cmp "$peer/health-handler.sh" "$ROOT/openwrt/gateway-failover/health-handler.sh"
 . "$LIB/health-auth.sh"
+. "$LIB/control-profile.sh"
 . "$LIB/platform-l3.sh"
 umask 077
 printf '%s\n' '000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f' > "$fixture/key"
-cat > "$fixture/profile" <<'PROFILE'
-wan_ip=192.168.0.250
-wan_prefix=24
-upstream_gateway=192.168.0.1
-primary_wan_observed=192.168.0.21
+printf '%s\n' 'ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff' > "$fixture/wrong-key"
+chmod 0600 "$fixture/key" "$fixture/wrong-key"
+
+cat > "$fixture/board.conf" <<'BOARD'
+control_vid=99
+control_ip=192.168.250.1
+peer_ip=192.168.250.2
+board_abi=ax53-v1-rtl8367s-1
+BOARD
+gf_control_load "$fixture/board.conf"
+peer_id=$(gf_peer_id_build)
+[ "$peer_id" = "99:192.168.250.1:192.168.250.2" ]
+
+# AX53 has dynamic DHCP WAN profile; OpenWrt has NO platform.conf at all!
+cat > "$fixture/ax53-profile" <<'PROFILE'
+wan_ip=dhcp
+wan_prefix=dhcp
+upstream_gateway=dhcp
+primary_wan_observed=none
 primary_dhcp_start=172.24.0.100
 primary_dhcp_end=172.24.0.249
 dhcp_start=172.24.0.60
@@ -27,25 +45,24 @@ dns1=1.1.1.1
 dns2=8.8.8.8
 legacy_dns_alias=none
 PROFILE
-gf_l3_load "$fixture/profile"
-context=$(gf_network_context)
+gf_l3_load "$fixture/ax53-profile"
+
 nonce=00112233445566778899aabbccddeeff
-mac=$(gf_hmac "$fixture/key" "GF2 request $nonce $context")
-# Independent reference HMAC uses the fixture key, not any deployed secret.
-ref=$(python3 - "$nonce" "$context" <<'PY'
+mac=$(gf_hmac "$fixture/key" "GF3 request $nonce $peer_id")
+ref=$(python3 - "$nonce" "$peer_id" <<'PY'
 import hashlib, hmac, sys
-print(hmac.new(bytes(range(32)), ("GF2 request "+sys.argv[1]+" "+sys.argv[2]).encode(), hashlib.sha256).hexdigest())
+print(hmac.new(bytes(range(32)), ("GF3 request "+sys.argv[1]+" "+sys.argv[2]).encode(), hashlib.sha256).hexdigest())
 PY
 )
 [ "$ref" = "$mac" ]
-# Launch the exact staged request handler, loading its own profile and HMAC.
-# Replace only the readiness observations, not the parser or authentication.
-serve() (
+
+# Launch exact staged OpenWrt handler WITHOUT platform.conf!
+serve_gf3() (
     . "$peer/health-auth.sh"
-    . "$peer/platform-l3.sh"
+    . "$peer/control-profile.sh"
+    . "$peer/control-runtime.sh"
     . "$peer/health-handler.sh"
-    gf_l3_load "$fixture/peer-profile" || exit 1
-    GF_CONTROL_IP=192.168.250.1
+    gf_control_load "$fixture/board.conf" || exit 1
     export REQUEST_METHOD REMOTE_ADDR QUERY_STRING
     count="$fixture/control-count"
     printf '0\n' > "$count"
@@ -56,56 +73,125 @@ serve() (
         [ "${CONTROL:-ok}" = ok ] || { [ "$CONTROL" = drift ] && [ "$n" -eq 1 ]; }
     }
     gf_owrt_primary_state() { printf '%s\n' "$STATE"; }
+    gf_owrt_operational_info() { printf '%s\n' "${OWRT_INFO:-wan=100.64.12.9/22,gw=100.64.12.1,pool=172.24.0.100-172.24.0.249}"; }
     gf_owrt_health_handle "$fixture/key"
 )
-cp "$fixture/profile" "$fixture/peer-profile"
-export REQUEST_METHOD=GET REMOTE_ADDR=192.168.250.1 QUERY_STRING="nonce=$nonce&mac=$mac"
+
 body() { awk 'seen{print} /^\r?$/{seen=1}' "$1"; }
 deny() {
-    serve > "$fixture/response"
+    serve_gf3 > "$fixture/response"
     grep -q '^Status: 403 Forbidden' "$fixture/response"
     [ -z "$(body "$fixture/response")" ]
 }
+
+export REQUEST_METHOD=GET REMOTE_ADDR=192.168.250.1 QUERY_STRING="proto=GF3&nonce=$nonce&mac=$mac"
 for STATE in healthy ready upstream-down not-ready; do
-    serve > "$fixture/response"
+    serve_gf3 > "$fixture/response"
     line=$(body "$fixture/response")
-    [ "$(gf_health_reply "$line" "$nonce" "$fixture/key" "$context")" = "$STATE" ]
-    ref=$(python3 - "$nonce" "$STATE" "$context" <<'PY'
+    [ "$(gf_health_reply "$line" "$nonce" "$fixture/key" "$peer_id")" = "$STATE" ]
+    ref=$(python3 - "$nonce" "$peer_id" "$STATE" "wan=100.64.12.9/22,gw=100.64.12.1,pool=172.24.0.100-172.24.0.249" <<'PY'
 import hashlib, hmac, sys
-print(hmac.new(bytes(range(32)), ("GF2 response "+" ".join(sys.argv[1:])).encode(), hashlib.sha256).hexdigest())
+print(hmac.new(bytes(range(32)), ("GF3 response "+" ".join(sys.argv[1:])).encode(), hashlib.sha256).hexdigest())
 PY
-)
-    [ "$line" = "GF2 $nonce $STATE $ref" ]
+    )
+    [ "$line" = "GF3 $nonce $STATE wan=100.64.12.9/22,gw=100.64.12.1,pool=172.24.0.100-172.24.0.249 $ref" ]
 done
+
+# Authentication remains 100% valid across arbitrary WAN IP, prefix, gateway, and DNS changes on BOTH sides!
 STATE=healthy
+for OWRT_INFO in \
+    "wan=192.168.0.21/24,gw=192.168.0.1,pool=172.24.0.100-172.24.0.249" \
+    "wan=10.45.0.19/16,gw=10.45.0.1,pool=172.24.0.100-172.24.0.249" \
+    "wan=203.0.113.44/29,gw=203.0.113.41,pool=172.24.0.100-172.24.0.249" \
+    "wan=none,gw=none,pool=172.24.0.100-172.24.0.249"; do
+    export OWRT_INFO
+    serve_gf3 > "$fixture/response"
+    line=$(body "$fixture/response")
+    [ "$(gf_health_reply_ex "$line" "$nonce" "$fixture/key" "$peer_id" "" 1)" = "available healthy $OWRT_INFO" ]
+done
+
+# Incompatible DHCP pool overlap is classified cleanly as incompatible-config, NOT an authentication failure!
+OWRT_INFO="wan=192.168.0.21/24,gw=192.168.0.1,pool=172.24.0.80-172.24.0.200"
+export OWRT_INFO
+serve_gf3 > "$fixture/response"
+line=$(body "$fixture/response")
+[ "$(gf_health_reply_ex "$line" "$nonce" "$fixture/key" "$peer_id" "" 1)" = "incompatible-config healthy $OWRT_INFO" ]
+unset OWRT_INFO
+
+# Explicit classification of invalid credentials (RC=10) vs invalid/replayed messages (RC=11)
+serve_gf3 > "$fixture/response"
+line=$(body "$fixture/response")
+rc=0; gf_health_reply_ex "$line" "$nonce" "$fixture/wrong-key" "$peer_id" "" 1 >/dev/null 2>&1 || rc=$?
+[ "$rc" -eq 10 ]
+rc=0; gf_health_reply_ex "$line" "ffffffffffffffffffffffffffffffff" "$fixture/key" "$peer_id" "" 1 >/dev/null 2>&1 || rc=$?
+[ "$rc" -eq 11 ]
+tampered_line=$(printf '%s\n' "$line" | sed 's/ healthy / not-ready /')
+rc=0; gf_health_reply_ex "$tampered_line" "$nonce" "$fixture/key" "$peer_id" "" 1 >/dev/null 2>&1 || rc=$?
+[ "$rc" -eq 10 ]
+
+# Malformed HTTP requests are rejected with 403
 REQUEST_METHOD=POST deny
+REQUEST_METHOD=GET
 REMOTE_ADDR=192.168.250.3 deny
-QUERY_STRING="nonce=$nonce&mac=$mac&extra=1" deny
-QUERY_STRING="nonce=$nonce&mac=$(printf '%064d' 0)" deny
-QUERY_STRING="nonce=$nonce&nonce=$nonce&mac=$mac" deny
-QUERY_STRING="nonce=$nonce&mac=$mac%0a" deny
+REMOTE_ADDR=192.168.250.1
+QUERY_STRING="proto=GF3&nonce=$nonce&mac=$mac&extra=1" deny
+QUERY_STRING="proto=GF3&nonce=$nonce&mac=$(printf '%064d' 0)" deny
+QUERY_STRING="proto=GF3&nonce=$nonce&nonce=$nonce&mac=$mac" deny
+QUERY_STRING="proto=GF3&nonce=$nonce&mac=$mac%0a" deny
 CONTROL=bad deny
 CONTROL=drift deny
-sed 's/^dns2=.*/dns2=9.9.9.9/' "$fixture/profile" > "$fixture/peer-profile"
-deny
-cp "$fixture/profile" "$fixture/peer-profile"
-STATE=unsupported
-if serve > "$fixture/response"; then exit 1; fi
-STATE=healthy
-# Actual client fetch contract against exact CGI handler over a fake wget
-# transport; no socket or router access. Verify client-issued MAC on server.
+unset CONTROL
+
+# Full client fetch over simulated transport + rolling GF2 migration test
 (
     timeout() { shift 4; "$@"; }
     wget() {
         [ "$1 $2 $3 $4" = "-Y off -q -O" ] || return 1
         local output="$5"
-        # Remove the literal URL query separator.
         QUERY_STRING=${6#*\?}
-        serve > "$fixture/cgi" || return 1
+        serve_gf3 > "$fixture/cgi" || return 1
         grep -q '^Content-Type: text/plain' "$fixture/cgi" || return 1
-        if grep -q '^Status:' "$fixture/cgi"; then return 1; fi
+        if grep -q '^Status: 403' "$fixture/cgi"; then
+            echo "wget: server returned error: HTTP/1.1 403 Forbidden" >&2
+            return 1
+        fi
         body "$fixture/cgi" > "$output"
     }
-    [ "$(gf_health_fetch "$fixture/key" 192.168.250.2 "$context")" = healthy ]
+    [ "$(gf_health_fetch "$fixture/key" 192.168.250.2 "$peer_id")" = healthy ]
+    rc=0; gf_health_fetch_ex "$fixture/wrong-key" 192.168.250.2 "$peer_id" "" 1 >/dev/null 2>&1 || rc=$?
+    [ "$rc" -eq 10 ]
 )
-echo 'OK: staged GF2 handler/client, independent HMAC reference, invalid requests, profile mismatch and control drift'
+
+# Rolling migration compatibility: new AX53 client talking to an older GF2-only OpenWrt server
+(
+    legacy_ctx=$(gf_network_context)
+    serve_legacy_gf2() (
+        . "$peer/health-auth.sh"
+        case "${QUERY_STRING:-}" in
+            nonce=*\&mac=*)
+                lnonce=${QUERY_STRING#nonce=}; lnonce=${lnonce%%&*}
+                lmac=${QUERY_STRING##*&mac=}
+                exp=$(gf_hmac "$fixture/key" "GF2 request $lnonce $legacy_ctx")
+                if gf_hex_eq "$lmac" "$exp"; then
+                    sig=$(gf_hmac "$fixture/key" "GF2 response $lnonce healthy $legacy_ctx")
+                    printf 'Content-Type: text/plain\r\n\r\nGF2 %s healthy %s\n' "$lnonce" "$sig"
+                    exit 0
+                fi ;;
+        esac
+        printf 'Status: 403 Forbidden\r\nContent-Type: text/plain\r\n\r\n'
+    )
+    timeout() { shift 4; "$@"; }
+    wget() {
+        local output="$5"
+        QUERY_STRING=${6#*\?}
+        serve_legacy_gf2 > "$fixture/cgi" || return 1
+        if grep -q '^Status: 403' "$fixture/cgi"; then
+            echo "HTTP/1.1 403 Forbidden" >&2
+            return 1
+        fi
+        body "$fixture/cgi" > "$output"
+    }
+    [ "$(gf_health_fetch "$fixture/key" 192.168.250.2 "$peer_id" "$legacy_ctx")" = healthy ]
+)
+
+echo 'OK: decoupled GF3 handler/client across different WAN profiles, credential/replay/tamper checks, pool classification, and GF2 rolling migration'

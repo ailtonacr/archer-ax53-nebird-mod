@@ -291,7 +291,7 @@ export function openManagedSwitch() {
       if (!data || !["yes","no"].includes(data.configured)) throw new Error("Perfil indisponível");
       networkProfile=data;
       qa("[data-n]").forEach(input=>{input.value=data[input.dataset.n] || (input.dataset.n==="legacy_dns_alias"?"none":"");});
-      el.textContent=data.configured==="yes"?"Perfil salvo; requer qualificação e cópia idêntica no OpenWrt.":"Sem perfil salvo. Preencha os valores reservados.";
+      el.textContent=data.configured==="yes"?"Perfil salvo no AX53 (o OpenWrt descobre sua própria WAN automaticamente).":"Sem perfil salvo. Preencha os valores reservados (ou dhcp para WAN dinâmica).";
     } catch(e) { el.textContent="Perfil não verificado: "+errMsg(e); }
   }
   async function saveNetwork(e) {

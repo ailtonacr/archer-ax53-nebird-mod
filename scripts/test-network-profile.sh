@@ -68,7 +68,9 @@ touch "$d/commissioned.digest" "$d/lab-return.digest" "$GF_RUN_ROOT/gateway-fail
 sh "$CLI" set-network-profile none "$@" > "$tmp/saved"
 revision=$(sed -n "s/^revision=//p" "$tmp/saved")
 [ "${#revision}" -eq 64 ]
-[ ! -e "$d/commissioned.digest" ] && [ ! -e "$d/lab-return.digest" ] && [ ! -e "$GF_RUN_ROOT/gateway-failover.state" ]
+# Editing network profile clears volatile runtime state without invalidating
+# commissioning receipts (so DNS/WAN/DHCP profile updates do not force re-commissioning).
+[ -e "$d/commissioned.digest" ] && [ -e "$d/lab-return.digest" ] && [ ! -e "$GF_RUN_ROOT/gateway-failover.state" ]
 cmp "$d/platform.conf" "$tmp/valid"
 [ "$(stat -c %a "$d/platform.conf")" = 600 ]
 sh "$CLI" network-profile > "$tmp/readback"

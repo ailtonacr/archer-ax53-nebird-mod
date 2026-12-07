@@ -172,16 +172,18 @@ chmod 600 "$data/control.key"
 auto_digest=$(gf_control_boot_digest "$data")
 [ "$auto_digest" != "$digest" ]
 gf_control_boot_intent_write "$data/control-boot.intent" "$auto_digest" "$previous"
+# Changing platform.conf or wan-led.conf MUST NOT invalidate disarmed L2/control boot recovery!
 cp "$data/platform.conf" "$tmp/platform"
 printf 'changed\n' >> "$data/platform.conf"
-reject gf_boot_disarmed_gate "$data" "$run"
+[ "$(gf_control_boot_digest "$data")" = "$auto_digest" ]
 cp "$tmp/platform" "$data/platform.conf"
+printf 'enabled\n' > "$data/wan-led.conf"
+[ "$(gf_control_boot_digest "$data")" = "$auto_digest" ]
+rm "$data/wan-led.conf"
+# Changing control-autostart.conf or board.conf DOES invalidate control-boot.intent.
 printf 'manual\n' > "$data/control-autostart.conf"
 reject gf_boot_disarmed_gate "$data" "$run"
 printf 'managed\n' > "$data/control-autostart.conf"
-printf 'enabled\n' > "$data/wan-led.conf"
-reject gf_boot_disarmed_gate "$data" "$run"
-rm "$data/wan-led.conf"
 [ "$(gf_control_boot_digest "$data")" = "$auto_digest" ]
 gf_vid1_intent_record "$data/vid1.pending" 99 install stock "$digest" "$previous"
 gf_vid1_intent_record "$data/vid1.pending" 99 install vid1-cleared "$digest" "$previous"
@@ -193,9 +195,10 @@ gf_boot_archive_disarmed "$data"
 [ ! -e "$data/control-boot.intent" ] && [ ! -e "$data/vid1.pending" ]
 [ -f "$backup/control-boot.intent" ] && [ -f "$backup/vid1.pending" ]
 gf_boot_disarmed_gate "$data" "$run"
-printf 'changed after archive\n' >> "$data/platform.conf"
+cp "$data/board.conf" "$tmp/board-saved"
+printf 'changed after archive\n' >> "$data/board.conf"
 reject gf_boot_disarmed_gate "$data" "$run"
-cp "$tmp/platform" "$data/platform.conf"
+cp "$tmp/board-saved" "$data/board.conf"
 gf_boot_disarmed_gate "$data" "$run"
 rm "$managed/transition.pending"
 reject gf_boot_disarmed_gate "$data" "$run"

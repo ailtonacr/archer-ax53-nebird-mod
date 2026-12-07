@@ -95,18 +95,10 @@ gf_control_boot_digest() (
     local d="$1" f h digest inputs
     inputs=$(
         {
-            printf '%s\n' AX53-CONTROL-BOOT-V2
-            for f in board.conf platform.conf config native-l3-boot.conf offload-boot.conf control-autostart.conf control.key ../managed-switch/config; do
+            printf '%s\n' AX53-CONTROL-BOOT-V3
+            for f in board.conf config native-l3-boot.conf offload-boot.conf control-autostart.conf control.key ../managed-switch/config; do
                 h=$(gf_txn_hash "$d/$f") || exit 1
                 printf '%s=%s\n' "$f" "$h"
-            done
-            for f in wan-led.conf boot-desired.conf; do
-                if [ -e "$d/$f" ] || [ -L "$d/$f" ]; then
-                    h=$(gf_txn_hash "$d/$f") || exit 1
-                    printf '%s=%s\n' "$f" "$h"
-                else
-                    printf '%s=absent\n' "$f"
-                fi
             done
         }
     ) || return 1

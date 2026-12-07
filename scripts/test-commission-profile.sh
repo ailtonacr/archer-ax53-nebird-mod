@@ -30,9 +30,11 @@ gf_native_l3_boot_write "$data/native-l3-boot.conf" l2-only
 [ "$(gf_commission_digest "$data" "$lib" "$stock")" != "$token" ]
 gf_native_l3_boot_write "$data/native-l3-boot.conf" stock
 [ "$(gf_commission_digest "$data" "$lib" "$stock")" = "$token" ]
+# WAN LED policy and platform.conf/board.conf changes MUST NOT invalidate commissioning!
 printf 'enabled\n' > "$data/wan-led.conf"
-[ "$(gf_commission_digest "$data" "$lib" "$stock")" != "$token" ]
+[ "$(gf_commission_digest "$data" "$lib" "$stock")" = "$token" ]
 rm "$data/wan-led.conf"
+printf 'wan_ip=dhcp\n' > "$data/platform.conf"
 [ "$(gf_commission_digest "$data" "$lib" "$stock")" = "$token" ]
 
 for path in "$lib/rtl-ownership" "$lib/offload-policy.sh" "$lib/transaction-profile.sh" \

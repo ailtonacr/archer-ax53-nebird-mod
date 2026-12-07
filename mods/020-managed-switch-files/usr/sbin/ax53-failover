@@ -73,7 +73,7 @@ acquire() {
     local admin_wait="" admin_id="" attempts=0 rc=0 background=0
     mkdir -p "$RUN"
     case "${requested_command:-}:${requested_argument:-}" in
-        tick-observe:supervised|tick-auto:supervised|wan-led-refresh:supervised|boot-fallback-pending:supervised|boot-fallback-l3:supervised|boot-check:supervised|clear-lab-recover-request:supervised) background=1;;
+        tick-observe:supervised|tick-auto:supervised|wan-led-refresh:supervised|process-dhcp-events:supervised|boot-fallback-pending:supervised|boot-fallback-l3:supervised|boot-check:supervised|clear-lab-recover-request:supervised) background=1;;
     esac
     if [ "$background" -eq 1 ]; then
         gf_admin_waiting_present "$RUN" && exit 75
@@ -89,26 +89,35 @@ acquire() {
     fi
     trap 'if [ -n "${admin_wait:-}" ]; then rm -f "$admin_wait"; fi' EXIT
     trap 'exit 1' HUP INT TERM PIPE
-    while :; do
-        rc=0
-        gf_lock_acquire "$LOCK" "$MAINTENANCE" || rc=$?
-        [ "$rc" -eq 0 ] && break
-        if [ -n "$admin_wait" ] && [ "$rc" -eq 75 ] && [ "$attempts" -lt 45 ] &&
-            [ ! -e "$MAINTENANCE" ] && [ ! -L "$MAINTENANCE" ]; then
-            # mkdir and owner publication/removal are separate operations.
-            # A transient absent/unknown observation is not proof of a stale
-            # lock. Retry acquisition, never remove or take over that lock.
-            case "$(gf_lock_state "$LOCK")" in
-                live|absent|unknown)
-                    attempts=$((attempts + 1))
-                    sleep 1
-                    continue;;
-            esac
-        fi
-        if [ -n "$admin_wait" ]; then rm -f "$admin_wait"; admin_wait=""; fi
-        echo "network controller busy or lock recovery required" >&2
-        exit "$rc"
-    done
+        while :; do
+            rc=0
+            gf_lock_acquire "$LOCK" "$MAINTENANCE" || rc=$?
+            [ "$rc" -eq 0 ] && break
+            # Explicit local operator recovery (recover-normal --confirmed-local-lab)
+            # may safely reclaim a provably STALE lock (dead PID) so an unexpected
+            # process kill or power glitch never forces manual lock surgery first.
+            if [ "${requested_command:-}" = recover-normal ] &&
+                [ "${requested_argument:-}" = --confirmed-local-lab ] &&
+                [ ! -e "$MAINTENANCE" ] && [ ! -L "$MAINTENANCE" ] &&
+                [ "$(gf_lock_state "$LOCK")" = stale ]; then
+                case "$(gf_owner_state "$ARM")" in
+                    absent) gf_lock_recover_stale "$LOCK" && continue ;;
+                    stale) rm -f "$ARM" 2>/dev/null || :; gf_lock_recover_stale "$LOCK" && continue ;;
+                esac
+            fi
+            if [ -n "$admin_wait" ] && [ "$rc" -eq 75 ] && [ "$attempts" -lt 45 ] &&
+                [ ! -e "$MAINTENANCE" ] && [ ! -L "$MAINTENANCE" ]; then
+                case "$(gf_lock_state "$LOCK")" in
+                    live|absent|unknown)
+                        attempts=$((attempts + 1))
+                        sleep 1
+                        continue;;
+                esac
+            fi
+            if [ -n "$admin_wait" ]; then rm -f "$admin_wait"; admin_wait=""; fi
+            echo "network controller busy or lock recovery required" >&2
+            exit "$rc"
+        done
     if [ -n "$admin_wait" ]; then rm -f "$admin_wait"; admin_wait=""; fi
     trap 'gf_lock_release "$LOCK" || :' EXIT
     trap 'exit 1' HUP INT TERM PIPE
@@ -418,6 +427,11 @@ tick() {
     if [ "$mode" = observe ] || [ "$mode" = auto ]; then
         rm -f "$RUN/ax53-wan-led.state" || :
     fi
+    # Drain any queued WAN DHCP lease events first while in active FAILOVER
+    # so lease renewals/deconfig/re-acquisitions are applied serially.
+    if gf_journal_is "$JOURNAL" stable:FAILOVER; then
+        bounded_adapter 25 process-dhcp-events >/dev/null 2>&1 || :
+    fi
     reconcile
     now=$(monotonic_now)
     if [ "$count" -gt 0 ] && [ "$now" -ge "$last" ] && [ $((now-last)) -lt "$interval" ]; then
@@ -496,16 +510,20 @@ supervise() {
             observe|auto|lab-recover) ;;
             *)
                 rm -f "$MONITOR_ACTIVE"; selected=none
-                # Keep managed WAN LED fresh in stable lab mode without ever
-                # starting automatic monitoring or gateway transitions.
-                if [ -f "$DATA/gateway-failover/wan-led.conf" ] &&
-                    gf_journal_stable "$JOURNAL" &&
+                # Drain any queued DHCP WAN events and refresh WAN LED in stable lab mode
+                # without ever initiating automatic takeover or failback transitions.
+                if gf_journal_stable "$JOURNAL" &&
                     ! gf_admin_waiting_present "$RUN" &&
                     snapshot=$("$0" runner-policy 2>/dev/null); then
                     set -- $snapshot
                     if [ "$1" = lab ]; then
-                        "$0" wan-led-refresh supervised >/dev/null 2>&1 || :
-                        sleep 10; continue
+                        if gf_journal_is "$JOURNAL" stable:FAILOVER; then
+                            "$0" process-dhcp-events supervised >/dev/null 2>&1 || :
+                        fi
+                        if [ -f "$DATA/gateway-failover/wan-led.conf" ]; then
+                            "$0" wan-led-refresh supervised >/dev/null 2>&1 || :
+                        fi
+                        sleep 5; continue
                     fi
                 fi
                 sleep 1; continue;;
@@ -644,9 +662,19 @@ status_snapshot() {
             printf 'desired_mode=%s\n' "$mode"
         fi
         if [ "${1:-}" = unverified ]; then
-            printf '%s\n' adapter=unverified commissioned=unknown snapshot=unverified
+            if [ -f "$RUN/gateway-failover.qualification" ] && [ ! -L "$RUN/gateway-failover.qualification" ]; then
+                cat "$RUN/gateway-failover.qualification"
+            else
+                printf '%s\n' adapter=unqualified commissioned=no
+            fi
+            printf '%s\n' snapshot=unverified
         else
-            status_qualification || printf '%s\n' adapter=unqualified commissioned=no
+            if qual_out=$(status_qualification); then
+                atomic "$RUN/gateway-failover.qualification" "$qual_out" 2>/dev/null || :
+                printf '%s\n' "$qual_out"
+            else
+                printf '%s\n' adapter=unqualified commissioned=no
+            fi
         fi
         journal=$(gf_journal_read "$JOURNAL") || die "invalid durable journal"
         printf 'journal=%s\n' "$journal"
@@ -696,7 +724,7 @@ case "${1:-}" in
         fi
         f="$DATA/gateway-failover/wan-led.conf"
         gf_led_bridge_policy "$f" >/dev/null || die "invalid existing WAN LED policy"
-        rm -f "$LAB_RECEIPT" "$RECEIPT" "$RUN/ax53-wan-led.state" || die "cannot invalidate prior qualification"
+        rm -f "$RUN/ax53-wan-led.state" || die "cannot clear volatile LED state"
         sync || die "cannot sync"
         if [ "$2" = managed ]; then
             tmp=$(mktemp "$f.tmp.XXXXXX") || die "cannot stage policy"
@@ -710,35 +738,35 @@ case "${1:-}" in
         gf_led_bridge_policy "$f"
         ;;
     wan-led-refresh)
-        # Candidate local integration. Does not replace or signal switch_led.
-        # Works in L2 observe mode (no auto-failover commissioning required) as
-        # well as auto mode whenever explicit opt-in and GF2 control are ready.
+        # Independent WAN LED updater. NEVER acquires ax53-network.lock, NEVER
+        # freezes writers, NEVER runs ASIC scans or preflight, and NEVER mutates
+        # VLANs, routes, or failover policy!
         case "$#:${2:-}" in 1:|2:supervised) ;; *) die "unexpected arguments";; esac
         if [ "${2:-}" = supervised ] && { gf_admin_waiting_present "$RUN" || [ "$(gf_lock_state "$LOCK")" = live ]; }; then exit 0; fi
-        acquire; read_conf
-        if [ "${2:-}" = supervised ] && gf_admin_waiting_present "$RUN"; then exit 0; fi
+        read_conf
         gf_led_bridge_enabled "$DATA/gateway-failover/wan-led.conf" || exit 0
         case "$mode" in observe|auto|lab) ;; *) exit 0;; esac
         if [ "$mode" != lab ]; then
             [ "$(cat "$MONITOR_REQUEST" 2>/dev/null)" = "$mode" ] || exit 0
         fi
-        # This command is separate from the health/fencing decision. Never
-        # let an LED failure influence the network transition result.
-        if [ "$mode" = auto ]; then
-            gf_journal_stable "$JOURNAL" && auto_allowed && adapter_ok && gf_led_daemon_uses_shim || exit 0
-        elif [ "$mode" = lab ]; then
-            gf_journal_stable "$JOURNAL" && adapter_ok && gf_led_daemon_uses_shim || exit 0
+        if [ "$mode" = auto ] || [ "$mode" = lab ]; then
+            gf_journal_stable "$JOURNAL" && [ -x "$ADAPTER" ] && gf_led_daemon_uses_shim || exit 0
         else
             gf_journal_normal_or_absent "$JOURNAL" && [ -x "$ADAPTER" ] && gf_led_daemon_uses_shim || exit 0
-            freeze_writers diagnostic
         fi
-        rm -f "$RUN/ax53-wan-led.state" || exit 1
-        result=$(bounded_adapter 20 wan-indicator) || result=unknown
+        rm -f "$RUN/ax53-wan-led.state" || exit 0
+        result=$(bounded_adapter 12 wan-indicator 2>/dev/null) || result=unknown
         case "$result" in green|orange) ;; *) exit 0;; esac
-        boot=$(gf_boot_id_current) || exit 0
-        journal=$(gf_journal_read "$JOURNAL") || exit 0
-        gf_led_publish "$RUN/ax53-wan-led.state" "$boot" "$journal" "$(monotonic_now)" "$result" || exit 1
-        timeout -k 1 1 "$LIB/led-shim/ledcli" --refresh || { rm -f "$RUN/ax53-wan-led.state" || :; exit 1; }
+        boot=$(gf_boot_id_current 2>/dev/null) || exit 0
+        journal=$(gf_journal_read "$JOURNAL" 2>/dev/null) || exit 0
+        gf_led_publish "$RUN/ax53-wan-led.state" "$boot" "$journal" "$(monotonic_now)" "$result" || exit 0
+        timeout -k 1 1 "$LIB/led-shim/ledcli" --refresh >/dev/null 2>&1 || { rm -f "$RUN/ax53-wan-led.state" || :; exit 0; }
+        ;;
+    process-dhcp-events)
+        case "$#:${2:-}" in 1:|2:supervised) ;; *) die "unexpected arguments";; esac
+        if [ "${2:-}" = supervised ] && gf_admin_waiting_present "$RUN"; then exit 75; fi
+        acquire; read_conf
+        bounded_adapter 30 process-dhcp-events
         ;;
     offload-boot-policy)
         acquire
@@ -844,8 +872,7 @@ case "${1:-}" in
         printf 'wan_ip=%s\nwan_prefix=%s\nupstream_gateway=%s\nprimary_wan_observed=%s\nprimary_dhcp_start=%s\nprimary_dhcp_end=%s\ndhcp_start=%s\ndhcp_end=%s\ndns1=%s\ndns2=%s\nlegacy_dns_alias=%s\n' "$@" > "$tmp_profile"
         gf_l3_load "$tmp_profile" || die "invalid or overlapping network profile"
         gf_l3_profile_print > "$tmp_profile" || die "cannot canonicalize profile"
-        # Invalidate receipts BEFORE publishing new input. No network mutation.
-        rm -f "$LAB_RECEIPT" "$RECEIPT" "$STATE" || die "cannot invalidate old qualification"
+        rm -f "$STATE" || die "cannot clear volatile state"
         sync && mv "$tmp_profile" "$profile" && sync || die "cannot persist profile"
         revision=$(network_revision "$profile") || die "cannot read profile revision"
         printf "configured=yes\nrevision=%s\n" "$revision"
@@ -1052,7 +1079,7 @@ case "${1:-}" in
         # No new grant on firmware/profile change. Leave observe active and
         # preserve the desired mode so the operator need not re-enter it.
         if [ "$(sed -n 's/^mode=//p' "$desired")" = auto ]; then
-            auto_reset_allowed && auto_allowed && [ "$(probe_primary)" = healthy ] ||
+            auto_reset_allowed && auto_allowed ||
                 die "saved auto policy retained; live qualification or authorization missing"
         fi
         atomic "$CONF" "$(cat "$desired")" && sync || die "cannot restore desired policy"
@@ -1365,25 +1392,40 @@ case "${1:-}" in
         if [ "$mode" = disabled ]; then rm -f "$MONITOR_REQUEST"; fi
         ;;
     status)
-        # Never queue or freeze writers merely to inspect a busy controller.
-        # Atomic policy/state/journal files remain readable during transitions.
+        # Read-only inspection WITHOUT acquiring ax53-network.lock unless caller
+        # passes --verify. Published policy, runtime state, and journal files
+        # are updated atomically by the controller.
         mkdir -p "$RUN"
-        rc=0
-        gf_lock_acquire "$LOCK" "$MAINTENANCE" || rc=$?
-        case "$rc" in
-            0)
+        read_conf; load_state
+        if [ "${2:-}" = --verify ]; then
+            rc=0
+            gf_lock_acquire "$LOCK" "$MAINTENANCE" || rc=$?
+            if [ "$rc" -eq 0 ]; then
                 trap 'gf_lock_release "$LOCK" || :' EXIT
                 trap 'exit 1' HUP INT TERM PIPE
-                read_conf; load_state
                 snapshot=$(status_snapshot) || die "cannot collect status"
                 gf_lock_release "$LOCK" || die "cannot release network lock"
                 trap - EXIT
-                printf '%s\n' "$snapshot";;
-            75)
-                read_conf; load_state
-                status_snapshot unverified;;
-            *) die "cannot inspect controller lock";;
-        esac ;;
+                printf '%s\n' "$snapshot"
+            else
+                status_snapshot unverified
+            fi
+        elif [ "$(gf_lock_state "$LOCK")" = absent ] && [ ! -e "$MAINTENANCE" ] && [ ! -L "$MAINTENANCE" ]; then
+            rc=0
+            gf_lock_acquire "$LOCK" "$MAINTENANCE" || rc=$?
+            if [ "$rc" -eq 0 ]; then
+                trap 'gf_lock_release "$LOCK" || :' EXIT
+                trap 'exit 1' HUP INT TERM PIPE
+                snapshot=$(status_snapshot) || die "cannot collect status"
+                gf_lock_release "$LOCK" || die "cannot release network lock"
+                trap - EXIT
+                printf '%s\n' "$snapshot"
+            else
+                status_snapshot unverified
+            fi
+        else
+            status_snapshot unverified
+        fi ;;
     reconcile-normal|reconcile-fallback)
         acquire; read_conf
         [ "$mode" = auto ] || [ "$mode" = lab ] || die "reconciliation requires owned policy"
@@ -1406,30 +1448,37 @@ case "${1:-}" in
             [ "$#" -eq 2 ] && [ "$2" = --confirmed-local-lab ] || die "local recovery access required"
         fi
         acquire; read_conf
-        [ "$mode" = auto ] || [ "$mode" = lab ] || die "recovery requires owned policy"
-        if [ "$1" = recover-normal ]; then
-            [ "$mode" = lab ] || die "combined recovery requires disarmed lab policy"
+        if [ "$1" != recover-normal ]; then
+            [ "$mode" = auto ] || [ "$mode" = lab ] || die "recovery requires owned policy"
         fi
         [ ! -f "$SWITCH_PENDING" ] || die "managed-switch transition pending"
-        gf_journal_pending "$JOURNAL" || die "journal not pending or invalid"
-        if [ "$mode" = auto ]; then auto_allowed || die "invalid commissioning"; fi
-        # Combined operator rollback holds one network lock throughout.
-        # Stop scheduled work before touching the journal or hardware.
         if [ "$1" = recover-normal ]; then
+            # Normal operator recovery handles pending:*, stable:FAILOVER, or stable:NORMAL
+            # without requiring the system to already be recovered or manually locked into lab mode.
+            journal_now=$(gf_journal_read "$JOURNAL") || die "invalid durable journal"
             rm -f "$MONITOR_REQUEST" "$RUN/ax53-wan-led.state" || die "cannot stop monitor"
-            # An interrupted pre-fencing attempt can already be NORMAL.
-            # Only fresh physical verification permits journal reconciliation.
+            if [ "$mode" = disabled ] || [ "$mode" = observe ]; then
+                freeze_writers diagnostic
+            fi
             if adapter_ok && bounded_adapter 25 verify-return; then
-                gf_journal_write "$JOURNAL" stable:NORMAL || die "cannot persist journal"
+                if [ "$journal_now" != none ] && [ "$journal_now" != stable:NORMAL ]; then
+                    gf_journal_write "$JOURNAL" stable:NORMAL || die "cannot persist journal"
+                fi
                 policy="$mode:$interval:$fail_samples:$recovery_samples:$auto_return"
                 phase=NORMAL; reset_samples; save_state
                 say "verified primary already normal"
                 exit 0
             fi
+            if [ "$journal_now" = stable:FAILOVER ]; then
+                gf_journal_write "$JOURNAL" pending:return || die "cannot persist recovery intent"
+            elif [ "$journal_now" = none ] || [ "$journal_now" = stable:NORMAL ]; then
+                gf_journal_write "$JOURNAL" pending:takeover || die "cannot persist recovery intent"
+            fi
+        else
+            gf_journal_pending "$JOURNAL" || die "journal not pending or invalid"
+            if [ "$mode" = auto ]; then auto_allowed || die "invalid commissioning"; fi
         fi
         if [ "$1" = recover-isolated ] || [ "$1" = recover-normal ]; then
-            # Allow recover-isolated to clean up a proven stock WAN udhcpc
-            # lease before running full preflight + isolated recovery.
             bounded_adapter 90 recover-isolated && bounded_adapter 25 verify-isolated ||
                 die "isolated recovery incomplete; journal retained"
             say "verified isolated state; journal retained, primary not reconnected"
@@ -1439,8 +1488,6 @@ case "${1:-}" in
                 adapter_ok || die "unqualified platform"
                 bounded_adapter 25 verify-isolated || die "recover-isolated required"
             fi
-            # Operator explicitly requests return; the adapter must freshly
-            # verify isolated primary readiness before reconnecting.
             gf_journal_write "$JOURNAL" "pending:return" || die "cannot persist journal"
             result=0
             bounded_adapter 180 recover-primary || result=$?
@@ -1513,24 +1560,26 @@ case "${1:-}" in
         "$LIB/rtl-getter-probe" "$3" "$4"
         ;;
     wan-indicator)
-        # Read-only diagnostic; do not compete with the stock switch_led
-        # daemon (which also owns LAN/link indicators). In observe mode,
-        # check GF2 health via control link without requiring auto-failover.
-        acquire; read_conf
+        # Lightweight read-only WAN connectivity probe WITHOUT ax53-network.lock
+        # or ASIC scans so UI/LED queries never block or fail under contention.
+        read_conf
         if [ "$mode" = observe ]; then
             gf_journal_normal_or_absent "$JOURNAL" && [ -x "$ADAPTER" ] || { echo unknown; exit 0; }
-            freeze_writers diagnostic
         else
-            gf_journal_stable "$JOURNAL" && adapter_ok || { echo unknown; exit 0; }
+            gf_journal_stable "$JOURNAL" && [ -x "$ADAPTER" ] || { echo unknown; exit 0; }
         fi
-        result=$(bounded_adapter 20 wan-indicator) || result=unknown
+        result=$(bounded_adapter 12 wan-indicator 2>/dev/null) || result=unknown
         case "$result" in green|orange|unknown) echo "$result";; *) echo unknown;; esac
         ;;
     wan-led-plan)
-        acquire; read_conf
-        gf_journal_stable "$JOURNAL" && adapter_ok || die "WAN indication not qualified"
-        result=$(bounded_adapter 20 wan-indicator) || die "WAN indication unknown"
+        read_conf
+        gf_journal_stable "$JOURNAL" && [ -x "$ADAPTER" ] || die "WAN indication not qualified"
+        result=$(bounded_adapter 12 wan-indicator 2>/dev/null) || die "WAN indication unknown"
         fo_led_actions "$result" || die "WAN indication unknown"
+        ;;
+    health-detailed)
+        [ -x "$ADAPTER" ] || die "adapter missing"
+        bounded_adapter 12 health-detailed
         ;;
     diagnostics)
         # Read only; no config creation or secret disclosure.

@@ -691,7 +691,12 @@ boot_apply_managed()
 
 cmd="${1:-}"
 case "$cmd" in
-    init|check|status|physical-status|boot-reconcile|boot-reconcile-early|boot-apply|boot-apply-recover|set|configure|apply|activate|enable|disable|rollback)
+    status)
+        ensure_config
+        show_status
+        exit 0
+        ;;
+    init|check|physical-status|boot-reconcile|boot-reconcile-early|boot-apply|boot-apply-recover|set|configure|apply|activate|enable|disable|rollback)
         acquire_network
         ensure_config
         ;;

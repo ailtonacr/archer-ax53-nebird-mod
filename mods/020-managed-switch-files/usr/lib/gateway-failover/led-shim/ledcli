@@ -1,6 +1,7 @@
 #!/bin/sh
 # Only switch_led receives this private PATH. Do not replace /usr/bin/ledcli.
-# Direct calls from upgrade/LED-control services remain stock.
+# Consumes ONLY published operational WAN LED state (/var/run/ax53-wan-led.state)
+# without ever acquiring ax53-network.lock, probing ASIC, or altering VLANs.
 set -u
 LIB=${GF_LIB_ROOT:-/usr/lib/gateway-failover}
 DATA=${GF_DATA_ROOT:-/tp_data}/gateway-failover
@@ -21,17 +22,17 @@ stock() {
 . "$LIB/wan-led-bridge.sh" || { stock; exit $?; }
 . "$LIB/process-lock.sh" || { stock; exit $?; }
 gf_led_bridge_enabled "$DATA/wan-led.conf" || { stock; exit $?; }
-# Allow managed WAN LED during L2 observe or auto mode; never use a stale
-# observation during a pending transition or after disarm.
 [ -f "$DATA/config" ] && [ ! -L "$DATA/config" ] || { stock; exit $?; }
 mode=$(sed -n 's/^mode=//p' "$DATA/config") || { stock; exit $?; }
 case "$mode" in
-    observe|auto) ;;
+    observe|auto)
+        [ -f "$RUN/gateway-failover.monitor-request" ] &&
+            [ ! -L "$RUN/gateway-failover.monitor-request" ] &&
+            [ "$(cat "$RUN/gateway-failover.monitor-request")" = "$mode" ] || { stock; exit $?; }
+        ;;
+    lab) ;;
     *) stock; exit $?;;
 esac
-[ -f "$RUN/gateway-failover.monitor-request" ] &&
-    [ ! -L "$RUN/gateway-failover.monitor-request" ] &&
-    [ "$(cat "$RUN/gateway-failover.monitor-request")" = "$mode" ] || { stock; exit $?; }
 lock="$RUN/ax53-wan-led.lock"
 [ ! -L "$lock" ] || { stock; exit $?; }
 if [ ! -e "$lock" ]; then
@@ -39,10 +40,9 @@ if [ ! -e "$lock" ]; then
 fi
 [ -f "$lock" ] && [ ! -L "$lock" ] || { stock; exit $?; }
 exec 9<>"$lock"
-# Never fall through to an unsynchronized competing write if busy.
 flock -n -x 9 || exit 1
 phase=$(gf_journal_read "$DATA/journal") || { stock; exit $?; }
 boot=$(gf_boot_id_current) || { stock; exit $?; }
-now=$(awk 'NR==1&&$1~/^[0-9]+\.[0-9]+$/{print int($1);ok=1}END{exit !ok}' "$UPTIME_FILE") || { stock; exit $?; }
+now=$(awk 'NR==1&&$1~/^[0-9]+(\.[0-9]+)?$/{sub(/\..*/,"",$1);print $1;ok=1}END{exit !ok}' "$UPTIME_FILE") || { stock; exit $?; }
 color=$(gf_led_observation "$RUN/ax53-wan-led.state" "$phase" "$boot" "$now") || { stock; exit $?; }
 gf_led_render "$color"

@@ -41,8 +41,19 @@ module=/lib/modules/4.4.60/qca-ssdk.ko
 node=/proc/driver/rtl8367s/vlan
 lock=/var/run/switch-set.lock
 expected=f7f8c2968a11fdf3ec8e85ea59e8e476315f84a0a0f773541a5a27a5401fb428
-actual=$(sha256sum "$module") || exit 1
-[ "${actual%% *}" = "$expected" ] || exit 1
+abi_cache="${GF_RUN_ROOT:-/var/run}/ax53-abi.verified"
+boot_now=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || echo "")
+if [ -n "$boot_now" ] && [ -f "$abi_cache" ] && [ ! -L "$abi_cache" ] &&
+    [ "$(cat "$abi_cache" 2>/dev/null || echo "")" = "$boot_now" ]; then
+    :
+else
+    actual=$(sha256sum "$module") || exit 1
+    [ "${actual%% *}" = "$expected" ] || exit 1
+    if [ -n "$boot_now" ] && [ -d "${GF_RUN_ROOT:-/var/run}" ] && [ ! -L "$abi_cache" ]; then
+        printf '%s\n' "$boot_now" > "$abi_cache.tmp.$$" 2>/dev/null &&
+            mv "$abi_cache.tmp.$$" "$abi_cache" 2>/dev/null || rm -f "$abi_cache.tmp.$$" 2>/dev/null || :
+    fi
+fi
 [ -e "$node" ] && [ -f "$lock" ] && [ ! -L "$lock" ] || exit 1
 if [ "$full" = 1 ]; then
     [ -e /proc/driver/rtl8367s/port ] && [ -e /proc/driver/rtl8367s/reg ] || exit 1

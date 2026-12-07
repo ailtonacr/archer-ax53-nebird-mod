@@ -1,96 +1,112 @@
 #!/bin/sh
-# Dedicated udhcpc callback for AX53 fallback WAN (eth1.4094) in dynamic DHCP mode.
-# Runs ONLY when started by the failover controller during active FAILOVER.
-# Never modifies table main, br-lan, or durable /tp_data files.
+# Pure event publisher for AX53 fallback WAN udhcpc client (eth1.4094).
+# NEVER mutates interfaces, IPv4 addresses, routes, RPDB rules, or firewall.
+# Publishes canonical lease events to /var/run/ax53-fallback/dhcp-events/ and
+# invokes the centralized controller (ax53-failover process-dhcp-events) to
+# serialize application under ax53-network.lock.
 set -eu
 export PATH=/usr/sbin:/sbin:/usr/bin:/bin
 umask 077
 
 [ -n "${1:-}" ] || exit 1
 event="$1"
+case "$event" in
+    bound|renew|deconfig|leasefail|nak) ;;
+    *) exit 0 ;;
+esac
+
 LIB="${GF_LIB_ROOT:-/usr/lib/gateway-failover}"
 DATA="${GF_DATA_ROOT:-/tp_data}/gateway-failover"
+RUN="${GF_RUN_ROOT:-/var/run}"
+FB_RUN="$RUN/ax53-fallback"
+QDIR="$FB_RUN/dhcp-events"
+CLI="${GF_CLI_PATH:-/usr/sbin/ax53-failover}"
+
+. "$LIB/process-lock.sh"
 . "$LIB/control-profile.sh"
 . "$LIB/platform-l3.sh"
 
 GF_CONTROL_IP=""
 if [ -f "$DATA/board.conf" ] && [ ! -L "$DATA/board.conf" ]; then
-    gf_control_load "$DATA/board.conf" || exit 1
+    gf_control_load "$DATA/board.conf" 2>/dev/null || exit 0
 fi
-gf_l3_load "$DATA/platform.conf" || exit 1
+[ -f "$DATA/platform.conf" ] && [ ! -L "$DATA/platform.conf" ] || exit 0
+gf_l3_load "$DATA/platform.conf" 2>/dev/null || exit 0
 [ "$GF_WAN_MODE" = dhcp ] || exit 0
-[ "${interface:-}" = "$GF_WAN" ] || exit 1
+[ "${interface:-}" = "$GF_WAN" ] || exit 0
 
-mask_to_prefix() {
-    awk -v m="$1" '
-        BEGIN {
-            if (split(m, a, ".") != 4) exit 1
-            bits = 0; zero = 0
-            for (i = 1; i <= 4; i++) {
-                if (a[i] !~ /^(0|[1-9][0-9]?[0-9]?)$/ || a[i] + 0 > 255) exit 1
-                v = a[i] + 0
-                for (b = 7; b >= 0; b--) {
-                    bit = int(v / (2 ^ b)) % 2
-                    if (bit == 1) {
-                        if (zero) exit 1
-                        bits++
-                    } else {
-                        zero = 1
-                    }
-                }
-            }
-            if (bits < 8 || bits > 30) exit 1
-            print bits
-        }' </dev/null
+# Verify this callback belongs to the active controller-spawned udhcpc client
+# (PPID matches recorded udhcpc.pid + proc start time). Stale/orphan callbacks
+# after udhcpc termination are ignored immediately without queueing noise.
+client_pid="${GF_DHCP_CLIENT_PID:-}"
+if [ -z "$client_pid" ]; then
+    client_pid=$(gf_proc_parent "$$" 2>/dev/null || echo "")
+fi
+active_id=$(gf_l3_wan_dhcp_identity 2>/dev/null || echo "")
+if [ -z "$active_id" ]; then
+    exit 0
+fi
+if [ -n "$client_pid" ]; then
+    caller_id=$(gf_identity "$client_pid" 2>/dev/null || echo "")
+    if [ -n "$caller_id" ] && [ "$caller_id" != "$active_id" ]; then
+        exit 0
+    fi
+fi
+
+mkdir -p "$QDIR" || exit 1
+
+seq_file="$QDIR/.seq"
+seq_lock="$QDIR/.seq.lock"
+: > "$seq_lock"
+seq_num=$(
+    exec 8<>"$seq_lock"
+    flock -x 8 || exit 1
+    cur=0
+    if [ -f "$seq_file" ] && [ ! -L "$seq_file" ]; then
+        cur=$(cat "$seq_file" 2>/dev/null || echo 0)
+        case "$cur" in ''|*[!0-9]*) cur=0 ;; esac
+    fi
+    cur=$((cur + 1))
+    printf '%s\n' "$cur" > "$seq_file"
+    printf '%08d\n' "$cur"
+) || exit 1
+
+sanitize_token() {
+    printf '%s' "${1:-}" | tr -cd '0-9A-Za-z._/: -' | awk '{$1=$1; print substr($0,1,64)}'
 }
 
-apply_lease() {
-    local prefix gw old_ip="" old_prefix="" old_gw="" old_net=""
-    [ -n "${ip:-}" ] && [ -n "${subnet:-}" ] && [ -n "${router:-}" ] || return 1
-    gw="${router%% *}"
-    prefix=$(mask_to_prefix "$subnet") || return 1
-    gf_wan_lease_validate "$ip" "$prefix" "$gw" || return 1
+gw=""
+if [ -n "${router:-}" ]; then
+    set -- $router
+    gw="${1:-}"
+fi
+ip_clean=$(sanitize_token "${ip:-}")
+mask_clean=$(sanitize_token "${subnet:-}")
+gw_clean=$(sanitize_token "$gw")
+dns_clean=$(sanitize_token "${dns:-}")
+lease_clean=$(sanitize_token "${lease:-}")
+up_now=$(awk 'NR==1&&$1~/^[0-9]+([.][0-9]+)?$/{sub(/[.].*/,"",$1);print $1;exit}' "${GF_CLOCK_FILE:-/proc/uptime}" 2>/dev/null || echo 0)
 
-    if gf_wan_lease_load 2>/dev/null; then
-        old_ip="$GF_WAN_IP"
-        old_prefix="$GF_WAN_PREFIX"
-        old_gw="$GF_UPSTREAM"
-        old_net="$GF_WAN_NET"
-    fi
+tmp=$(mktemp "$QDIR/.ev.tmp.XXXXXX") || exit 1
+if ! {
+    printf 'seq=%s\n' "$seq_num"
+    printf 'event=%s\n' "$event"
+    printf 'client_identity=%s\n' "$active_id"
+    printf 'interface=%s\n' "$GF_WAN"
+    printf 'ip=%s\n' "$ip_clean"
+    printf 'subnet=%s\n' "$mask_clean"
+    printf 'router=%s\n' "$gw_clean"
+    printf 'dns=%s\n' "$dns_clean"
+    printf 'lease=%s\n' "$lease_clean"
+    printf 'timestamp=%s\n' "${up_now:-0}"
+} > "$tmp" || ! mv "$tmp" "$QDIR/ev-$seq_num"; then
+    rm -f "$tmp"
+    exit 1
+fi
 
-    if [ -n "$old_ip" ] && [ "$old_ip/$old_prefix" != "$ip/$prefix" ]; then
-        gf_ip -4 addr del "$old_ip/$old_prefix" dev "$GF_WAN" 2>/dev/null || :
-    fi
-    gf_ip -4 addr replace "$ip/$prefix" dev "$GF_WAN" || return 1
-    gf_wan_lease_save "$ip" "$prefix" "$gw" "${dns:-}" || return 1
-    gf_wan_lease_load || return 1
-
-    # On renewal with changed IP/gateway while routing table 203 is active,
-    # update only table 203 and rule 10304 atomically without touching main.
-    if [ "$event" = renew ] && [ -n "$old_ip" ] &&
-        { [ "$old_ip" != "$GF_WAN_IP" ] || [ "$old_gw" != "$GF_UPSTREAM" ] || [ "$old_net" != "$GF_WAN_NET" ]; }; then
-        if [ -n "$(gf_table_read 2>/dev/null)" ]; then
-            gf_ip -4 route replace "$GF_WAN_NET" dev "$GF_WAN" scope link table "$GF_TABLE" || return 1
-            gf_ip -4 route replace default via "$GF_UPSTREAM" dev "$GF_WAN" table "$GF_TABLE" || return 1
-            if [ "$old_net" != "$GF_WAN_NET" ] && [ -n "$old_net" ]; then
-                gf_ip -4 route del "$old_net" dev "$GF_WAN" scope link table "$GF_TABLE" 2>/dev/null || :
-            fi
-            if [ "$old_ip" != "$GF_WAN_IP" ]; then
-                gf_ip -4 rule del priority "$((GF_RULE+1))" from "$old_ip/32" lookup "$GF_TABLE" 2>/dev/null || :
-                gf_ip -4 rule add priority "$((GF_RULE+1))" from "$GF_WAN_IP/32" lookup "$GF_TABLE" || return 1
-            fi
-        fi
-    fi
-}
-
-deconfig_lease() {
-    if gf_wan_lease_load 2>/dev/null; then
-        gf_ip -4 addr del "$GF_WAN_IP/$GF_WAN_PREFIX" dev "$GF_WAN" 2>/dev/null || :
-    fi
-    gf_wan_lease_clear
-}
-
-case "$event" in
-    deconfig) deconfig_lease ;;
-    bound|renew) apply_lease ;;
-esac
+# Trigger serialized processing if the controller lock is free; if the
+# controller is currently inside a transition/claim, it drains the queue itself.
+if [ -x "$CLI" ]; then
+    "$CLI" process-dhcp-events >/dev/null 2>&1 || :
+fi
+exit 0

@@ -1,10 +1,7 @@
 #!/bin/sh
-# Live admission/quiescence checks for scoped ASIC reads.
-#
-# This is not a security boundary against root or an unknown binary writer.
-# It composes the existing network lock, durable transition intent, managed
-# profile, stock writer guards/leases, boot identity and the driver's native
-# switch-set flock. No persistent "ownership" token is written or trusted.
+# Live admission/quiescence checks for scoped ASIC reads and setters.
+# Composes the controller network lock, durable journal, managed profile,
+# stock writer guards/leases, boot identity, and native switch-set.lock.
 set -eu
 export LC_ALL=C
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
@@ -88,12 +85,11 @@ context_valid() {
         lab:stable:NORMAL|lab:stable:FAILOVER|lab:pending:takeover|lab:pending:return|\
         auto:stable:NORMAL|auto:stable:FAILOVER|auto:pending:takeover|auto:pending:return)
             ;;
-        disabled:none|disabled:stable:NORMAL|observe:none|observe:stable:NORMAL)
+        disabled:none|disabled:stable:NORMAL|observe:none|observe:stable:NORMAL|\
+        disabled:pending:*|observe:pending:*)
             freeze_valid || { reject "maintenance freeze required for $mode:$journal"; return 1; };;
         *) { reject "unsupported mode/journal state: $mode:$journal"; return 1; };;
     esac
-    # Every known synchronous guarded writer owns a live PID/start lease.
-    # The frozen maintenance path or owned lab/auto policy prevents new ones.
     ax53_vendor_quiescent || { reject "active stock writer lease present"; return 1; }
     if [ "${2:-}" = capture ]; then
         owner=$(cat "$NET_LOCK/owner") || { reject "cannot read network lock owner"; return 1; }
@@ -143,8 +139,24 @@ case "${1:-}" in
         mode=$(mode_read) || fail "gateway policy unavailable"
         journal=$(gf_journal_read "$DATA/journal") || fail "transition journal invalid"
         if [ "$journal" = pending:takeover ] || [ "$journal" = pending:return ]; then
-            case "$mode" in lab|auto) ;; *) fail "owned transition mode required";; esac
-            gf_transaction_matches "$DATA" || fail "sealed transition profile changed"
+            case "$mode" in
+                auto)
+                    gf_transaction_matches "$DATA" || fail "sealed transition profile changed" ;;
+                lab)
+                    # In lab mode, allow explicit recovery even if transaction.seal
+                    # was never written (interrupted early or Build12 journal),
+                    # while normal active transitions with an existing seal still
+                    # enforce seal integrity unless GF_RECOVERY_ACTIVE=1.
+                    if [ "${GF_RECOVERY_ACTIVE:-0}" = 1 ]; then
+                        gf_recovery_profiles_valid "$DATA" || fail "recovery profiles invalid"
+                    else
+                        gf_transaction_matches "$DATA" || fail "sealed transition profile changed"
+                    fi ;;
+                disabled|observe)
+                    [ "${GF_RECOVERY_ACTIVE:-0}" = 1 ] && freeze_valid &&
+                        gf_recovery_profiles_valid "$DATA" || fail "owned transition mode required" ;;
+                *) fail "owned transition mode required";;
+            esac
         else
             case "$mode:$journal" in
                 disabled:none|disabled:stable:NORMAL|observe:none|observe:stable:NORMAL|\

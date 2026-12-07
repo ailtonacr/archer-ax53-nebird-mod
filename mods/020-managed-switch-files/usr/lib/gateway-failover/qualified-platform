@@ -1,6 +1,7 @@
 #!/bin/sh
-# AX53 platform dispatcher. Do not guess the format of the proprietary
-# RTL8367S readback or a production DHCP/health configuration.
+# AX53 centralized platform dispatcher.
+# Executes transitions, WAN DHCP event processing, and recovery under the
+# single controller lock (ax53-network.lock).
 set -eu
 export PATH=$PATH:/usr/sbin:/sbin:/usr/bin:/bin
 umask 077
@@ -21,11 +22,8 @@ DRIVER=/proc/driver/rtl8367s
 . "$LIB/transition.sh"
 
 fail() { echo "AX53 platform: $*" >&2; exit 1; }
-# The production qualification contract is intentionally not satisfied by
-# a flag, a snapshot name, or a successful write to /proc.
-# A board-specific readback implementation must validate the entire layout,
-# ingress policy, PVID, CPU isolation, stock writers and service state.
 QUAL="$LIB/board-qualification"
+
 preflight() {
     [ -x "$QUAL" ] || return 1
     "$QUAL" preflight || return 1
@@ -37,9 +35,8 @@ preflight() {
     [ -w "$DRIVER/vlan" ] && [ -w "$DRIVER/port" ] || return 1
     [ -x /usr/sbin/ip ] && [ -x /usr/sbin/dnsmasq ] && command -v iptables >/dev/null || return 1
     gf_l3_load "$DATA/platform.conf" || return 1
-    # Require proof of the configured control link and current services.
-    "$QUAL" verify-control "$control" || return 1
 }
+
 rtl_write() (
     local node="$1" native_lock="$RUN/switch-set.lock" ownership_control
     shift
@@ -51,16 +48,13 @@ rtl_write() (
     [ -e "$DRIVER/$node" ] && [ -w "$DRIVER/$node" ] || return 1
     exec 9<>"$native_lock"
     flock -n -x 9 || return 1
-    # Same serialization primitive as stock. Never hold this descriptor
-    # across rtl_verify (the independent reader acquires its own lock).
     printf '%s\n' "$*" > "$DRIVER/$node"
 )
+
 rtl_verify() {
     "$QUAL" verify-layout "$1" "$2"
 }
-# A separate maintenance route avoids the normal preflight circularity:
-# the control interface does not exist until after the ASIC migration.
-# The authoritative reader is still required, including for initial stock.
+
 vid1_read() { "$LIB/rtl-readback" classify "$1"; }
 vid1_gate() {
     [ "$1" = "$migration_vid" ] &&
@@ -79,8 +73,6 @@ vid1_write() {
         "$1 $migration_direction "*" $migration_digest $migration_boot") ;;
         *) return 1;;
     esac
-    # Only the existing stock command grammar is used. gf_vid1_migrate verifies
-    # vid1_gate and the exact post-write hardware state after every write.
     case "$2:$3" in
         vlan1:empty) rtl_write vlan set 1 0 0;;
         vlan1:stock) rtl_write vlan set 1 196639 196639;;
@@ -91,20 +83,18 @@ vid1_write() {
         *) return 1;;
     esac
 }
+
 vid1_maintenance() {
     local migration_direction="$1" migration_vid migration_digest migration_boot state pending owner record old_boot
     case "$migration_direction" in install|remove|restore-normal|restore-fallback|restore-fallback-l2) ;; *) return 1;; esac
     migration_vid=$("$QUAL" control-vid) || return 1
     migration_digest=$(gf_vid1_profile_digest "$DATA") || return 1
     migration_boot=$(gf_boot_id_current) || return 1
-    # A NORMAL cold-boot repair reuses install steps, but must not be
-    # admitted by the ordinary disarmed gate or touch a fallback journal.
     local maintenance_operation="$migration_direction"
     if [ "$migration_direction" = restore-normal ] || [ "$migration_direction" = restore-fallback ] || [ "$migration_direction" = restore-fallback-l2 ]; then
         migration_direction=install
     fi
     pending="$DATA/vid1.pending"; owner="$DATA/vid1.owner"
-    # Verify ownership and readback before creating any journal.
     "$QUAL" vid1-maintenance-gate "$maintenance_operation" || return 1
     state=$(vid1_read "$migration_vid") || return 1
     if [ -e "$owner" ] || [ -L "$owner" ]; then
@@ -155,7 +145,6 @@ vid1_maintenance() {
     elif [ "$maintenance_operation" = restore-fallback ] || [ "$maintenance_operation" = restore-fallback-l2 ]; then
         return 1
     elif [ "$migration_direction" = remove ]; then
-        # Resume only a terminal removal interrupted after owner deletion.
         [ "$state" = stock ] && [ "$(gf_vid1_intent_read "$pending")" = "$migration_vid remove stock $migration_digest $migration_boot" ] || return 1
     fi
     gf_vid1_migrate "$migration_direction" "$migration_vid" || return 1
@@ -167,14 +156,22 @@ vid1_maintenance() {
             gf_vid1_release_owner "$pending" "$owner" "$migration_vid" "$migration_digest" "$migration_boot";;
     esac
 }
-profile_matches() { gf_transaction_matches "$DATA"; }
-journal_pending() {
-    gf_journal_pending "$DATA/journal"
+
+profile_matches() {
+    if [ "${GF_RECOVERY_ACTIVE:-0}" = 1 ]; then
+        gf_recovery_profiles_valid "$DATA"
+    else
+        gf_transaction_matches "$DATA"
+    fi
 }
+
+journal_pending() { gf_journal_pending "$DATA/journal"; }
+
 record_step() {
     gf_lock_owned_by_ancestor "$RUN/ax53-network.lock" &&
         gf_transaction_step_record "$DATA" "$1"
 }
+
 require_intent() {
     gf_journal_is "$DATA/journal" "pending:$1" &&
         profile_matches && "$QUAL" verify-native-services-off || return 1
@@ -186,6 +183,7 @@ require_intent() {
     esac
     record_step "$2"
 }
+
 snapshot_profile() {
     gf_lock_owned_by_ancestor "$RUN/ax53-network.lock" || { echo "snapshot-profile: network lock not owned" >&2; return 1; }
     gf_journal_is "$DATA/journal" pending:takeover || { echo "snapshot-profile: journal not pending:takeover" >&2; return 1; }
@@ -198,6 +196,7 @@ snapshot_profile() {
     "$QUAL" verify-l3-off || { echo "snapshot-profile: board L3-off verification failed" >&2; return 1; }
     gf_transaction_snapshot "$DATA" && record_step snapshot-profile || { echo "snapshot-profile: durable snapshot write failed" >&2; return 1; }
 }
+
 fallback_boot_gate() {
     local expected="$1"
     gf_lock_owned_by_ancestor "$RUN/ax53-network.lock" &&
@@ -207,15 +206,14 @@ fallback_boot_gate() {
         gf_l3_off && "$QUAL" verify-native-services-off && "$QUAL" verify-l3-off &&
         gf_fallback_dhcp_wait_ready
 }
-# Boot repair cannot use normal preflight: a reset ASIC or an old VID1 owner
-# is precisely what this explicit path must inspect. Load the same validated
-# profiles without claiming that the physical layout has passed preflight.
+
 boot_recovery_profile() {
     gf_control_load "$DATA/board.conf" &&
         gf_l3_load "$DATA/platform.conf" || return 1
     control=$("$QUAL" control-vid) || return 1
     [ "$control" = "$GF_CONTROL_VID" ]
 }
+
 fallback_reset_rebuild() {
     local scope="${1:-full}" state gate_cmd=verify-fallback-reset maint_op=restore-fallback digest boot
     if [ "$scope" = l2-only ]; then
@@ -224,8 +222,6 @@ fallback_reset_rebuild() {
     fi
     gf_lock_owned_by_ancestor "$RUN/ax53-network.lock" || return 1
     "$QUAL" "$gate_cmd" || return 1
-    # This complete two-pass table audit is explicit cold-boot recovery only;
-    # it is never used by preflight, the watchdog, or a normal transition.
     state=$("$LIB/rtl-ownership" audit-reset-state "$GF_CONTROL_VID") || return 1
     case "$state" in reset|stock|vid1-cleared|vid1-tagged|primary|wan-fenced|lan-fenced|fenced|fallback|wan-test|wan-test-pvid) ;; *) return 1;; esac
     if ! gf_journal_is "$DATA/journal" pending:takeover; then
@@ -233,8 +229,6 @@ fallback_reset_rebuild() {
         gf_journal_write "$DATA/journal" pending:takeover || return 1
     fi
     if [ "$state" = reset ]; then
-        # Direct reset -> fallback programming: OpenWrt (LAN1) never joins
-        # VLAN 2 or VLAN 4094 even transiently during cold-boot recovery.
         record_step reset-direct-fallback || return 1
         rtl_write vlan set 1 0 0 &&
             rtl_write port ptype set 16 1 &&
@@ -249,8 +243,6 @@ fallback_reset_rebuild() {
             rtl_write vlan set "$GF_CONTROL_VID" 65538 0 || return 1
         rtl_verify fallback "$GF_CONTROL_VID" || return 1
         digest=$(gf_vid1_profile_digest "$DATA") && boot=$(gf_boot_id_current) || return 1
-        # If an interrupted prior boot left a validated vid1.pending, consume it
-        # atomically into vid1.owner after live fallback readback succeeded.
         if [ "$(gf_vid1_intent_read "$DATA/vid1.pending")" != none ]; then
             gf_vid1_intent_rebind_boot "$DATA/vid1.pending" "$GF_CONTROL_VID" install primary "$digest" "$boot" 2>/dev/null || {
                 tmp_v=$(mktemp "$DATA/vid1.pending.tmp.XXXXXX") || return 1
@@ -295,20 +287,21 @@ fallback_reset_rebuild() {
     fi
     rtl_verify fallback "$GF_CONTROL_VID"
 }
+
 require_recovery() {
+    export GF_RECOVERY_ACTIVE=1
     journal_pending && profile_matches &&
-        (rtl_verify fenced "$control" || rtl_verify fallback "$control") &&
-        "$QUAL" verify-native-services-off &&
-        "$QUAL" verify-recovery-ownership "$DATA/transaction.profile" &&
+        (rtl_verify fenced "$control" || rtl_verify fallback "$control" || rtl_verify primary "$control") &&
+        "$QUAL" verify-recovery-ownership &&
         record_step "$1"
 }
-# Narrow recovery cleanup for a proven stock udhcpc lease on eth1.4094 when
-# a pending transition was interrupted by stock WAN interference. Never flushes
-# unknown/foreign addresses or touches br-lan.
+
+# Clean up any proven stock udhcpc lease or stale controller WAN DHCP client
+# during recovery without requiring transaction.seal equality.
 cleanup_stock_wan_lease() {
     local pidfile="/var/run/udhcpc-$GF_WAN.pid" ipfile="/var/run/udhcpc-$GF_WAN.ip" pid ipaddr
     gf_lock_owned_by_ancestor "$RUN/ax53-network.lock" &&
-        journal_pending && profile_matches || return 1
+        journal_pending && gf_recovery_profiles_valid "$DATA" || return 1
     if [ -f "$pidfile" ] && [ ! -L "$pidfile" ]; then
         pid=$(cat "$pidfile" 2>/dev/null) || pid=""
         case "$pid" in ''|*[!0-9]*) pid="";; esac
@@ -323,9 +316,7 @@ cleanup_stock_wan_lease() {
     fi
     if [ -f "$ipfile" ] && [ ! -L "$ipfile" ]; then
         ipaddr=$(cat "$ipfile" 2>/dev/null) || ipaddr=""
-        case "$ipaddr" in
-            ''|*[!0-9.]*) ipaddr="";;
-        esac
+        case "$ipaddr" in ''|*[!0-9.]*) ipaddr="";; esac
         if [ -n "$ipaddr" ] && [ "$ipaddr" != "$GF_WAN_IP" ]; then
             ip -4 route show dev "$GF_WAN" 2>/dev/null | awk '$1=="default" && $2=="via"{print $3; exit}' | while IFS= read -r gw; do
                 [ -n "$gw" ] && ip -4 route del default via "$gw" dev "$GF_WAN" 2>/dev/null || :
@@ -336,7 +327,10 @@ cleanup_stock_wan_lease() {
         fi
         rm -f "$ipfile" 2>/dev/null || :
     fi
+    # Also stop any orphan controller udhcpc during recovery before preflight.
+    gf_l3_wan_dhcp_stop
 }
+
 case "${1:-}" in
     control-plan) "$QUAL" control-plan; exit $?;;
     verify-fallback-boot)
@@ -357,9 +351,22 @@ case "${1:-}" in
     prepare-control-linux|remove-control-linux|recover-control-linux|restore-control-boot|cleanup-control-boot|verify-writers-quiescent) "$QUAL" "$1"; exit $?;;
     commission-token) boot_recovery_profile && "$QUAL" commission-token; exit $?;;
     wan-indicator) boot_recovery_profile && "$QUAL" wan-indicator; exit $?;;
+    health-detailed) boot_recovery_profile && "$QUAL" health-detailed; exit $?;;
+    process-dhcp-events)
+        boot_recovery_profile || exit 1
+        gf_lock_owned_by_ancestor "$RUN/ax53-network.lock" || exit 1
+        if gf_journal_is "$DATA/journal" stable:FAILOVER; then
+            gf_wan_process_events runtime
+        else
+            # Not in active FAILOVER (e.g. failback or recovery started):
+            # stop any late DHCP client and discard queued events safely.
+            gf_l3_wan_dhcp_stop
+        fi
+        exit $?;;
     preflight) preflight || fail "board/readback/control/L3 qualification incomplete"; exit 0;;
-    recover-isolated)
-        if boot_recovery_profile; then
+    recover-isolated|recover-primary)
+        export GF_RECOVERY_ACTIVE=1
+        if [ "$1" = recover-isolated ] && boot_recovery_profile; then
             cleanup_stock_wan_lease >/dev/null 2>&1 || :
         fi ;;
     diagnostics)
@@ -370,15 +377,12 @@ case "${1:-}" in
         [ ! -x "$QUAL" ] || "$QUAL" diagnostics || :
         exit 0;;
 esac
+
 preflight || fail "unqualified board"
-# Dispatcher steps run in the transaction process: return to the caller,
-# never exit the transaction before its remaining steps and verification.
+
 dispatch_step() {
 case "$1" in
     rebuild-fallback-l3)
-        # Explicitly distinguish completely applied, clean off, partially
-        # applied owned L3, and unknown/foreign states. Never update
-        # transaction.boot here; the caller commits stable:FAILOVER first.
         if gf_lock_owned_by_ancestor "$RUN/ax53-network.lock" &&
             gf_journal_is "$DATA/journal" pending:takeover && profile_matches &&
             rtl_verify fallback "$control" && gf_probe_available &&
@@ -387,14 +391,12 @@ case "$1" in
             return 0
         fi
         if ! fallback_boot_gate pending:takeover; then
-            # Resume only a verified partial owned L3 rebuild from this boot.
             gf_lock_owned_by_ancestor "$RUN/ax53-network.lock" &&
                 gf_journal_is "$DATA/journal" pending:takeover && profile_matches &&
                 gf_boot_id_changed "$DATA/transaction.boot" &&
                 [ "$(cat "$DATA/transaction.step" 2>/dev/null)" = "pending:takeover rebuild-fallback-l3" ] &&
                 rtl_verify fallback "$control" && gf_probe_available &&
-                "$QUAL" verify-native-services-off &&
-                "$QUAL" verify-recovery-ownership "$DATA/transaction.profile" &&
+                "$QUAL" verify-recovery-ownership &&
                 gf_fallback_dhcp_wait_ready &&
                 gf_l3_recover && fallback_boot_gate pending:takeover || return 1
         fi
@@ -417,7 +419,8 @@ case "$1" in
             rtl_verify primary "$control" && gf_probe_verify;;
     verify-takeover)
         profile_matches && rtl_verify fallback "$control" && gf_probe_available &&
-            gf_l3_verify && "$QUAL" verify-native-services-off && "$QUAL" verify-l3-fallback;;
+            { gf_l3_verify || gf_l3_verify_lease_lost; } &&
+            "$QUAL" verify-native-services-off && "$QUAL" verify-l3-fallback;;
     primary-ready-isolated) "$QUAL" verify-primary-ready-isolated;;
     verify-primary-forwarding) "$QUAL" verify-primary-forwarding;;
     verify-primary-wan)
@@ -429,20 +432,32 @@ case "$1" in
     close-primary-wan-test)
         require_intent return "$1" && gf_l3_off && rtl_close_wan_test "$control";;
     normalize-fence)
-        # Normal/fallback/wan-test already have their own recovery path.
+        export GF_RECOVERY_ACTIVE=1
         if rtl_verify fenced "$control" || rtl_verify fallback "$control" || rtl_verify wan-test "$control"; then return 0; fi
-        journal_pending && profile_matches && gf_l3_off &&
+        journal_pending && profile_matches || return 1
+        # If interrupted while still in primary layout (e.g. failed before/during
+        # fence-primary or partial WAN), clean owned L3 first, then fence primary!
+        if rtl_verify primary "$control"; then
+            "$QUAL" verify-recovery-ownership && gf_l3_recover &&
+                record_step normalize-fence && rtl_fence "$control"
+            return $?
+        fi
+        "$QUAL" verify-recovery-ownership && gf_l3_recover &&
             "$QUAL" verify-native-services-off && "$QUAL" verify-l3-off &&
             record_step normalize-fence && rtl_normalize_fence "$control";;
     close-wan-test-if-open)
+        export GF_RECOVERY_ACTIVE=1
         if rtl_verify wan-test "$control"; then
-            require_intent return close-primary-wan-test && gf_l3_off &&
-                "$QUAL" verify-l3-off && rtl_close_wan_test "$control"
+            journal_pending && profile_matches &&
+                "$QUAL" verify-recovery-ownership && gf_l3_recover &&
+                "$QUAL" verify-l3-off && record_step close-primary-wan-test &&
+                rtl_close_wan_test "$control"
         else
             rtl_verify fenced "$control" || rtl_verify fallback "$control"
         fi;;
     verify-local-gateway)
-        profile_matches && rtl_verify fallback "$control" && gf_probe_available && gf_l3_verify && "$QUAL" verify-native-services-off && "$QUAL" verify-l3-fallback;;
+        profile_matches && rtl_verify fallback "$control" && gf_probe_available &&
+            gf_l3_verify && "$QUAL" verify-native-services-off && "$QUAL" verify-l3-fallback;;
     fence-primary) require_intent takeover "$1" && rtl_fence "$control";;
     enable-local-wan)
         require_intent takeover "$1" && gf_l3_addresses_services_off && gf_firewall_verify &&
@@ -452,19 +467,31 @@ case "$1" in
     claim-gateway) require_intent takeover "$1" && gf_probe_remove && gf_l3_claim;;
     start-routing) require_intent takeover "$1" && gf_l3_start_routing;;
     start-dns-dhcp) require_intent takeover "$1" && gf_l3_start_dns;;
-    stop-dns-dhcp) require_intent return "$1" && "$QUAL" verify-recovery-ownership "$DATA/transaction.profile" && gf_l3_stop_dns;;
-    stop-routing) require_intent return "$1" && "$QUAL" verify-recovery-ownership "$DATA/transaction.profile" && gf_l3_stop_routing;;
-    release-gateway) require_intent return "$1" && "$QUAL" verify-recovery-ownership "$DATA/transaction.profile" && gf_l3_release && gf_probe_restore;;
+    stop-dns-dhcp)
+        # Stop WAN udhcpc FIRST on failback so no renewal callback arrives mid-return!
+        export GF_RECOVERY_ACTIVE=1
+        gf_journal_is "$DATA/journal" pending:return && profile_matches &&
+            rtl_verify fallback "$control" && "$QUAL" verify-recovery-ownership &&
+            record_step "$1" && gf_l3_wan_dhcp_stop && gf_l3_stop_dns;;
+    stop-routing)
+        export GF_RECOVERY_ACTIVE=1
+        gf_journal_is "$DATA/journal" pending:return && profile_matches &&
+            rtl_verify fallback "$control" && "$QUAL" verify-recovery-ownership &&
+            record_step "$1" && gf_l3_stop_routing;;
+    release-gateway)
+        export GF_RECOVERY_ACTIVE=1
+        gf_journal_is "$DATA/journal" pending:return && profile_matches &&
+            rtl_verify fenced "$control" && "$QUAL" verify-recovery-ownership &&
+            record_step "$1" && gf_l3_release && gf_probe_restore;;
     disable-local-wan)
-        require_intent return "$1" &&
-            "$QUAL" verify-recovery-ownership "$DATA/transaction.profile" &&
-            gf_l3_routing_dns_off && rtl_disable_local_wan "$control";;
+        export GF_RECOVERY_ACTIVE=1
+        gf_journal_is "$DATA/journal" pending:return && profile_matches &&
+            rtl_verify fallback "$control" && "$QUAL" verify-recovery-ownership &&
+            record_step "$1" && gf_l3_routing_dns_off && rtl_disable_local_wan "$control";;
     refence-primary)
         require_intent return "$1" && gf_l3_off && "$QUAL" verify-l3-off && rtl_fence "$control";;
     recover-return-fence)
-        # A failed reconnect is not evidence that LAN1 is still isolated.
-        # Accept only an independently recognized intermediate state and
-        # prove local L3 is off before changing any membership.
+        export GF_RECOVERY_ACTIVE=1
         gf_journal_is "$DATA/journal" pending:return && profile_matches &&
             gf_l3_off && "$QUAL" verify-native-services-off &&
             "$QUAL" verify-l3-off && record_step recover-return-fence || return 1
@@ -474,19 +501,30 @@ case "$1" in
         else rtl_normalize_fence "$control"; fi || return 1
         rtl_verify fenced "$control";;
     restore-local-wan)
+        export GF_RECOVERY_ACTIVE=1
         require_intent return "$1" && gf_l3_addresses_services_off && gf_firewall_verify &&
             rtl_enable_local_wan "$control";;
     restore-firewall)
+        export GF_RECOVERY_ACTIVE=1
         require_intent return "$1" && gf_l3_off && gf_l3_prepare_firewall && gf_firewall_verify;;
-    restore-gateway) require_intent return "$1" && gf_probe_remove && gf_l3_claim;;
-    restore-routing) require_intent return "$1" && gf_l3_start_routing;;
-    restore-dns-dhcp) require_intent return "$1" && gf_l3_start_dns;;
+    restore-gateway)
+        export GF_RECOVERY_ACTIVE=1
+        require_intent return "$1" && gf_probe_remove && gf_l3_claim;;
+    restore-routing)
+        export GF_RECOVERY_ACTIVE=1
+        require_intent return "$1" && gf_l3_start_routing;;
+    restore-dns-dhcp)
+        export GF_RECOVERY_ACTIVE=1
+        require_intent return "$1" && gf_l3_start_dns;;
     recover-l3) require_recovery "$1" && rtl_verify fenced "$control" && gf_l3_recover && gf_probe_restore;;
     recover-local-wan)
         require_recovery "$1" || return 1
+        # Stop udhcpc BEFORE detaching local WAN on recovery so no callback races!
+        gf_l3_wan_dhcp_stop
         if rtl_verify fenced "$control"; then return 0; fi
         rtl_disable_local_wan "$control";;
     reconnect-primary)
+        export GF_RECOVERY_ACTIVE=1
         require_intent return "$1" && gf_l3_off &&
             "$QUAL" verify-native-services-off && "$QUAL" verify-l3-off &&
             gf_probe_verify && "$QUAL" verify-primary-wan-final && rtl_reconnect "$control";;

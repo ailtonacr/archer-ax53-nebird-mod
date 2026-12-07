@@ -22,7 +22,7 @@ boot() {
             logger -t ax53-failover "fallback L3 boot recovery refused (rc=$rc)"
             return 1
         fi
-        "$CLI" wan-led-refresh >/dev/null 2>&1 || :
+        "$CLI" wan-led-refresh >/dev/null 2>&1 &
     elif [ "$desired" = managed ]; then
         gf_control_boot_ready /var/run || return 1
         "$CLI" boot-policy-resume ||
@@ -42,7 +42,7 @@ start() {
         observe|auto) ;;
         lab)
             stop || return $?
-            "$CLI" wan-led-refresh >/dev/null 2>&1 || :
+            "$CLI" wan-led-refresh >/dev/null 2>&1 &
             return 0;;
         disabled) stop; return $?;;
         *) return 1;;
