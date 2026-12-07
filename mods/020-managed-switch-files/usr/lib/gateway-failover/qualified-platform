@@ -520,7 +520,7 @@ case "$1" in
     recover-local-wan)
         require_recovery "$1" || return 1
         # Stop udhcpc BEFORE detaching local WAN on recovery so no callback races!
-        gf_l3_wan_dhcp_stop
+        gf_l3_wan_dhcp_stop || return 1
         if rtl_verify fenced "$control"; then return 0; fi
         rtl_disable_local_wan "$control";;
     reconnect-primary)
