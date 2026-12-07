@@ -506,3 +506,56 @@ sh "$CLI" wan-led-policy >/dev/null
 [ "$(cat "$GF_RUN_ROOT/ax53-network.lock/owner")" = "$lock_before" ]
 gf_lock_release "$GF_RUN_ROOT/ax53-network.lock"
 echo 'PASS: in-process recovery completeness and nonblocking status'
+
+
+# Stop-monitor cancellation is checked inside the recovery lock, not only
+# in the supervisor before launching a potentially stale child.
+rm -f "$GF_RUN_ROOT/gateway-failover.monitor-request"
+rc=0
+sh "$CLI" boot-fallback-l3 supervised || rc=$?
+[ "$rc" -eq 75 ]
+[ "$(cat "$d/journal")" = pending:takeover ]
+
+# Combined rollback must hold the same lock for both adapter operations.
+# A failed WAN trial must report compensation, not a successful NORMAL.
+cat > "$GF_LIB_ROOT/board-adapter" <<'MOCK4'
+#!/bin/sh
+set -eu
+d="$GF_DATA_ROOT/gateway-failover"
+. "$GF_LIB_ROOT/process-lock.sh"
+gf_lock_owned_by_ancestor "$GF_RUN_ROOT/ax53-network.lock" || exit 1
+[ ! -e "$GF_RUN_ROOT/gateway-failover.monitor-request" ] || exit 1
+case "$1" in
+    preflight) exit 0;;
+    verify-return) [ -f "$d/recovered-primary" ];;
+    recover-isolated)
+        cat "$GF_RUN_ROOT/ax53-network.lock/owner" > "$d/recovery-owner"
+        : > "$d/recovered-isolation";;
+    verify-isolated) [ -f "$d/recovered-isolation" ];;
+    recover-primary)
+        cmp -s "$d/recovery-owner" "$GF_RUN_ROOT/ax53-network.lock/owner"
+        [ "$(cat "$d/journal")" = pending:return ]
+        if [ -f "$d/fail-primary" ]; then
+            : > "$d/recovered-fallback"
+            exit 42
+        fi
+        : > "$d/recovered-primary";;
+    verify-takeover) [ -f "$d/recovered-fallback" ];;
+    *) exit 1;;
+esac
+MOCK4
+chmod +x "$GF_LIB_ROOT/board-adapter"
+printf 'lab-recover\n' > "$GF_RUN_ROOT/gateway-failover.monitor-request"
+reject sh "$CLI" recover-normal
+sh "$CLI" recover-normal --confirmed-local-lab
+[ "$(cat "$d/journal")" = stable:NORMAL ]
+[ -f "$d/recovered-primary" ]
+[ ! -e "$GF_RUN_ROOT/gateway-failover.monitor-request" ]
+rm -f "$d/recovered-primary" "$d/recovered-isolation"
+printf 'pending:takeover\n' > "$d/journal"
+: > "$d/fail-primary"
+rc=0
+sh "$CLI" recover-normal --confirmed-local-lab || rc=$?
+[ "$rc" -eq 42 ]
+[ "$(cat "$d/journal")" = stable:FAILOVER ]
+echo 'PASS: cancellation under lock and single-lock primary rollback'
