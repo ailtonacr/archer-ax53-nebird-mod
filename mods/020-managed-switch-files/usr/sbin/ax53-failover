@@ -491,10 +491,12 @@ supervise() {
                 # Keep managed WAN LED fresh in stable lab mode without ever
                 # starting automatic monitoring or gateway transitions.
                 if [ -f "$DATA/gateway-failover/wan-led.conf" ] &&
+                    gf_journal_stable "$JOURNAL" &&
+                    ! gf_admin_waiting_present "$RUN" &&
                     snapshot=$("$0" runner-policy 2>/dev/null); then
                     set -- $snapshot
                     if [ "$1" = lab ]; then
-                        "$0" wan-led-refresh >/dev/null 2>&1 || :
+                        "$0" wan-led-refresh supervised >/dev/null 2>&1 || :
                         sleep 10; continue
                     fi
                 fi
@@ -515,20 +517,30 @@ supervise() {
         # without ever initiating automatic takeover or failback transitions.
         if [ "$requested" = lab-recover ]; then
             rm -f "$MONITOR_ACTIVE"; selected=none
-            if "$0" boot-fallback-pending >/dev/null 2>&1; then
+            pending_rc=0
+            "$0" boot-fallback-pending >/dev/null 2>&1 || pending_rc=$?
+            if [ "$pending_rc" -eq 75 ]; then
+                sleep 2; continue
+            elif [ "$pending_rc" -eq 0 ]; then
                 rc=0
-                "$0" boot-fallback-l3 || rc=$?
+                "$0" boot-fallback-l3 supervised || rc=$?
                 if [ "$rc" -eq 75 ]; then
                     sleep 10; continue
                 elif [ "$rc" -eq 0 ]; then
                     "$0" clear-lab-recover-request >/dev/null 2>&1 || :
-                    "$0" wan-led-refresh >/dev/null 2>&1 || :
+                    "$0" wan-led-refresh supervised >/dev/null 2>&1 || :
                     sleep 2; continue
                 else
                     logger -t ax53-failover "supervised lab fallback boot L3 blocked (rc=$rc)" 2>/dev/null || :
                     sleep 15; continue
                 fi
             else
+                # A failed check is not proof that a durable recovery has
+                # finished. Preserve the request while its journal is pending.
+                if gf_journal_pending "$JOURNAL"; then
+                    logger -t ax53-failover "lab boot recovery not ready; pending journal retained" 2>/dev/null || :
+                    sleep 15; continue
+                fi
                 "$0" clear-lab-recover-request >/dev/null 2>&1 || :
                 sleep 2; continue
             fi
@@ -538,9 +550,16 @@ supervise() {
         # a pending journal after a kill. Observe is non-mutating.
         if [ "$selected" != "$requested" ]; then
             rm -f "$MONITOR_ACTIVE"
-            if [ "$requested" = auto ] && "$0" boot-fallback-pending >/dev/null 2>&1; then
+            pending_rc=1
+            if [ "$requested" = auto ]; then
+                pending_rc=0
+                "$0" boot-fallback-pending >/dev/null 2>&1 || pending_rc=$?
+            fi
+            if [ "$pending_rc" -eq 75 ]; then
+                sleep 2; continue
+            elif [ "$pending_rc" -eq 0 ]; then
                 rc=0
-                "$0" boot-fallback-l3 || rc=$?
+                "$0" boot-fallback-l3 supervised || rc=$?
                 if [ "$rc" -eq 75 ]; then
                     sleep 10; continue
                 elif [ "$rc" -ne 0 ]; then
@@ -685,8 +704,10 @@ case "${1:-}" in
         # Candidate local integration. Does not replace or signal switch_led.
         # Works in L2 observe mode (no auto-failover commissioning required) as
         # well as auto mode whenever explicit opt-in and GF2 control are ready.
-        [ "$#" -eq 1 ] || die "unexpected arguments"
+        case "$#:${2:-}" in 1:|2:supervised) ;; *) die "unexpected arguments";; esac
+        if [ "${2:-}" = supervised ] && gf_admin_waiting_present "$RUN"; then exit 0; fi
         acquire; read_conf
+        if [ "${2:-}" = supervised ] && gf_admin_waiting_present "$RUN"; then exit 0; fi
         gf_led_bridge_enabled "$DATA/gateway-failover/wan-led.conf" || exit 0
         case "$mode" in observe|auto|lab) ;; *) exit 0;; esac
         if [ "$mode" != lab ]; then
@@ -928,9 +949,17 @@ case "${1:-}" in
             gf_boot_id_changed "$d/transaction.boot"
         ;;
     boot-fallback-l3)
-        [ "$#" -eq 1 ] || die "unexpected boot-fallback-l3 arguments"
+        case "$#:${2:-}" in 1:|2:supervised) ;; *) die "unexpected boot-fallback-l3 arguments";; esac
+        if [ "${2:-}" = supervised ] && gf_admin_waiting_present "$RUN"; then exit 75; fi
         acquire; read_conf
         case "$mode" in lab|auto) ;; *) die "owned policy required";; esac
+        # Recheck under the network lock. stop-monitor may have completed
+        # since the supervisor took its earlier policy snapshot.
+        if [ "${2:-}" = supervised ]; then
+            expected_request=$mode
+            [ "$mode" != lab ] || expected_request=lab-recover
+            [ "$(cat "$MONITOR_REQUEST" 2>/dev/null)" = "$expected_request" ] || exit 75
+        fi
         d="$DATA/gateway-failover"
         . "$LIB/platform-l3.sh"
         . "$LIB/transaction-profile.sh"
