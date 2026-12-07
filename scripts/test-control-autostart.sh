@@ -451,7 +451,45 @@ rm -f "$d/clean.marker"
 printf 'pending:takeover\n' > "$d/journal"
 sh "$CLI" recover-isolated
 [ -f "$d/clean.marker" ]
-echo 'PASS: Build12 WAN DHCP ownership policy, stock-interference recover-isolated, and stock restore'
+# Build13 regressions: dynamic WAN DHCP profile, GF2 context invariance across
+# lease IP changes, non-overlap lease validation, and wan-dhcp.script bound/renew/deconfig.
+cat > "$tmp/dhcp-platform.conf" <<'DHCPCONF'
+wan_ip=dhcp
+wan_prefix=dhcp
+upstream_gateway=dhcp
+primary_wan_observed=none
+primary_dhcp_start=172.24.0.100
+primary_dhcp_end=172.24.0.249
+dhcp_start=172.24.0.60
+dhcp_end=172.24.0.89
+dns1=1.1.1.1
+dns2=8.8.8.8
+legacy_dns_alias=none
+DHCPCONF
+GF_CONTROL_IP=192.168.250.1
+gf_l3_load "$tmp/dhcp-platform.conf"
+[ "$GF_WAN_MODE" = dhcp ] && [ -z "$GF_WAN_IP" ] && [ -z "$GF_UPSTREAM" ]
+ctx_before=$(gf_network_context)
+# Valid lease saves/loads and does NOT change GF2 network context.
+gf_wan_lease_save 192.168.0.32 24 192.168.0.1 "1.1.1.1 8.8.8.8"
+gf_wan_lease_load
+[ "$GF_WAN_IP" = 192.168.0.32 ] && [ "$GF_WAN_PREFIX" = 24 ] && [ "$GF_WAN_NET" = 192.168.0.0/24 ] && [ "$GF_UPSTREAM" = 192.168.0.1 ]
+[ "$(gf_network_context)" = "$ctx_before" ]
+# Lease IP change preserves GF2 network context and dnsmasq config has no static @WAN_IP bind.
+gf_wan_lease_save 192.168.0.77 24 192.168.0.1 "1.1.1.1"
+gf_wan_lease_load
+[ "$GF_WAN_IP" = 192.168.0.77 ]
+[ "$(gf_network_context)" = "$ctx_before" ]
+gf_dns_config | grep -qx 'server=1.1.1.1'
+# Reject overlapping/invalid dynamic WAN leases (LAN 172.24.0.0/13, control 192.168.250.0/30, loopback, gw==ip).
+reject gf_wan_lease_validate 172.24.0.50 24 172.24.0.1
+reject gf_wan_lease_validate 192.168.250.2 30 192.168.250.1
+reject gf_wan_lease_validate 127.0.0.2 8 127.0.0.1
+reject gf_wan_lease_validate 192.168.0.1 24 192.168.0.1
+gf_wan_lease_clear
+[ ! -e "$GF_RUN/wan.lease" ] && [ -z "$GF_WAN_IP" ]
+sh -n "$LIB/wan-dhcp.script"
+echo 'PASS: Build13 dynamic WAN DHCP profile, lease lifecycle, GF2 invariance, and overlap rejection'
 
 
 # Build13: exercise the actual in-process dispatcher, not a mock that

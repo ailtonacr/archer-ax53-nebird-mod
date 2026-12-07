@@ -133,18 +133,32 @@ native_off() {
             dnsmasq)
                 [ "$(gf_l3_dns_pid 2>/dev/null || :)" = "$pid" ] ||
                     { reject "unauthorized dnsmasq process running (pid=$pid)"; return 1; };;
-            odhcpd|udhcpd|dhcpd|dhcp6s|radvd|dnsproxy|udhcpc|dhcp6c)
+            udhcpc)
+                [ "$GF_WAN_MODE" = dhcp ] && [ "$(gf_l3_wan_dhcp_pid 2>/dev/null || :)" = "$pid" ] ||
+                    { reject "unauthorized udhcpc process running (pid=$pid)"; return 1; };;
+            odhcpd|udhcpd|dhcpd|dhcp6s|radvd|dnsproxy|dhcp6c)
                 { reject "native L3 daemon running: $name (pid=$pid)"; return 1; };;
         esac
     done
     offload_off || return 1
     [ "${1:-}" != early ] || return 0
+    if [ "$GF_WAN_MODE" = dhcp ]; then
+        gf_wan_lease_load 2>/dev/null || :
+    fi
     addresses=$(ip -4 addr show dev "$GF_WAN") || { reject "cannot inspect IPv4 addresses on $GF_WAN"; return 1; }
-    printf '%s\n' "$addresses" | awk -v allowed="$GF_WAN_IP/$GF_WAN_PREFIX" '$1=="inet" && $2!=allowed {bad=1} END{exit bad}' ||
-        { reject "unexpected IPv4 address on $GF_WAN"; return 1; }
+    if [ -n "$GF_WAN_IP" ] && [ -n "$GF_WAN_PREFIX" ]; then
+        printf '%s\n' "$addresses" | awk -v allowed="$GF_WAN_IP/$GF_WAN_PREFIX" '$1=="inet" && $2!=allowed {bad=1} END{exit bad}' ||
+            { reject "unexpected IPv4 address on $GF_WAN"; return 1; }
+    else
+        printf '%s\n' "$addresses" | awk '$1=="inet" {bad=1} END{exit bad}' ||
+            { reject "unexpected IPv4 address on $GF_WAN"; return 1; }
+    fi
 }
 owned_rules() {
     local rules route filter nat entry rule source
+    if [ "$GF_WAN_MODE" = dhcp ]; then
+        gf_wan_lease_load 2>/dev/null || :
+    fi
     rules=$(gf_rules_read) || return 1
     for entry in "$GF_RULE" "$((GF_RULE+1))"; do
         rule=$(gf_rule_at "$rules" "$entry") || return 1
@@ -596,6 +610,7 @@ case "${1:-}" in
             # Confirm the selected source's FIB path before testing either
             # external address. This is router connectivity, not a client
             # throughput or DNS availability claim.
+            gf_l3_wan_active_load || { echo unknown; exit 0; }
             failed=0; result=unknown
             for target in 1.1.1.1 8.8.8.8; do
                 gf_route_via_wan "$target" "$GF_WAN_IP" "" || { echo unknown; exit 0; }

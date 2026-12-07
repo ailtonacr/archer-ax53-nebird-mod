@@ -62,10 +62,19 @@ gf_control_migrate_board_abi() (
     }
 )
 gf_board_runtime_abi_ok() {
-    local digest
+    local run="${GF_RUN_ROOT:-/var/run}" cache current digest
+    cache="$run/ax53-abi.verified"
+    if [ -f "$cache" ] && [ ! -L "$cache" ] &&
+        current=$(gf_boot_id_current 2>/dev/null) &&
+        [ "$(gf_boot_id_read "$cache" 2>/dev/null || :)" = "$current" ]; then
+        return 0
+    fi
     grep -Eq '^soft_ver:1\.7\.1.*(20260213|switch mod)' /etc/partition_config/soft-version || return 1
     digest=$(sha256sum /lib/modules/4.4.60/qca-ssdk.ko) || return 1
-    [ "${digest%% *}" = f7f8c2968a11fdf3ec8e85ea59e8e476315f84a0a0f773541a5a27a5401fb428 ]
+    [ "${digest%% *}" = f7f8c2968a11fdf3ec8e85ea59e8e476315f84a0a0f773541a5a27a5401fb428 ] || return 1
+    if [ -d "$run" ] && [ ! -L "$cache" ]; then
+        gf_boot_id_record "$cache" 2>/dev/null || :
+    fi
 }
 gf_control_baseline_ready() {
     local run="$1" current

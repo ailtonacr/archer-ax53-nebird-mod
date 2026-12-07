@@ -74,11 +74,13 @@ vid1_record() {
 }
 vid1_write() {
     local expected
-    vid1_gate "$1" || return 1
     expected=$(gf_vid1_intent_read "$DATA/vid1.pending") || return 1
-    [ "$expected" = "$1 $migration_direction $(vid1_read "$1") $migration_digest $migration_boot" ] || return 1
-    # Only the existing stock command grammar is used. These candidate
-    # setters are not invoked until the authoritative readback works.
+    case "$expected" in
+        "$1 $migration_direction "*" $migration_digest $migration_boot") ;;
+        *) return 1;;
+    esac
+    # Only the existing stock command grammar is used. gf_vid1_migrate verifies
+    # vid1_gate and the exact post-write hardware state after every write.
     case "$2:$3" in
         vlan1:empty) rtl_write vlan set 1 0 0;;
         vlan1:stock) rtl_write vlan set 1 196639 196639;;

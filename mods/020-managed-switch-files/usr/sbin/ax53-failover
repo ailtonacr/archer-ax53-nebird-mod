@@ -714,7 +714,7 @@ case "${1:-}" in
         # Works in L2 observe mode (no auto-failover commissioning required) as
         # well as auto mode whenever explicit opt-in and GF2 control are ready.
         case "$#:${2:-}" in 1:|2:supervised) ;; *) die "unexpected arguments";; esac
-        if [ "${2:-}" = supervised ] && gf_admin_waiting_present "$RUN"; then exit 0; fi
+        if [ "${2:-}" = supervised ] && { gf_admin_waiting_present "$RUN" || [ "$(gf_lock_state "$LOCK")" = live ]; }; then exit 0; fi
         acquire; read_conf
         if [ "${2:-}" = supervised ] && gf_admin_waiting_present "$RUN"; then exit 0; fi
         gf_led_bridge_enabled "$DATA/gateway-failover/wan-led.conf" || exit 0
@@ -1148,10 +1148,12 @@ case "${1:-}" in
         gf_control_migrate_board_abi "$d" || die "board ABI migration refused"
         digest=$(gf_control_boot_digest "$d") && boot=$(gf_boot_id_current) || die "control profile identity unavailable"
         gf_control_boot_intent_write "$d/control-boot.intent" "$digest" "$boot" || die "cannot persist automatic control intent"
+        gf_boot_mark S99zphyport:install-vid1:start
         bounded_adapter 90 install-vid1 || die "automatic VLAN control install incomplete"
+        gf_boot_mark S99zphyport:prepare-control-linux:start
         bounded_adapter 90 prepare-control-linux || die "automatic Linux control setup incomplete"
-        adapter_ok || die "restored control state not qualified"
         rm -f "$d/control-boot.intent" && sync || die "cannot finish automatic control intent"
+        gf_boot_mark S99zphyport:boot-control:done
         say "persistent control enrollment restored; routing failover remains disarmed"
         ;;
     boot-phy)

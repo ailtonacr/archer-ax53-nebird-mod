@@ -95,7 +95,7 @@ mkdir -p "$R/etc/gateway-failover" "$R/usr/lib/gateway-failover"
 cp "$FILES/etc/gateway-failover/default.conf" "$R/etc/gateway-failover/default.conf"
 cp "$FILES/etc/init.d/gateway-failover" "$R/etc/init.d/gateway-failover"
 cp "$FILES/usr/sbin/ax53-failover" "$R/usr/sbin/ax53-failover"
-for file in board-adapter qualified-platform board-qualification rtl-readback rtl-ownership rtl-readback.awk rtl-getter-probe rtl-getter.awk rtl-log-delta.awk control-profile.sh control-contract.sh health-auth.sh core.sh layout.sh rtl8367s.sh vid1-transition.sh transition.sh vendor-guard.sh platform-l3.sh primary-probe.sh process-lock.sh transaction-profile.sh offload-policy.sh offload-boot.sh native-l3-boot.sh wan-led-bridge.sh managed-profile.sh commission-profile.sh disarmed-boot.sh control-autostart.sh; do
+for file in board-adapter qualified-platform board-qualification rtl-readback rtl-ownership rtl-readback.awk rtl-getter-probe rtl-getter.awk rtl-log-delta.awk control-profile.sh control-contract.sh health-auth.sh core.sh layout.sh rtl8367s.sh vid1-transition.sh transition.sh vendor-guard.sh platform-l3.sh primary-probe.sh process-lock.sh transaction-profile.sh offload-policy.sh offload-boot.sh native-l3-boot.sh wan-led-bridge.sh managed-profile.sh commission-profile.sh disarmed-boot.sh control-autostart.sh wan-dhcp.script; do
   cp "$FILES/usr/lib/gateway-failover/$file" "$R/usr/lib/gateway-failover/$file"
 done
 mkdir -p "$R/usr/lib/gateway-failover/led-shim"
@@ -109,7 +109,7 @@ cp "$PROJECT_ROOT/scripts/rtl-snapshot.awk" "$R/usr/lib/gateway-failover/rtl-sna
 chmod 0755 "$R/usr/lib/gateway-failover/rtl-full-diagnostic"
 chmod 0644 "$R/usr/lib/gateway-failover/rtl-vlan-batch.awk" "$R/usr/lib/gateway-failover/rtl-snapshot.awk"
 python3 "$PROJECT_ROOT/scripts/patch-gateway-vendor-guards.py" "$R"
-chmod 0755 "$R/etc/init.d/gateway-failover" "$R/usr/sbin/ax53-failover" "$R/usr/lib/gateway-failover/board-adapter" "$R/usr/lib/gateway-failover/qualified-platform"
+chmod 0755 "$R/etc/init.d/gateway-failover" "$R/usr/sbin/ax53-failover" "$R/usr/lib/gateway-failover/board-adapter" "$R/usr/lib/gateway-failover/qualified-platform" "$R/usr/lib/gateway-failover/wan-dhcp.script"
 cp "$FILES/etc/gateway-failover/platform.conf.example" "$R/etc/gateway-failover/platform.conf.example"
 chmod 0644 "$R/etc/gateway-failover/platform.conf.example"
 cp "$FILES/etc/gateway-failover/board.conf.example" "$R/etc/gateway-failover/board.conf.example"
