@@ -23,14 +23,14 @@ gf_owner_state() {
     local file="$1" pid start extra current bytes canonical
     [ -e "$file" ] || [ -L "$file" ] || { echo absent; return; }
     [ -f "$file" ] && [ ! -L "$file" ] || { echo unknown; return; }
-    bytes=$(wc -c < "$file") || { echo unknown; return; }
+    bytes=$(wc -c 2>/dev/null < "$file") || { echo unknown; return; }
     [ "$bytes" -le 32 ] || { echo unknown; return; }
-    read -r pid start extra < "$file" || { echo unknown; return; }
+    read -r pid start extra 2>/dev/null < "$file" || { echo unknown; return; }
     case "$pid" in ''|0*|*[!0-9]*) echo unknown; return;; esac
     case "$start" in ''|0*|*[!0-9]*) echo unknown; return;; esac
     [ -z "$extra" ] && [ "${#pid}" -le 10 ] && [ "$pid" -gt 1 ] && [ "$pid" -le 2147483647 ] && [ "${#start}" -le 20 ] || { echo unknown; return; }
     canonical=$(printf '%s %s\n' "$pid" "$start" | wc -c) || { echo unknown; return; }
-    [ "$bytes" -eq "$canonical" ] && [ "$(cat "$file")" = "$pid $start" ] || { echo unknown; return; }
+    [ "$bytes" -eq "$canonical" ] && [ "$(cat "$file" 2>/dev/null)" = "$pid $start" ] || { echo unknown; return; }
     if current=$(gf_proc_start "$pid"); then
         if [ "$current" = "$start" ]; then echo live; else echo stale; fi
     elif [ ! -d "/proc/$pid" ]; then echo stale
@@ -49,7 +49,13 @@ gf_lock_state() (
         [ "$entry" = "$dir/owner" ] || { echo unknown; return; }
     done
     state=$(gf_owner_state "$dir/owner") || { echo unknown; return; }
-    case "$state" in live|stale) echo "$state";; *) echo unknown;; esac
+    case "$state" in
+        live|stale) echo "$state";;
+        *)
+            # The owner can disappear during normal release. Only report
+            # absent if the directory itself is gone; never reclaim it.
+            if [ ! -e "$dir" ] && [ ! -L "$dir" ]; then echo absent; else echo unknown; fi;;
+    esac
 )
 gf_lock_release() {
     local dir="$1" identity
