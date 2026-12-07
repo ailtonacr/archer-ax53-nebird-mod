@@ -460,17 +460,30 @@ gf_l3_wan_dhcp_stop() {
 }
 
 gf_l3_wan_dhcp_start() {
-    local lib="${GF_LIB_ROOT:-/usr/lib/gateway-failover}" pid id
+    local lib="${GF_LIB_ROOT:-/usr/lib/gateway-failover}" pid id n=0
     mkdir -p "$GF_RUN/dhcp-events" || return 1
-    rm -f "$GF_RUN/dhcp-events"/ev-* 2>/dev/null || :
-    /sbin/udhcpc -p "$GF_RUN/udhcpc.pid" -s "$lib/wan-dhcp.script" \
-        -i "$GF_WAN" -t 10 -T 2 -A 5 -b >/dev/null 2>&1 || return 1
-    [ -f "$GF_RUN/udhcpc.pid" ] && [ ! -L "$GF_RUN/udhcpc.pid" ] || { gf_l3_wan_dhcp_stop; return 1; }
-    pid=$(cat "$GF_RUN/udhcpc.pid" 2>/dev/null) || { gf_l3_wan_dhcp_stop; return 1; }
-    if command -v gf_identity >/dev/null 2>&1 && id=$(gf_identity "$pid" 2>/dev/null); then
-        printf '%s\n' "$id" > "$GF_RUN/udhcpc.identity"
+    [ ! -e "$GF_RUN/udhcpc.pid" ] && [ ! -L "$GF_RUN/udhcpc.pid" ] &&
+        [ ! -e "$GF_RUN/udhcpc.identity" ] && [ ! -L "$GF_RUN/udhcpc.identity" ] || return 1
+    rm -f "$GF_RUN/dhcp-events"/ev-* || return 1
+    # Keep the actual client in foreground mode but start it asynchronously.
+    # BusyBox -b may acquire a lease before daemonizing and change its PID
+    # after the bound callback; a single PID for its lifetime avoids this.
+    /sbin/udhcpc -f -p "$GF_RUN/udhcpc.pid" -s "$lib/wan-dhcp.script" \
+        -i "$GF_WAN" -t 10 -T 2 -A 5 </dev/null >/dev/null 2>&1 &
+    pid=$!
+    id=$(gf_identity "$pid" 2>/dev/null) || return 1
+    if ! printf '%s\n' "$id" > "$GF_RUN/udhcpc.identity.tmp" ||
+        ! mv "$GF_RUN/udhcpc.identity.tmp" "$GF_RUN/udhcpc.identity"; then
+        gf_wan_client_stop "$pid" "$id" || :
+        return 1
     fi
-    gf_l3_wan_dhcp_pid >/dev/null || { gf_l3_wan_dhcp_stop; return 1; }
+    until [ "$(gf_l3_wan_dhcp_pid 2>/dev/null || :)" = "$pid" ]; do
+        if gf_wan_client_exited "$pid" "$id" || [ "$n" -ge 5 ]; then
+            gf_wan_client_stop "$pid" "$id" && gf_l3_wan_dhcp_stop || :
+            return 1
+        fi
+        n=$((n+1)); sleep 1
+    done
 }
 
 # Teardown all WAN-dependent kernel resources (address on eth1.4094, WAN routes
