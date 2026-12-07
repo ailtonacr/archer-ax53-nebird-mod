@@ -428,24 +428,28 @@ gf_wan_client_stop() {
 }
 
 gf_l3_wan_dhcp_stop() {
-    local pid id f
+    local pid id f name
     # Stop the recorded client first, then check for orphaned clients. Keep
     # ownership and queue records if any verified client cannot be stopped.
     if pid=$(gf_l3_wan_dhcp_pid 2>/dev/null); then
         id=$(gf_identity "$pid") || return 1
         gf_wan_client_stop "$pid" "$id" || return 1
     fi
-    for f in /proc/[0-9]*/cmdline; do
+    for f in /proc/[0-9]*/comm; do
         [ -r "$f" ] || continue
-        pid=${f#/proc/}; pid=${pid%/cmdline}
+        IFS= read -r name 2>/dev/null < "$f" || continue
+        [ "$name" = udhcpc ] || continue
+        pid=${f#/proc/}; pid=${pid%/comm}
         id=$(gf_identity "$pid" 2>/dev/null) || continue
         if gf_wan_client_matches "$pid" "$id"; then
             gf_wan_client_stop "$pid" "$id" || return 1
         fi
     done
-    for f in /proc/[0-9]*/cmdline; do
+    for f in /proc/[0-9]*/comm; do
         [ -r "$f" ] || continue
-        pid=${f#/proc/}; pid=${pid%/cmdline}
+        IFS= read -r name 2>/dev/null < "$f" || continue
+        [ "$name" = udhcpc ] || continue
+        pid=${f#/proc/}; pid=${pid%/comm}
         id=$(gf_identity "$pid" 2>/dev/null) || continue
         if gf_wan_client_matches "$pid" "$id"; then
             return 1
@@ -1136,6 +1140,13 @@ gf_l3_verify() {
     gf_dns_config_matches && gf_l3_dns_running
 }
 
+# A failed kernel read is unknown, never evidence of an empty interface.
+gf_wan_ipv4_empty() {
+    local addresses
+    addresses=$(gf_ip -4 addr show dev "$GF_WAN") || return 1
+    printf '%s\n' "$addresses" | awk '$1=="inet"{bad=1} END{exit bad}'
+}
+
 gf_l3_verify_lease_lost() {
     [ "$GF_WAN_MODE" = dhcp ] || return 1
     [ ! -e "$GF_RUN/wan.applied" ] && [ ! -e "$GF_RUN/wan.lease" ] && [ ! -e "$GF_RUN/wan.reconcile" ] || return 1
@@ -1144,7 +1155,7 @@ gf_l3_verify_lease_lost() {
     [ "$(gf_forwarding_get)" = 1 ] &&
     gf_firewall_verify &&
     gf_dns_config_matches && gf_l3_dns_running &&
-    printf '%s\n' "$(gf_ip -4 addr show dev "$GF_WAN" 2>/dev/null)" | awk '$1=="inet"{bad=1} END{exit bad}'
+    gf_wan_ipv4_empty
 }
 
 gf_l3_addresses_services_off() {
@@ -1153,7 +1164,7 @@ gf_l3_addresses_services_off() {
         if [ "$GF_WAN_MODE" = dhcp ]; then
             [ ! -e "$GF_RUN/wan.applied" ] && [ ! -e "$GF_RUN/wan.lease" ] &&
                 [ ! -e "$GF_RUN/wan.reconcile" ] && [ ! -e "$GF_RUN/udhcpc.pid" ] &&
-                printf '%s\n' "$(gf_ip -4 addr show dev "$GF_WAN" 2>/dev/null)" | awk '$1=="inet"{bad=1} END{exit bad}'
+                gf_wan_ipv4_empty
         else
             gf_no_addr "$GF_WAN" "$GF_WAN_IP/$GF_WAN_PREFIX"
         fi
