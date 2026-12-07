@@ -89,22 +89,31 @@ vlan|4|0|0
 vlan|5|0|0
 vlan|4094|0|0
 vlan|99|0|0
-port|0|1|0
-port|1|1|0
-port|2|1|0
-port|3|1|0
-port|4|1|0
-port|16|1|0
-port|17|1|0
+port|0|1|0|0
+port|1|1|0|0
+port|2|1|0|0
+port|3|1|0|0
+port|4|1|0|0
+port|16|1|0|0
+port|17|1|0|0
 ingress|1961|223
 LAYOUT
 gf_boot_layout 99 reset < "$tmp/reset"
 reject gf_boot_layout 99 baseline < "$tmp/reset"
 sed -e 's/vlan|2|0|0/vlan|2|65566|28/' -e 's/vlan|4094|0|0/vlan|4094|3|1/' \
-    -e 's/port|0|1|0/port|0|4094|0/' -e 's/port|1|1|0/port|1|2|0/' \
-    -e 's/port|2|1|0/port|2|2|0/' -e 's/port|3|1|0/port|3|2|0/' \
-    -e 's/port|4|1|0/port|4|2|0/' -e 's/port|16|1|0/port|16|1|1/' "$tmp/reset" > "$tmp/baseline"
+    -e 's/port|0|1|0|0/port|0|4094|0|0/' -e 's/port|1|1|0|0/port|1|2|0|0/' \
+    -e 's/port|2|1|0|0/port|2|2|0|0/' -e 's/port|3|1|0|0/port|3|2|0|0/' \
+    -e 's/port|4|1|0|0/port|4|2|0|0/' -e 's/port|16|1|0|0/port|16|1|0|1/' "$tmp/reset" > "$tmp/baseline"
 gf_boot_layout 99 baseline < "$tmp/baseline"
+# Regressions: real five-field PVID/priority/type grammar. Four-field
+# synthetic rows, nonzero priority and incorrect CPU type must fail closed.
+sed -E 's/^(port\|[0-9]+\|[0-9]+)\|0\|([012])$/\1|\2/' "$tmp/baseline" > "$tmp/old-format"
+reject gf_boot_layout 99 baseline < "$tmp/old-format"
+sed 's/port|16|1|0|1/port|16|1|1|1/' "$tmp/baseline" > "$tmp/wrong-priority"
+reject gf_boot_layout 99 baseline < "$tmp/wrong-priority"
+sed 's/port|16|1|0|1/port|16|1|0|0/' "$tmp/baseline" > "$tmp/wrong-type"
+reject gf_boot_layout 99 baseline < "$tmp/wrong-type"
+
 reject gf_boot_layout 99 reset < "$tmp/baseline"
 sed 's/vlan|99|0|0/vlan|99|3|1/' "$tmp/reset" > "$tmp/dirty"
 reject gf_boot_layout 99 reset < "$tmp/dirty"

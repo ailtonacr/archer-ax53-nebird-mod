@@ -14,15 +14,17 @@ gf_boot_layout() {
             nv++; next
         }
         $1=="port" {
-            if(NF!=4 || $2!~/^(0|1|2|3|4|16|17)$/ || $3!~/^[1-9][0-9]*$/ ||
-                $4!~/^[012]$/ || seen["p" $2]++) bad=1
+            # Native reader emits port|logical_port|pvid|priority|ptype.
+            # The measured AX53 reset and baseline both have priority zero.
+            if(NF!=5 || $2!~/^(0|1|2|3|4|16|17)$/ || $3!~/^[1-9][0-9]*$/ ||
+                $4!="0" || $5!~/^[012]$/ || seen["p" $2]++) bad=1
             pvid=1; ptype=0
             if(layout=="baseline") {
                 if($2==0) pvid=4094
                 else if($2>=1 && $2<=4) pvid=2
                 else if($2==16) ptype=1
             }
-            if($3!=pvid || $4!=ptype) bad=1
+            if($3!=pvid || $5!=ptype) bad=1
             np++; next
         }
         $1=="ingress" {
