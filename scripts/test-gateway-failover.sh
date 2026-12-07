@@ -258,6 +258,10 @@ rmdir "$GF_RUN_ROOT/ax53-network.lock"
 mkdir "$GF_RUN_ROOT/ax53-network.lock"
 printf '2147483647 1\n' > "$GF_RUN_ROOT/ax53-network.lock/owner"
 sh "$CLI" lock-status | grep -qx 'network=stale'
+if sh "$CLI" recover-normal --confirmed-local-lab; then
+    echo "FAIL recovered stale owner without checking children" >&2; exit 1
+fi
+[ -f "$GF_RUN_ROOT/ax53-network.lock/owner" ]
 if sh "$CLI" recover-locks; then exit 1; fi
 sh "$CLI" recover-locks --confirmed-quiescent
 [ ! -e "$GF_RUN_ROOT/ax53-network.lock" ]

@@ -118,9 +118,20 @@ gf_health_info_valid() {
 #   incompatible-config <state> <info>
 gf_health_classify_peer() {
     local state="$1" info="${2:--}" pool_tok start_ip end_ip
-    if [ "$info" != "-" ] && [ -n "${GF_POOL_START:-}" ] && [ -n "${GF_POOL_END:-}" ]; then
-        pool_tok=$(printf '%s\n' "$info" | awk -F',' '{for(i=1;i<=NF;i++)if($i~/^pool=/){sub(/^pool=/,"",$i);print $i;exit}}')
-        if [ -n "$pool_tok" ] && [ "$pool_tok" != none ]; then
+    if [ -n "${GF_POOL_START:-}" ] && [ -n "${GF_POOL_END:-}" ]; then
+        # Missing/ambiguous operational metadata is NOT an authentication
+        # error, but it cannot authorize a takeover or failback either.
+        pool_tok=$(printf '%s\n' "$info" | awk -F',' '
+            {for(i=1;i<=NF;i++)if($i~/^pool=/){n++;v=$i;sub(/^pool=/,"",v)}}
+            END{if(NR!=1 || n!=1 || v=="")exit 1;print v}') || pool_tok=""
+        if [ -z "$pool_tok" ] || [ "$pool_tok" = none ]; then
+            printf 'incompatible-config %s %s\n' "$state" "$info"
+            return 0
+        else
+            case "$pool_tok" in
+                *-*) ;;
+                *) printf 'incompatible-config %s %s\n' "$state" "$info"; return 0;;
+            esac
             start_ip=${pool_tok%-*}
             end_ip=${pool_tok#*-}
             if ! LC_ALL=C awk -v a1="$GF_POOL_START" -v b1="$GF_POOL_END" -v a2="$start_ip" -v b2="$end_ip" '
@@ -136,6 +147,13 @@ gf_health_classify_peer() {
                 return 0
             fi
         fi
+    fi
+    if [ "$state" = healthy ]; then
+        case ",$info," in
+            *,wan=none,*|*,wan=invalid,*|*,gw=none,*|*,gw=invalid,*)
+                printf 'unavailable %s %s\n' "$state" "$info"
+                return 0;;
+        esac
     fi
     case "$state" in
         healthy|ready) printf 'available %s %s\n' "$state" "$info" ;;

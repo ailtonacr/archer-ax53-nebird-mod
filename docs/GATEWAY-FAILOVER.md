@@ -790,6 +790,15 @@ após 403: uma falha de autenticação não é negociação de versão; atualiza
 servidor primeiro. O GF3 não deve aceitar resposta GF2 mesmo que o chamador
 possua um contexto legado.
 
+Se o peer GF3 autentica mas omite o pool operacional, declara `pool=none` ou
+envia pools duplicados/inválidos, o cliente conserva a autenticação e
+classifica a operação como `incompatible-config`, nunca como credencial ruim
+nem como prontidão autorizada. Um estado `healthy` com WAN/gateway operacional
+`none` ou `invalid` é autenticado mas classificado `unavailable`; a política
+do AX53 converte somente `healthy` operacionalmente inválido e
+`incompatible-config` em `not-ready`, preservando `upstream-down` para a
+janela de WAN trial, sem fingir falha de HMAC.
+
 O callback WAN DHCP agora exige que o pai real corresponda a PID e início
 do `udhcpc` registrado; `client_identity` ausente ou divergente é descartado
 na reconciliação. A identidade via ambiente não é confiável. Esses controles
@@ -797,3 +806,32 @@ reduzem replays de callbacks atrasados, mas não provam por si só a segurança
 de todas as gerações e falhas parciais. Não implantar esta revisão sem concluir
 os testes integrais e a revisão independente; a bancada continua bloqueada
 por B03/D01–D07.
+
+**Continuação após e9813a9:** `scripts/test-wan-dhcp-reconciliation.sh`
+exercita as funções reais de consumo, aplicação, verificação e compensação
+contra um adaptador privado de estado de kernel (sem CAP_NET_ADMIN, sem alterar
+interfaces do host). Cobre bound, renew, troca de IP/gateway, perda, reobtenção,
+callback antigo, entrada sem identidade e falha no meio do RPDB. O mesmo teste
+liga o script `wan-dhcp.script` real à fila e ao consumidor real, adaptando
+apenas PID/início do udhcpc e operações de kernel; origem de processo divergente
+não publica eventos. O flock da fila cobre agora tanto a atribuição da
+sequência quanto a publicação do evento, impedindo que N+1 seja consumido
+antes da publicação atrasada de N. O recibo
+`wan.applied` agora só é publicado depois da verificação do kernel; um
+`wan.reconcile` pendente impede que o mirror `wan.lease` seja aceito como
+autoridade. A escrita duplicada em `wan.lease` foi removida; o arquivo
+legado é apagado na próxima aplicação ou limpeza e nunca é usado para
+recuperar estado efetivamente aplicado. O CLI não recupera mais um lock
+órfão durante `recover-normal`:
+morte do pai não comprova encerramento de descendentes. `recover-locks`
+continua a exigir quiescência confirmada pelo operador e rejeita locks vivos
+ou desconhecidos. PID morto não prova ausência de filhos; verificar também
+descendentes e escritores ativos antes de recuperar manualmente. Nenhum teste
+deste adaptador substitui udhcpc/OpenWrt real,
+processos ARMv7 ou homologação física.
+
+**Gate:** a decisão aprovada de 06/12/2026 em
+`docs/CHECKLIST-REORG-PROPOSAL.md` separa candidato, instalação e produção;
+`AGENTS.md` foi alinhado ao `check-build-gate.py`. O candidato desarmado só
+exige software, integração e insumos congelados; instalar exige B03, C01/C02,
+recovery independente e autorização específica; produzir exige A–D.

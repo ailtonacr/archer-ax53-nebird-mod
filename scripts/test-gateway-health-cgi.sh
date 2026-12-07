@@ -97,6 +97,9 @@ for STATE in healthy ready upstream-down not-ready; do
     serve_gf3 > "$fixture/response"
     line=$(body "$fixture/response")
     [ "$(gf_health_reply "$line" "$nonce" "$fixture/key" "$peer_id")" = "$STATE" ]
+    if [ "$STATE" = upstream-down ]; then
+        [ "$(gf_health_reply_ex "$line" "$nonce" "$fixture/key" "$peer_id" "" 1)" = "unavailable upstream-down wan=100.64.12.9/22,gw=100.64.12.1,pool=172.24.0.100-172.24.0.249" ]
+    fi
     ref=$(python3 - "$nonce" "$peer_id" "$STATE" "wan=100.64.12.9/22,gw=100.64.12.1,pool=172.24.0.100-172.24.0.249" <<'PY'
 import hashlib, hmac, sys
 print(hmac.new(bytes(range(32)), ("GF3 response "+" ".join(sys.argv[1:])).encode(), hashlib.sha256).hexdigest())
@@ -132,7 +135,9 @@ for OWRT_INFO in \
     export OWRT_INFO
     serve_gf3 > "$fixture/response"
     line=$(body "$fixture/response")
-    [ "$(gf_health_reply_ex "$line" "$nonce" "$fixture/key" "$peer_id" "" 1)" = "available healthy $OWRT_INFO" ]
+    class=available
+    case "$OWRT_INFO" in wan=none,*) class=unavailable;; esac
+    [ "$(gf_health_reply_ex "$line" "$nonce" "$fixture/key" "$peer_id" "" 1)" = "$class healthy $OWRT_INFO" ]
 done
 
 # Incompatible DHCP pool overlap is classified cleanly as incompatible-config, NOT an authentication failure!
@@ -141,6 +146,16 @@ export OWRT_INFO
 serve_gf3 > "$fixture/response"
 line=$(body "$fixture/response")
 [ "$(gf_health_reply_ex "$line" "$nonce" "$fixture/key" "$peer_id" "" 1)" = "incompatible-config healthy $OWRT_INFO" ]
+for OWRT_INFO in \
+    "-" \
+    "wan=none,gw=none,pool=none" \
+    "wan=none,gw=none,pool=172.24.0.100-172.24.0.249,pool=172.24.0.80-172.24.0.200" \
+    "wan=none,gw=none,pool=172.24.0.100"; do
+    export OWRT_INFO
+    serve_gf3 > "$fixture/response"
+    line=$(body "$fixture/response")
+    [ "$(gf_health_reply_ex "$line" "$nonce" "$fixture/key" "$peer_id" "" 1)" = "incompatible-config healthy $OWRT_INFO" ]
+done
 unset OWRT_INFO
 
 # Explicit classification of invalid credentials (RC=10) vs invalid/replayed messages (RC=11)

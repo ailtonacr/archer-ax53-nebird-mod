@@ -1,0 +1,196 @@
+#!/bin/bash
+# Run the actual lease reconciler against a private kernel-state adapter.
+# No interfaces, routing tables or daemons on the host are modified.
+set -euo pipefail
+root=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
+. "$root/mods/020-managed-switch-files/usr/lib/gateway-failover/platform-l3.sh"
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+GF_RUN="$tmp/run"
+GF_CONTROL_IP=192.168.250.1
+mkdir -p "$GF_RUN/dhcp-events"
+cat > "$tmp/profile" <<'EOF'
+wan_ip=dhcp
+wan_prefix=dhcp
+upstream_gateway=dhcp
+primary_wan_observed=none
+primary_dhcp_start=172.24.0.100
+primary_dhcp_end=172.24.0.249
+dhcp_start=172.24.0.60
+dhcp_end=172.24.0.89
+dns1=1.1.1.1
+dns2=8.8.8.8
+legacy_dns_alias=none
+EOF
+gf_l3_load "$tmp/profile"
+printf '0: from all lookup local\n32766: from all lookup main\n32767: from all lookup default\n' > "$tmp/rules"
+: > "$tmp/routes"; : > "$tmp/wan"
+gf_l3_wan_dhcp_identity() { printf '111 222\n'; }
+gf_l3_dns_running() { return 1; }
+gf_ip() {
+    local action="$*" entry file priority
+    case "$action" in
+        '-4 rule show') cat "$tmp/rules";;
+        '-4 route show table 203') cat "$tmp/routes";;
+        '-4 addr show dev eth1.4094') cat "$tmp/wan";;
+        '-4 rule add priority '*)
+            [ "${FAIL_RULE:-0}" = 0 ] || return 1
+            priority=$5
+            printf '%s: from %s lookup 203\n' "$priority" "$7" >> "$tmp/rules";;
+        '-4 rule del priority '*)
+            priority=$5
+            awk -v p="$priority:" '$1!=p' "$tmp/rules" > "$tmp/next"
+            mv "$tmp/next" "$tmp/rules";;
+        '-4 route add '*)
+            shift 3
+            entry="$*"; entry=${entry% table 203}
+            printf '%s\n' "$entry" >> "$tmp/routes";;
+        '-4 route del '*)
+            shift 3
+            entry="$*"; entry=${entry% table 203}
+            grep -Fxv "$entry" "$tmp/routes" > "$tmp/next" || :
+            mv "$tmp/next" "$tmp/routes";;
+        '-4 addr add '*)
+            printf 'inet %s scope global eth1.4094\n' "$4" >> "$tmp/wan";;
+        'addr del '*)
+            grep -Fv "inet $3 " "$tmp/wan" > "$tmp/next" || :
+            mv "$tmp/next" "$tmp/wan";;
+        *) printf 'unexpected ip operation: %s\n' "$action" >&2; return 1;;
+    esac
+}
+publish() {
+    local seq="$1" event="$2" identity="$3" ip="${4:-}" gw="${5:-}"
+    cat > "$GF_RUN/dhcp-events/ev-$seq" <<EOF
+seq=$seq
+event=$event
+client_identity=$identity
+interface=eth1.4094
+ip=$ip
+subnet=255.255.255.0
+router=$gw
+dns=1.1.1.1
+lease=3600
+timestamp=1
+EOF
+}
+assert_ip() {
+    [ "$GF_WAN_IP" = "$1" ] && [ "$(wc -l < "$tmp/wan")" -eq 1 ]
+    grep -Fq "inet $1/24 " "$tmp/wan"
+    grep -Fxq "10304: from $1/32 lookup 203" "$tmp/rules"
+    [ ! -e "$GF_RUN/wan.lease" ]
+    [ ! -e "$GF_RUN/wan.reconcile" ]
+}
+# Same process and generation: bound, renewal, changed IP and gateway.
+publish 00000001 bound '111 222' 192.168.0.32 192.168.0.1
+gf_wan_process_events
+assert_ip 192.168.0.32
+publish 00000002 renew '111 222' 192.168.0.32 192.168.0.1
+gf_wan_process_events
+assert_ip 192.168.0.32
+publish 00000003 renew '111 222' 192.168.0.77 192.168.0.2
+gf_wan_process_events
+assert_ip 192.168.0.77
+grep -Fxq 'default via 192.168.0.2 dev eth1.4094' "$tmp/routes"
+# A late callback, or a record with no provenance, must not mutate the kernel.
+publish 00000004 deconfig '111 111'
+publish 00000005 deconfig ''
+publish 00000010 deconfig '111 222'
+printf 'event=bound\n' >> "$GF_RUN/dhcp-events/ev-00000010"
+publish 00000011 deconfig '111 222'
+sed -i 's/^seq=00000011$/seq=00000001/' "$GF_RUN/dhcp-events/ev-00000011"
+if gf_wan_process_events; then echo 'malformed event accepted' >&2; exit 1; fi
+assert_ip 192.168.0.77
+publish 00000006 leasefail '111 222'
+gf_wan_process_events
+[ ! -s "$tmp/wan" ] && [ "$(cat "$tmp/routes")" = '172.24.0.0/24 dev br-lan scope link' ]
+[ ! -e "$GF_RUN/wan.applied" ] && [ ! -e "$GF_RUN/wan.lease" ]
+publish 00000007 bound '111 222' 192.168.0.88 192.168.0.1
+gf_wan_process_events
+assert_ip 192.168.0.88
+publish 00000012 nak '111 222'
+gf_wan_process_events
+[ ! -s "$tmp/wan" ] && [ ! -e "$GF_RUN/wan.applied" ]
+publish 00000013 bound '111 222' 192.168.0.88 192.168.0.1
+gf_wan_process_events
+assert_ip 192.168.0.88
+# On a mid-apply failure compensation must remove partial kernel state.
+publish 00000014 renew '111 222' 192.168.0.89 192.168.0.1
+FAIL_RULE=1
+export FAIL_RULE
+if gf_wan_process_events; then echo 'partial apply accepted' >&2; exit 1; fi
+unset FAIL_RULE
+[ ! -s "$tmp/wan" ] && [ "$(cat "$tmp/routes")" = '172.24.0.0/24 dev br-lan scope link' ]
+[ ! -e "$GF_RUN/wan.applied" ]
+# A torn receipt cannot fall back to an old mirror.
+printf 'interrupted\n' > "$GF_RUN/wan.reconcile"
+gf_wan_record_write "$GF_RUN/wan.lease" 192.168.0.88 24 192.168.0.1
+if gf_wan_applied_load; then echo 'stale mirror accepted' >&2; exit 1; fi
+rm -f "$GF_RUN/wan.reconcile" "$GF_RUN/wan.lease"
+publish 00000016 bound '111 222' 192.168.0.90 192.168.0.1
+gf_wan_process_events
+assert_ip 192.168.0.90
+# Exercise the actual udhcpc publisher and actual consumer together. Only
+# process identity and kernel I/O are adapted; the publisher's validation,
+# sequencing, serialization and event format are unmodified.
+stage="$tmp/stage"
+mkdir -p "$stage" "$tmp/data/gateway-failover" "$tmp/runroot"
+cp "$root/mods/020-managed-switch-files/usr/lib/gateway-failover/wan-dhcp.script" "$stage/"
+: > "$tmp/data/gateway-failover/platform.conf"
+printf '1.00 2.00\n' > "$tmp/uptime"
+cat > "$stage/process-lock.sh" <<'EOF'
+gf_proc_parent() { printf '111\n'; }
+gf_identity() { [ "$1" = 111 ] && printf '111 222\n'; }
+EOF
+cat > "$stage/control-profile.sh" <<'EOF'
+gf_control_load() { GF_CONTROL_IP=192.168.250.1; }
+EOF
+cat > "$stage/platform-l3.sh" <<'EOF'
+gf_l3_load() { GF_WAN_MODE=dhcp GF_WAN=eth1.4094; }
+gf_l3_wan_dhcp_identity() { printf '111 222\n'; }
+EOF
+GF_LIB_ROOT="$stage" GF_DATA_ROOT="$tmp/data" GF_RUN_ROOT="$tmp/runroot" \
+    GF_CLOCK_FILE="$tmp/uptime" GF_CLI_PATH="$tmp/no-cli" interface=eth1.4094 \
+    ip=192.168.0.91 subnet=255.255.255.0 router=192.168.0.1 dns='1.1.1.1 8.8.8.8' lease=3600 \
+    sh "$stage/wan-dhcp.script" renew
+GF_RUN="$tmp/runroot/ax53-fallback"
+gf_wan_process_events
+assert_ip 192.168.0.91
+cp "$GF_RUN/dhcp-events/.seq" "$tmp/seq.good"
+printf 'bad\n' > "$GF_RUN/dhcp-events/.seq"
+if GF_LIB_ROOT="$stage" GF_DATA_ROOT="$tmp/data" GF_RUN_ROOT="$tmp/runroot" \
+    GF_CLOCK_FILE="$tmp/uptime" GF_CLI_PATH="$tmp/no-cli" interface=eth1.4094 \
+    sh "$stage/wan-dhcp.script" deconfig; then
+    echo 'invalid generation counter accepted' >&2; exit 1
+fi
+[ -z "$(find "$GF_RUN/dhcp-events" -name 'ev-*' -print)" ]
+rm "$GF_RUN/dhcp-events/.seq"
+ln -s "$tmp/seq.good" "$GF_RUN/dhcp-events/.seq"
+if GF_LIB_ROOT="$stage" GF_DATA_ROOT="$tmp/data" GF_RUN_ROOT="$tmp/runroot" \
+    GF_CLOCK_FILE="$tmp/uptime" GF_CLI_PATH="$tmp/no-cli" interface=eth1.4094 \
+    sh "$stage/wan-dhcp.script" deconfig; then
+    echo 'symlink generation counter accepted' >&2; exit 1
+fi
+rm "$GF_RUN/dhcp-events/.seq"
+mv "$tmp/seq.good" "$GF_RUN/dhcp-events/.seq"
+for n in 1 2; do
+    GF_LIB_ROOT="$stage" GF_DATA_ROOT="$tmp/data" GF_RUN_ROOT="$tmp/runroot" \
+        GF_CLOCK_FILE="$tmp/uptime" GF_CLI_PATH="$tmp/no-cli" interface=eth1.4094 \
+        ip=192.168.0.91 subnet=255.255.255.0 router=192.168.0.1 lease=3600 \
+        sh "$stage/wan-dhcp.script" renew &
+done
+wait
+[ -f "$GF_RUN/dhcp-events/ev-00000002" ]
+[ -f "$GF_RUN/dhcp-events/ev-00000003" ]
+gf_wan_process_events
+assert_ip 192.168.0.91
+cat > "$stage/process-lock.sh" <<'EOF'
+gf_proc_parent() { printf '999\n'; }
+gf_identity() { [ "$1" = 999 ] && printf '999 222\n'; }
+EOF
+GF_LIB_ROOT="$stage" GF_DATA_ROOT="$tmp/data" GF_RUN_ROOT="$tmp/runroot" \
+    GF_CLOCK_FILE="$tmp/uptime" GF_CLI_PATH="$tmp/no-cli" interface=eth1.4094 \
+    sh "$stage/wan-dhcp.script" deconfig
+[ -z "$(find "$GF_RUN/dhcp-events" -name 'ev-*' -print)" ]
+assert_ip 192.168.0.91
+echo 'OK: staged udhcpc publisher to real reconciler event integration'
+echo 'OK: real lease reconciler with private kernel adapter: renew, address change, loss, delayed callback, partial failure and reacquire'

@@ -93,18 +93,9 @@ acquire() {
             rc=0
             gf_lock_acquire "$LOCK" "$MAINTENANCE" || rc=$?
             [ "$rc" -eq 0 ] && break
-            # Explicit local operator recovery (recover-normal --confirmed-local-lab)
-            # may safely reclaim a provably STALE lock (dead PID) so an unexpected
-            # process kill or power glitch never forces manual lock surgery first.
-            if [ "${requested_command:-}" = recover-normal ] &&
-                [ "${requested_argument:-}" = --confirmed-local-lab ] &&
-                [ ! -e "$MAINTENANCE" ] && [ ! -L "$MAINTENANCE" ] &&
-                [ "$(gf_lock_state "$LOCK")" = stale ]; then
-                case "$(gf_owner_state "$ARM")" in
-                    absent) gf_lock_recover_stale "$LOCK" && continue ;;
-                    stale) rm -f "$ARM" 2>/dev/null || :; gf_lock_recover_stale "$LOCK" && continue ;;
-                esac
-            fi
+            # A dead owner may leave live network-mutating descendants behind.
+            # Only the separately guarded, operator-confirmed recover-locks
+            # path may remove a stale lock after independent quiescence checks.
             if [ -n "$admin_wait" ] && [ "$rc" -eq 75 ] && [ "$attempts" -lt 45 ] &&
                 [ ! -e "$MAINTENANCE" ] && [ ! -L "$MAINTENANCE" ]; then
                 case "$(gf_lock_state "$LOCK")" in

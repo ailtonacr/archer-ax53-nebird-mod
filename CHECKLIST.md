@@ -13,11 +13,29 @@ offline (`ax53-recovery-toolchain:562548a`, `--network none`), com o
 **`make test-md5-fix test` passou RC0** após corrigir uma expectativa de DNS
 de teste obsoleta (`server=1.1.1.1` versus `server=1.1.1.1@eth1.4094`),
 status sob contenção e regressões GF3/GF2. Log:
-`/tmp/opencode/ax53-suite-fullroot.log`. O status Concluído de B01/B02/B05/
-B06/C01/C02 nas tabelas abaixo é **histórico do Build13**, não aceite da
-revisão atual: para Build14 B01/B02/B05 são Parcial, B06/C01/C02 Pendente.
-Não converter mock em qualificação ARM nem gerar firmware enquanto os gates
-A/B exigidos em AGENTS.md permanecerem abertos.
+`/tmp/opencode/ax53-suite-fullroot.log`. B01/B02 foram reabertos na tabela
+para a revisão atual; B05/B06/C01/C02 ainda exibem evidências **históricas
+do Build13**, não aceite do Build14. Não converter mock em qualificação ARM
+nem gerar firmware enquanto B01/B02 de software estiverem Parciais. A decisão
+de fases aprovada permite A07/A10–A13/A15/A17/B03/B04 físicos permanecerem
+abertos para um candidato desarmado, preservando integralmente instalação e
+produção bloqueadas.
+
+**Revisão dos gates diferidos para o candidato Build14 (sem promover status):**
+A07 (mapa Linux e tráfego), A10 (readback autoritativo e VIDs omitidos),
+A11 (isolamento/setter/rollback físico) e B04 (bancada) dependem de medição
+física; seus parsers e fluxos offline permanecem testados, não homologados.
+A12 tem correções offline de escritor DHCP, origem de eventos e lock órfão;
+exclusão de escritores binários/filhos e estado ASIC físico permanecem abertos.
+A13 exige ABI ARMv7/BusyBox 1.19.4 do código novo, não só o GF2 anterior.
+A15 requer GF3 com o OpenWrt físico e timeout ARM; a troca GF3 cliente/handler
+staged, GF2 antigo→handler novo e HMAC estão cobertos offline. A17 conserva
+configuração UCI/serviço/FIB/NAT reais pendentes, sem alteração ativa. B03
+exige recovery externo independente antes de instalar, não antes de compilar;
+B04 depende do laboratório. Aprovado em 06/12: gerar candidato desarmado
+após B01/B02/B05 e congelamento de insumos; `--phase install` e `--phase
+production` conservam os critérios físicos integrais. Sem inferir aprovação
+on-target dos testes de adaptador privado.
 
 ## Regras obrigatórias
 
@@ -72,8 +90,8 @@ Os critérios A/B preservados permanecem no tracker, com fase definida pela deci
 
 | ID | Status | Trabalho | Evidência atual / critério para concluir |
 | --- | --- | --- | --- |
-| B01 | Concluído | Cobertura de testes | **Build13 (software validado):** suíte integral `make test-md5-fix test` em Docker isolado (`ax53-recovery-toolchain:562548a`, `--network=none`) RC=0 (55s); regressões cobrem WAN dinâmica DHCP (`wan_ip=dhcp`/`wan_prefix=dhcp`/`upstream_gateway=dhcp`), invariância do contexto GF2 (`gf_network_context`) após mudança de IP do lease, rejeição de leases sobrepostos (LAN/controle/loopback), `wan-dhcp.script`, além das regressões de `recover-normal`, dispatcher real (`71fe76e`), status sob contenção (`8fee01b`), prioridade administrativa (`de16448`), 3-UUID e guardas WAN DHCP stock. Testes sintéticos não substituem bancada física (`B03`/`D01–D07`). |
-| B02 | Concluído | Revisão técnica ponta a ponta | **Build13 (simplificação e revisão ponta a ponta concluídas):** integradas integralmente as 10 correções `71fe76e..704f7fe` (`dispatch_step` retornos locais, status imediato sob contenção, `recover-normal --confirmed-local-lab`, race de owner, prioridade administrativa exclusiva); adicionada WAN dinâmica via DHCP upstream nativo (`wan-dhcp.script` + `/var/run/ax53-fallback/wan.lease` separado do perfil durável e do contexto GF2, preservando suporte estático e `native_off` permitindo apenas o `udhcpc` próprio); eliminadas 12+ leituras SHA256 repetidas de `qca-ssdk.ko` via cache volátil por `boot_id` (`ax53-abi.verified`), 4 varreduras ASIC redundantes em `vid1_write`/`boot-control` (~25s economizados) e contenção de `wan-led-refresh supervised` sob lock ativo; removida dependência `pipefail` em `gf_network_context`. **Aceite pré-build:** software revisado offline; homologação física segue em `B03`/`D01–D07`. |
+| B01 | Parcial | Cobertura de testes | Build13: suíte offline RC0, evidência histórica. Candidato Build14: teste integrado do reconciliador real com adaptador de kernel privado cobre bound, renew, novo IP/gateway, leasefail, callback de outra geração/sem identidade, falha parcial e reacquire; `make test-md5-fix test` deve passar novamente após as alterações mais recentes. Testes de callback udhcpc ARM e bancada não foram executados; não inferir aceitação física de mocks. |
+| B02 | Parcial | Revisão técnica ponta a ponta | Build13: revisão concluída historicamente. Candidato Build14: encontrada publicação de `wan.applied` antes de verificar rotas e fallback de leitura por `wan.lease` após publicação interrompida; agora verificação da candidata precede publicação e reconciliação em andamento não aceita recibo/mirror. Removida recuperação implícita de lock com dono morto (filhos podem continuar vivos); `recover-locks --confirmed-quiescent` permanece explícito. Revisão independente integral da versão final e evidência ARM ainda pendentes; não reutilizar aceite Build13. |
 | B03 | Pendente | Plano e acesso de recovery independente | SSH Ubuntu e AX53 recuperados via host-ssh dependem do Proxmox/VM100; não constituem recovery independente. Recovery Kit montado em `~/projects/router_turbo/ax53-recovery-kit/` (`stock.bin`, `ax53_recovery.pub`, backup protegido `ax53-build2-config-backup.tar.gz` SHA256 `74262387e573d2fb9c9ca5850d4f4079d087e55e0c67a8b4a5abe33cfe91ecb7`, `RECOVERY-README.txt` e `SHA256SUMS` verificados), além do roteiro em `docs/BENCH-QUALIFICATION-RUNBOOK.md` (Bloco 1). Faltam: copiar o `.bin` do Build 2 para a estação externa e validar acesso/TFTP físico em LAN2–4 sem Proxmox. |
 | B04 | Pendente | Validar bancada física | Sequência agrupada de bancada de homologação (A07, A10–A15, A17 sem tocar trunk ativo sem B03) documentada em `docs/BENCH-QUALIFICATION-RUNBOOK.md` (Bloco 2); execução física pendente. Reorganização aprovada e aplicada: runtime integrado em D01–D06; provas pré-build independentes continuam obrigatórias. |
 | B05 | Concluído | Documentação e rastreabilidade final | Build9: documentação do incidente, mitigação e contrato de reconciliação registrados no tracker e GATEWAY-FAILOVER.md; Obsidian permanece canônico. **Histórico anterior:** Checklist, `docs/FAILOVER-HANDOFF.md`, `docs/GATEWAY-FAILOVER.md`, `docs/BENCH-QUALIFICATION-RUNBOOK.md`, `docs/CHECKLIST-REORG-PROPOSAL.md` e AI Memory atualizados com kits offline (`ax53-recovery-kit`, `ax53-vlan99-staging-kit` + `OPENWRT-PROXMOX-APPLY.txt`), evidência SSH Build 2 (`ax53-live-ssh-audit.vq73PS`), qualificação ARMv7 real GF2/runtime (`ax53-live-arm-gf2.VFmJnl`), fix OpenWrt BusyBox `ip` (`f2454e4`) e `make test` RC0. Obsidian sincronizado anteriormente pelo operador; nota de atualização registrada no AI Memory. Aceite de documentação para geração: decisão de fases, evidências e restrições registradas neste tracker e runbooks; documentação de homologação e autorização permanece obrigatória em D07. |

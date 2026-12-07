@@ -312,15 +312,17 @@ gf_wan_record_read() {
 #   wan.received — latest valid lease received from DHCP server
 #   wan.reconcile — pending reconciliation state during/after apply
 #   wan.applied — configuration effectively applied and verified in kernel
-#   wan.lease — symlink-free mirror of wan.applied for diagnostic/backward readers
+#   wan.lease — legacy Build13 mirror, removed during cleanup; never authoritative
 gf_wan_received_save() { gf_wan_record_write "$GF_RUN/wan.received" "$@"; }
 gf_wan_received_load() { gf_wan_record_read "$GF_RUN/wan.received"; }
 gf_wan_applied_save() {
     gf_wan_record_write "$GF_RUN/wan.applied" "$@" &&
-        gf_wan_record_write "$GF_RUN/wan.lease" "$@"
+        rm -f "$GF_RUN/wan.lease"
 }
 gf_wan_applied_load() {
-    gf_wan_record_read "$GF_RUN/wan.applied" 2>/dev/null || gf_wan_record_read "$GF_RUN/wan.lease"
+    # A stale mirror must not become authority after a torn publication.
+    [ ! -e "$GF_RUN/wan.reconcile" ] && [ ! -L "$GF_RUN/wan.reconcile" ] || return 1
+    gf_wan_record_read "$GF_RUN/wan.applied"
 }
 
 # Backwards-compatible aliases used by existing callers/tests:
@@ -352,10 +354,12 @@ gf_l3_wan_dhcp_pid() {
     pid=$(cat "$GF_RUN/udhcpc.pid" 2>/dev/null) || return 1
     case "$pid" in ''|0*|*[!0-9]*) return 1;; esac
     [ "$pid" -gt 1 ] && [ -r "/proc/$pid/cmdline" ] || return 1
-    tr '\000' '\n' < "/proc/$pid/cmdline" | awk -v s="wan-dhcp.script" '
-        $0=="udhcpc" || $0=="/sbin/udhcpc" {u=1}
-        index($0, s)>0 {cb=1}
-        END {exit !(u && cb)}' || return 1
+    tr '\000' '\n' < "/proc/$pid/cmdline" | awk -v s="${GF_LIB_ROOT:-/usr/lib/gateway-failover}/wan-dhcp.script" -v wan="$GF_WAN" '
+        NR==1 && ($0=="udhcpc" || $0=="/sbin/udhcpc") {u=1}
+        previous=="-s" && $0==s {cb=1}
+        previous=="-i" && $0==wan {iface=1}
+        {previous=$0}
+        END {exit !(u && cb && iface)}' || return 1
     if [ -f "$GF_RUN/udhcpc.identity" ] && [ ! -L "$GF_RUN/udhcpc.identity" ]; then
         recorded=$(cat "$GF_RUN/udhcpc.identity" 2>/dev/null) || return 1
         if command -v gf_identity >/dev/null 2>&1; then
@@ -381,25 +385,33 @@ gf_l3_wan_dhcp_identity() {
 # Terminate controller-owned udhcpc AND sweep any orphan udhcpc running with
 # wan-dhcp.script so no orphan DHCP client can survive across transitions.
 gf_l3_wan_dhcp_stop() {
-    local pid n=0 f cpid
+    local pid id n=0 f cpid before
     if pid=$(gf_l3_wan_dhcp_pid 2>/dev/null); then
-        kill "$pid" 2>/dev/null || :
-        while [ -d "/proc/$pid" ] && [ "$n" -lt 5 ]; do
-            n=$((n + 1)); sleep 1
-        done
-        [ ! -d "/proc/$pid" ] || kill -9 "$pid" 2>/dev/null || :
+        id=$(gf_identity "$pid" 2>/dev/null || :)
+        if [ -n "$id" ] && [ "$(gf_l3_wan_dhcp_pid 2>/dev/null || :)" = "$pid" ] &&
+            [ "$(gf_identity "$pid" 2>/dev/null || :)" = "$id" ]; then
+            kill "$pid" 2>/dev/null || :
+            while [ -d "/proc/$pid" ] && [ "$(gf_identity "$pid" 2>/dev/null || :)" = "$id" ] && [ "$n" -lt 5 ]; do
+                n=$((n + 1)); sleep 1
+            done
+            [ "$(gf_identity "$pid" 2>/dev/null || :)" != "$id" ] || kill -9 "$pid" 2>/dev/null || :
+        fi
     fi
     for f in /proc/[0-9]*/cmdline; do
         [ -r "$f" ] || continue
         cpid=${f#/proc/}; cpid=${cpid%/cmdline}
         [ "$cpid" -gt 1 ] 2>/dev/null || continue
-        if tr '\000' '\n' < "$f" 2>/dev/null | awk -v s="wan-dhcp.script" '
-            $0=="udhcpc" || $0=="/sbin/udhcpc" {u=1}
-            index($0, s)>0 {cb=1}
-            END {exit !(u && cb)}'; then
+        if tr '\000' '\n' < "$f" 2>/dev/null | awk -v s="${GF_LIB_ROOT:-/usr/lib/gateway-failover}/wan-dhcp.script" -v wan="$GF_WAN" '
+            NR==1 && ($0=="udhcpc" || $0=="/sbin/udhcpc") {u=1}
+            previous=="-s" && $0==s {cb=1}
+            previous=="-i" && $0==wan {iface=1}
+            {previous=$0}
+            END {exit !(u && cb && iface)}'; then
+            before=$(gf_identity "$cpid" 2>/dev/null || :)
+            [ -n "$before" ] || continue
             kill "$cpid" 2>/dev/null || :
             sleep 1
-            [ ! -d "/proc/$cpid" ] || kill -9 "$cpid" 2>/dev/null || :
+            [ "$(gf_identity "$cpid" 2>/dev/null || :)" != "$before" ] || kill -9 "$cpid" 2>/dev/null || :
         fi
     done
     rm -f "$GF_RUN/udhcpc.pid" "$GF_RUN/udhcpc.identity"
@@ -500,17 +512,23 @@ gf_wan_lease_apply() {
         fi
     fi
 
-    # 3. Publish wan.applied ONLY AFTER all kernel mutations succeeded!
-    if ! gf_wan_applied_save "$new_ip" "$new_prefix" "$new_gw" "$new_dns" || ! gf_wan_applied_load; then
-        gf_wan_deconfig_apply >/dev/null 2>&1 || :
-        return 1
-    fi
-
     if [ "$want_routing" = 1 ]; then
-        if ! gf_routing_verify; then
+        # Verify the candidate against the kernel without reading a previous
+        # applied record while reconciliation is in progress.
+        GF_WAN_IP=$new_ip GF_WAN_PREFIX=$new_prefix GF_WAN_NET=$new_net GF_UPSTREAM=$new_gw
+        if ! gf_routing_verify current; then
             gf_wan_deconfig_apply >/dev/null 2>&1 || :
             return 1
         fi
+    fi
+
+    # Publish only after verification, never while the kernel is partial.
+    if ! gf_wan_applied_save "$new_ip" "$new_prefix" "$new_gw" "$new_dns" ||
+        ! gf_wan_record_read "$GF_RUN/wan.applied"; then
+        gf_wan_deconfig_apply >/dev/null 2>&1 || :
+        return 1
+    fi
+    if [ "$want_routing" = 1 ]; then
         # Refresh dnsmasq upstream sockets if running so locally originated DNS
         # selects the current WAN source IP and table 203 route cleanly.
         if gf_l3_dns_running 2>/dev/null; then
@@ -526,6 +544,26 @@ gf_wan_lease_apply() {
 # context_mode:
 #   claim    — called during takeover/restore claim-gateway (before start-routing)
 #   runtime  — called during active stable:FAILOVER
+gf_wan_event_valid() {
+    local file="$1" name="${1##*/}" bytes
+    [ "${#name}" -eq 11 ] && [ "${name#ev-}" != "$name" ] || return 1
+    case "${name#ev-}" in *[!0-9]*|'') return 1;; esac
+    bytes=$(wc -c < "$file") || return 1
+    [ "$bytes" -gt 0 ] && [ "$bytes" -le 512 ] || return 1
+    LC_ALL=C awk -F= -v seq="${name#ev-}" -v wan="$GF_WAN" '
+        NR==1 {keys[1]="seq";keys[2]="event";keys[3]="client_identity";
+               keys[4]="interface";keys[5]="ip";keys[6]="subnet";
+               keys[7]="router";keys[8]="dns";keys[9]="lease";keys[10]="timestamp"}
+        {if (NF!=2 || $1!=keys[NR]) bad=1; v[$1]=$2}
+        END {
+            if(NR!=10 || bad || ("x" v["seq"])!=("x" seq) ||
+               v["client_identity"]!~/^[1-9][0-9]* [1-9][0-9]*$/ ||
+               v["interface"]!=wan ||
+               v["event"]!~/^(bound|renew|deconfig|leasefail|nak)$/ ||
+               v["timestamp"]!~/^[0-9]+$/ ||
+               (v["lease"]!="" && v["lease"]!~/^[0-9]+$/)) exit 1
+        }' "$file"
+}
 gf_wan_process_events() {
     local context_mode="${1:-runtime}" qdir="$GF_RUN/dhcp-events" active_id evf
     local ev="" cid="" iface="" eip="" esub="" egw="" edns="" pre="" rc=0 last_rc=0
@@ -535,6 +573,11 @@ gf_wan_process_events() {
 
     for evf in "$qdir"/ev-*; do
         [ -f "$evf" ] && [ ! -L "$evf" ] || continue
+        if ! gf_wan_event_valid "$evf"; then
+            rm -f "$evf"
+            last_rc=1
+            continue
+        fi
         # If DHCP client was stopped or we are no longer in claim/FAILOVER, discard stale events.
         if [ -z "$active_id" ]; then
             rm -f "$evf"
@@ -1000,7 +1043,7 @@ gf_policy_precedence() {
 
 gf_routing_verify() {
     local rules routes
-    gf_l3_wan_active_load || return 1
+    [ "${1:-}" = current ] || gf_l3_wan_active_load || return 1
     rules=$(gf_rules_read) || return 1
     routes=$(gf_table_read) || return 1
     gf_policy_precedence "$rules" &&

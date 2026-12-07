@@ -47,20 +47,9 @@ mkdir -p "$QDIR" || exit 1
 
 seq_file="$QDIR/.seq"
 seq_lock="$QDIR/.seq.lock"
-: > "$seq_lock"
-seq_num=$(
-    exec 8<>"$seq_lock"
-    flock -x 8 || exit 1
-    cur=0
-    if [ -f "$seq_file" ] && [ ! -L "$seq_file" ]; then
-        cur=$(cat "$seq_file" 2>/dev/null || echo 0)
-        case "$cur" in ''|0*|*[!0-9]*) exit 1 ;; esac
-    fi
-    [ "$cur" -lt 99999999 ] || exit 1
-    cur=$((cur + 1))
-    printf '%s\n' "$cur" > "$seq_file"
-    printf '%08d\n' "$cur"
-) || exit 1
+[ ! -L "$seq_file" ] && { [ ! -e "$seq_file" ] || [ -f "$seq_file" ]; } || exit 1
+[ ! -L "$seq_lock" ] && { [ ! -e "$seq_lock" ] || [ -f "$seq_lock" ]; } || exit 1
+: >> "$seq_lock"
 
 sanitize_token() {
     printf '%s' "${1:-}" | tr -cd '0-9A-Za-z._/: -' | awk '{$1=$1; print substr($0,1,64)}'
@@ -78,6 +67,24 @@ dns_clean=$(sanitize_token "${dns:-}")
 lease_clean=$(sanitize_token "${lease:-}")
 up_now=$(awk 'NR==1&&$1~/^[0-9]+([.][0-9]+)?$/{sub(/[.].*/,"",$1);print $1;exit}' "${GF_CLOCK_FILE:-/proc/uptime}" 2>/dev/null || echo 0)
 
+# Serialize assignment AND publication: otherwise a later callback can
+# publish/consume seq N+1 before a delayed callback publishes seq N.
+exec 8<>"$seq_lock"
+flock -x 8 || exit 1
+[ ! -L "$seq_file" ] && { [ ! -e "$seq_file" ] || [ -f "$seq_file" ]; } || exit 1
+cur=0
+if [ -f "$seq_file" ]; then
+    cur=$(cat "$seq_file" 2>/dev/null || echo 0)
+    case "$cur" in ''|0*|*[!0-9]*) exit 1 ;; esac
+fi
+[ "$cur" -lt 99999999 ] || exit 1
+cur=$((cur + 1))
+seq_num=$(printf '%08d' "$cur")
+seq_tmp=$(mktemp "$QDIR/.seq.tmp.XXXXXX") || exit 1
+if ! printf '%s\n' "$cur" > "$seq_tmp" || ! mv "$seq_tmp" "$seq_file"; then
+    rm -f "$seq_tmp"
+    exit 1
+fi
 tmp=$(mktemp "$QDIR/.ev.tmp.XXXXXX") || exit 1
 if ! {
     printf 'seq=%s\n' "$seq_num"
@@ -94,6 +101,7 @@ if ! {
     rm -f "$tmp"
     exit 1
 fi
+exec 8>&-
 
 # Trigger serialized processing if the controller lock is free; if the
 # controller is currently inside a transition/claim, it drains the queue itself.

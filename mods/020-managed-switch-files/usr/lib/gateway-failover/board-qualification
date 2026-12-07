@@ -259,7 +259,8 @@ health() {
     detailed=$(gf_health_fetch_ex "$KEY" "$GF_PEER_IP" "$peer_id" "" 1) || return 1
     set -- $detailed
     cls="${1:-}" state="${2:-}" info="${3:--}"
-    if [ "$cls" = "incompatible-config" ]; then
+    if [ "$cls" = "incompatible-config" ] ||
+        { [ "$cls" = "unavailable" ] && [ "$state" = healthy ]; }; then
         echo not-ready
         return 0
     fi
