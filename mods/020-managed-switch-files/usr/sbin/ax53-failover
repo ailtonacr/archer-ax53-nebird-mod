@@ -70,8 +70,14 @@ read_conf() {
     [ "$fail_samples" -ge 2 ] && [ "$recovery_samples" -ge 2 ] || die "insufficient hysteresis"
 }
 acquire() {
-    local admin_wait="" admin_id="" attempts=0 rc=0
+    local admin_wait="" admin_id="" attempts=0 rc=0 background=0
     mkdir -p "$RUN"
+    case "${requested_command:-}:${requested_argument:-}" in
+        tick-observe:supervised|tick-auto:supervised|wan-led-refresh:supervised|boot-fallback-pending:supervised|boot-fallback-l3:supervised|boot-check:supervised|clear-lab-recover-request:supervised) background=1;;
+    esac
+    if [ "$background" -eq 1 ]; then
+        gf_admin_waiting_present "$RUN" && exit 75
+    else
     case "${requested_command:-}" in
         stop-monitor|set-lab|set-auto|set-observe|set-disabled|set-auto-return|manual-takeover|manual-return|authorize-auto|set-network-profile|set-wan-led-policy|set-control-boot-policy|set-offload-boot-policy|set-native-l3-boot-policy|reconcile-normal|reconcile-fallback|recover-isolated|recover-primary|recover-normal|restore-*|install-vid1|remove-vid1|prepare-*|boot-*)
             admin_id=$(gf_identity "$$" 2>/dev/null) || admin_id=""
@@ -80,6 +86,7 @@ acquire() {
                 printf '%s\n' "$admin_id" > "$admin_wait" 2>/dev/null || admin_wait=""
             fi;;
     esac
+    fi
     trap 'if [ -n "${admin_wait:-}" ]; then rm -f "$admin_wait"; fi' EXIT
     trap 'exit 1' HUP INT TERM PIPE
     while :; do
@@ -105,6 +112,7 @@ acquire() {
     if [ -n "$admin_wait" ]; then rm -f "$admin_wait"; admin_wait=""; fi
     trap 'gf_lock_release "$LOCK" || :' EXIT
     trap 'exit 1' HUP INT TERM PIPE
+    if [ "$background" -eq 1 ] && gf_admin_waiting_present "$RUN"; then exit 75; fi
     # Do not invalidate the desired-state seal of an interrupted automatic
     # enrollment. Status, stop and explicit recovery remain available.
     case "${requested_command:-}" in
@@ -518,7 +526,7 @@ supervise() {
         if [ "$requested" = lab-recover ]; then
             rm -f "$MONITOR_ACTIVE"; selected=none
             pending_rc=0
-            "$0" boot-fallback-pending >/dev/null 2>&1 || pending_rc=$?
+            "$0" boot-fallback-pending supervised >/dev/null 2>&1 || pending_rc=$?
             if [ "$pending_rc" -eq 75 ]; then
                 sleep 2; continue
             elif [ "$pending_rc" -eq 0 ]; then
@@ -527,7 +535,7 @@ supervise() {
                 if [ "$rc" -eq 75 ]; then
                     sleep 10; continue
                 elif [ "$rc" -eq 0 ]; then
-                    "$0" clear-lab-recover-request >/dev/null 2>&1 || :
+                    "$0" clear-lab-recover-request supervised >/dev/null 2>&1 || :
                     "$0" wan-led-refresh supervised >/dev/null 2>&1 || :
                     sleep 2; continue
                 else
@@ -541,7 +549,7 @@ supervise() {
                     logger -t ax53-failover "lab boot recovery not ready; pending journal retained" 2>/dev/null || :
                     sleep 15; continue
                 fi
-                "$0" clear-lab-recover-request >/dev/null 2>&1 || :
+                "$0" clear-lab-recover-request supervised >/dev/null 2>&1 || :
                 sleep 2; continue
             fi
         fi
@@ -553,7 +561,7 @@ supervise() {
             pending_rc=1
             if [ "$requested" = auto ]; then
                 pending_rc=0
-                "$0" boot-fallback-pending >/dev/null 2>&1 || pending_rc=$?
+                "$0" boot-fallback-pending supervised >/dev/null 2>&1 || pending_rc=$?
             fi
             if [ "$pending_rc" -eq 75 ]; then
                 sleep 2; continue
@@ -567,7 +575,7 @@ supervise() {
                     sleep 15; continue
                 fi
             fi
-            if [ "$requested" = auto ] && ! "$0" boot-check; then
+            if [ "$requested" = auto ] && ! "$0" boot-check supervised; then
                 sleep 15; continue
             fi
             identity=$(gf_identity "$$") || exit 1
@@ -669,6 +677,7 @@ network_revision() {
     printf '%s\n' "$digest"
 }
 requested_command=${1:-}
+requested_argument=${2:-}
 case "${1:-}" in
     wan-led-policy)
         gf_led_bridge_policy "$DATA/gateway-failover/wan-led.conf" || die "invalid WAN LED policy"
@@ -938,7 +947,7 @@ case "${1:-}" in
         say "pre-PHY fallback fencing and VLAN99 control verified; OpenWrt isolated"
         ;;
     boot-fallback-pending)
-        [ "$#" -eq 1 ] || die "unexpected boot-fallback-pending arguments"
+        case "$#:${2:-}" in 1:|2:supervised) ;; *) die "unexpected boot-fallback-pending arguments";; esac
         acquire; read_conf
         case "$mode" in auto|lab) ;; *) exit 1;; esac
         d="$DATA/gateway-failover"
@@ -1012,7 +1021,7 @@ case "${1:-}" in
         fi
         ;;
     clear-lab-recover-request)
-        [ "$#" -eq 1 ] || die "unexpected clear-lab-recover-request arguments"
+        case "$#:${2:-}" in 1:|2:supervised) ;; *) die "unexpected clear-lab-recover-request arguments";; esac
         acquire
         if [ -f "$MONITOR_REQUEST" ] && [ ! -L "$MONITOR_REQUEST" ] &&
             [ "$(cat "$MONITOR_REQUEST" 2>/dev/null)" = lab-recover ]; then
@@ -1657,7 +1666,11 @@ case "${1:-}" in
             sleep "$delay"
         done ;;
     boot-check)
+        case "$#:${2:-}" in 1:|2:supervised) ;; *) die "unexpected boot-check arguments";; esac
         acquire; read_conf
+        if [ "${2:-}" = supervised ]; then
+            [ "$(cat "$MONITOR_REQUEST" 2>/dev/null)" = auto ] || exit 75
+        fi
         [ "$mode" = auto ] && auto_allowed && adapter_ok || die "auto not qualified for boot"
         load_state; reconcile
         ;;
