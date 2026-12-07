@@ -105,4 +105,40 @@ WAN_IP=10.10.4.0; [ "$(gf_owrt_primary_state)" = not-ready ]
 WAN_IP=10.10.5.255; [ "$(gf_owrt_primary_state)" = not-ready ]
 WAN_IP=10.10.5.21
 WAN_DEV=eth1; [ "$(gf_owrt_primary_state)" = not-ready ]
+# BusyBox ip without -d falls back cleanly to ip link + /proc/net/vlan/config + sysfs master.
+(
+    tmp=$(mktemp -d)
+    trap 'rm -rf "$tmp"' EXIT
+    export GF_OWRT_VLAN_CONFIG="$tmp/vlan.config" GF_OWRT_VLAN_DIR="$tmp/vlan" GF_OWRT_SYS_NET="$tmp/sys"
+    mkdir -p "$GF_OWRT_VLAN_DIR" "$GF_OWRT_SYS_NET/eth3" "$GF_OWRT_SYS_NET/ax53ctrl"
+    cat > "$GF_OWRT_VLAN_CONFIG" <<'VCFG'
+VLAN Dev name	 | VLAN ID
+Name-Type: VLAN_NAME_TYPE_RAW_PLUS_VID_NO_PAD
+eth1.2         | 2  | eth1
+VCFG
+    ip() {
+        case "$*" in
+            "-d link show dev "*) return 1;;
+            "link show dev $DEV") echo "$DEV: <BROADCAST,MULTICAST,UP>";;
+            "-4 addr show dev $DEV") echo "inet $GF_PEER_IP/30 scope global $DEV";;
+            "-6 addr show dev $DEV") echo 'inet6 fe80::1/64 scope link';;
+            "-4 route get $GF_CONTROL_IP from $GF_PEER_IP") echo "$GF_CONTROL_IP dev $DEV";;
+            *) return 99;;
+        esac
+    }
+    DEV=eth3
+    gf_owrt_control_ready
+    : > "$GF_OWRT_SYS_NET/eth3/master"
+    if gf_owrt_control_ready; then exit 1; fi
+    rm "$GF_OWRT_SYS_NET/eth3/master"
+    printf 'eth3 | 99 | eth0\n' >> "$GF_OWRT_VLAN_CONFIG"
+    if gf_owrt_control_ready; then exit 1; fi
+    sed -i '/^eth3 /d' "$GF_OWRT_VLAN_CONFIG"
+    DEV=ax53ctrl
+    if gf_owrt_control_ready; then exit 1; fi
+    printf 'ax53ctrl | 99 | eth1\n' >> "$GF_OWRT_VLAN_CONFIG"
+    gf_owrt_control_ready
+    sed -i 's/^ax53ctrl | 99/ax53ctrl | 100/' "$GF_OWRT_VLAN_CONFIG"
+    if gf_owrt_control_ready; then exit 1; fi
+)
 echo 'OK: OpenWrt access/trunk control link and fenced DHCP readiness, strict WAN health'

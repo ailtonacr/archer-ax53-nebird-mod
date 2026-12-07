@@ -1,17 +1,41 @@
 # Read-only OpenWrt control-link and primary readiness checks.
 # The Proxmox access NIC's actual VID must be independently qualified.
-gf_owrt_control_ready() {
-    local dev addr link route
-    dev=$(uci -q get network.ax53_control.device) || return 1
-    case "$dev" in ax53ctrl|eth[3-9]|eth[1-9][0-9]) ;; *) return 1;; esac
-    link=$(ip -d link show dev "$dev") || return 1
-    if [ "$dev" = ax53ctrl ]; then
-        printf '%s\n' "$link" | grep -Eq "vlan .*id $GF_CONTROL_VID([[:space:]]|$)" || return 1
-    elif printf '%s\n' "$link" | grep -Eq 'vlan .*id [0-9]'; then
-        return 1
+gf_owrt_link_check() {
+    local dev="$1" link vlan_cfg="${GF_OWRT_VLAN_CONFIG:-/proc/net/vlan/config}" vlan_dir="${GF_OWRT_VLAN_DIR:-/proc/net/vlan}" sys_net="${GF_OWRT_SYS_NET:-/sys/class/net}"
+    if link=$(ip -d link show dev "$dev" 2>/dev/null); then
+        if [ "$dev" = ax53ctrl ]; then
+            printf '%s\n' "$link" | grep -Eq "vlan .*id $GF_CONTROL_VID([[:space:]]|$)" || return 1
+        elif printf '%s\n' "$link" | grep -Eq 'vlan .*id [0-9]'; then
+            return 1
+        fi
+    else
+        # OpenWrt BusyBox ip lacks -d; fall back to ip link + kernel VLAN/sysfs state.
+        link=$(ip link show dev "$dev" 2>/dev/null) || return 1
+        if [ "$dev" = ax53ctrl ]; then
+            [ -r "$vlan_cfg" ] || return 1
+            LC_ALL=C awk -F'|' -v d="$dev" -v v="$GF_CONTROL_VID" '
+                { for(i=1;i<=3;i++) gsub(/^[ \t]+|[ \t]+$/,"",$i) }
+                NR>2 && NF==3 && $1==d { n++; if($2!=v) bad=1 }
+                END { exit !(n==1 && !bad) }' "$vlan_cfg" || return 1
+        else
+            [ ! -e "$vlan_dir/$dev" ] && [ ! -L "$vlan_dir/$dev" ] || return 1
+            if [ -r "$vlan_cfg" ]; then
+                LC_ALL=C awk -F'|' -v d="$dev" '
+                    { gsub(/^[ \t]+|[ \t]+$/,"",$1) }
+                    NR>2 && NF==3 && $1==d { bad=1 }
+                    END { exit bad }' "$vlan_cfg" || return 1
+            fi
+        fi
     fi
     # The control interface is not a member of a production bridge.
     if printf '%s\n' "$link" | grep -Eq '(^|[[:space:]])master[[:space:]]'; then return 1; fi
+    [ ! -e "$sys_net/$dev/master" ] && [ ! -L "$sys_net/$dev/master" ] || return 1
+}
+gf_owrt_control_ready() {
+    local dev addr route
+    dev=$(uci -q get network.ax53_control.device) || return 1
+    case "$dev" in ax53ctrl|eth[3-9]|eth[1-9][0-9]) ;; *) return 1;; esac
+    gf_owrt_link_check "$dev" || return 1
     addr=$(ip -4 addr show dev "$dev") || return 1
     printf '%s\n' "$addr" | awk -v a="$GF_PEER_IP/30" '$1=="inet"{n++;if($2!=a)bad=1}END{exit !(n==1&&!bad)}' || return 1
     addr=$(ip -6 addr show dev "$dev") || return 1
