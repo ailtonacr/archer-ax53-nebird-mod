@@ -35,7 +35,7 @@ gf_verify_takeover() {
     gf_step verify-takeover verify-fenced && gf_step verify-takeover verify-local-gateway
 }
 gf_return() {
-    gf_verify_takeover || return 1
+    gf_step return verify-fenced && gf_step return verify-return-source || return 1
     gf_step return primary-ready-isolated || return 1
     gf_step return stop-dns-dhcp || return 1
     gf_step return stop-routing || return 1
