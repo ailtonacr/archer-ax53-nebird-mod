@@ -43,7 +43,14 @@ test -f "$src/COPYING" && test -f "$src/configure" || exit 1
             CONFIG_SITE=/dev/null FORCE_UNSAFE_CONFIGURE=1 \
             CC=arm-linux-gnueabi-gcc CFLAGS='-O2 -march=armv7-a -mfloat-abi=soft' LDFLAGS=-static \
             "$src/configure" --build="$(gcc -dumpmachine)" --host=arm-linux-gnueabi \
-                --disable-nls --without-openssl --without-gmp
+                --disable-nls --without-openssl
+        # Automake's direct program target does not depend on BUILT_SOURCES.
+        # Generate the Gnulib wrapper headers before compiling any objects.
+        # Keep the release Makefile intact and do not build other programs.
+        printf '%s\n' '.PHONY: ax53-timeout-prerequisites' \
+            'ax53-timeout-prerequisites: $(BUILT_SOURCES)' > "$output/timeout-prerequisites.mk"
+        make -j"$jobs" -f Makefile -f "$output/timeout-prerequisites.mk" ax53-timeout-prerequisites
+        test -s lib/string.h && test -s lib/stdlib.h && test -s lib/unistd.h
         make -j"$jobs" src/timeout
         arm-linux-gnueabi-strip src/timeout
         install -m 0755 src/timeout "$output/timeout.armv7"
