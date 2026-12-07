@@ -452,3 +452,57 @@ printf 'pending:takeover\n' > "$d/journal"
 sh "$CLI" recover-isolated
 [ -f "$d/clean.marker" ]
 echo 'PASS: Build12 WAN DHCP ownership policy, stock-interference recover-isolated, and stock restore'
+
+
+# Build13: exercise the actual in-process dispatcher, not a mock that
+# simply reports success for recover-isolated. Early exit in a single
+# step must never skip recovery or its final physical verification.
+(
+    awk '/^dispatch_step\(\) \{/{inside=1} /^platform\(\) \{ dispatch_step/{inside=0} inside{print}' \
+        "$LIB/qualified-platform" > "$tmp/dispatcher.sh"
+    . "$tmp/dispatcher.sh"
+    . "$LIB/transition.sh"
+    platform() { dispatch_step "$@"; }
+    control=99
+    QUAL=true
+    rtl_verify() { [ "$1" = "$(cat "$tmp/recovery-layout")" ]; }
+    require_recovery() { return 0; }
+    gf_l3_off() { return 0; }
+    rtl_disable_local_wan() {
+        printf '%s\n' disable-wan >> "$tmp/recovery-events"
+        printf '%s\n' fenced > "$tmp/recovery-layout"
+    }
+    gf_l3_recover() { printf '%s\n' cleanup-l3 >> "$tmp/recovery-events"; }
+    gf_probe_restore() { printf '%s\n' restore-probe >> "$tmp/recovery-events"; }
+    for initial in fallback fenced; do
+        printf '%s\n' "$initial" > "$tmp/recovery-layout"
+        : > "$tmp/recovery-events"
+        gf_recover_isolated
+        # The sentinel after the dispatcher detects premature process exit.
+        grep -qx cleanup-l3 "$tmp/recovery-events"
+        grep -qx restore-probe "$tmp/recovery-events"
+        [ "$(cat "$tmp/recovery-layout")" = fenced ]
+        printf '%s\n' "$initial" >> "$tmp/recovery-completed"
+    done
+    rtl_disable_local_wan() { return 1; }
+    printf '%s\n' fallback > "$tmp/recovery-layout"
+    : > "$tmp/recovery-events"
+    reject gf_recover_isolated
+    [ ! -s "$tmp/recovery-events" ]
+    printf '%s\n' failure-checked >> "$tmp/recovery-completed"
+)
+[ "$(cat "$tmp/recovery-completed")" = "$(printf 'fallback\nfenced\nfailure-checked')" ]
+
+# Status must remain available while another process owns the network,
+# without claiming fresh hardware qualification or changing its lock.
+gf_lock_acquire "$GF_RUN_ROOT/ax53-network.lock" "$GF_RUN_ROOT/ax53-lock-recovery.lock"
+lock_before=$(cat "$GF_RUN_ROOT/ax53-network.lock/owner")
+sh "$CLI" status > "$tmp/status-busy"
+grep -qx snapshot=unverified "$tmp/status-busy"
+grep -qx adapter=unverified "$tmp/status-busy"
+grep -qx journal=pending:takeover "$tmp/status-busy"
+sh "$CLI" runner-policy >/dev/null
+sh "$CLI" wan-led-policy >/dev/null
+[ "$(cat "$GF_RUN_ROOT/ax53-network.lock/owner")" = "$lock_before" ]
+gf_lock_release "$GF_RUN_ROOT/ax53-network.lock"
+echo 'PASS: in-process recovery completeness and nonblocking status'
