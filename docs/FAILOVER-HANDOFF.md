@@ -1,5 +1,16 @@
 # AX53 — Handoff de implementação e homologação do failover
 
+## Decisão vigente — fases do Build6 (06/12/2026)
+
+Operador aprovou separar geração do candidato, instalação em bancada e produção. Esta decisão substitui exclusivamente a exigência histórica de fechar todos os A/B antes de gerar a imagem. Nenhum critério físico foi dispensado ou declarado aprovado.
+
+- `python3 scripts/check-build-gate.py CHECKLIST.md --phase build`: exige implementação, timeout qualificado, evidência de software e documentação. O preparador congela A28/B06 durante C01; a receita de firmware executa test-md5-fix e test-firmware e valida insumos. A07/A10–A13/A15/A17/B04 permanecem em aberto para qualificação.
+- `--phase install`: exige A28/B06, C01/C02 e B03 (recuperação independente), mais autorização específica e bancada isolada. Candidato desarmado por padrão. Nunca instalar automaticamente.
+- `--phase production`: exige todos os A–D concluídos com evidência, inclusive B04 e D07.
+- Não executar o roteiro staged OpenWrt como está: `uci import` sem merge pode substituir configuração; exigir aplicação aditiva validada, backup e rollback; usar contexto de bancada separado de hash de imagem final quando necessário. A17 permanece aberto. Não tocar a rede ativa.
+- A14 já comprovado em ARMv7 real (recibo verificado). Nenhum firmware instalado ou produzido por esta alteração documental.
+
+
 Atualizado: 2026-12-06. Este documento é o ponto de entrada da retomada; o tracker de aceite continua sendo [CHECKLIST.md](../CHECKLIST.md) e os detalhes técnicos/evidências estão em [GATEWAY-FAILOVER.md](GATEWAY-FAILOVER.md).
 
 ## 1. Checkout e contexto

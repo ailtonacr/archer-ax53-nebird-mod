@@ -93,8 +93,9 @@ def extract_source(archive, workspace):
 def prepare(args):
     repo = args.repo.resolve(strict=True)
     # Gate is evaluated on the exact clean checkout, BEFORE any output dir
-    # is created or Docker is inspected. Never bypass an open A/B item.
-    pending = gate.blockers((repo / "CHECKLIST.md").read_text(encoding="utf-8"))
+    # is created or Docker is inspected. Enforce the candidate-generation phase;
+    # deferred lab/recovery items remain open and block later phases.
+    pending = gate.blockers((repo / "CHECKLIST.md").read_text(encoding="utf-8"), "build")
     if pending:
         raise ValueError("build gate closed: " + ", ".join(i for i, _ in pending))
     commit = command("git", "-C", repo, "rev-parse", "HEAD")
@@ -167,7 +168,7 @@ def prepare(args):
     write_new(root / "build-command.sh", "#!/bin/sh\nset -eu\nexec " + shlex.join(argv) + "\n")
     # Not executable by default. Operator explicitly runs it when ready.
     print("Prepared:", root, "commit:", commit, "image:", image_id)
-    print("No firmware build executed. Review and run build-command.sh only after qualification.")
+    print("No firmware build executed. Review frozen inputs before running build-command.sh; installation requires separate gates.")
     return root
 
 

@@ -15,4 +15,25 @@ for bad in (lines[1:], lines + [lines[0]], ["| A01 | Done | work | proof |"] + l
         pass
     else:
         raise AssertionError("invalid checklist accepted")
-print("OK: firmware gate blocks incomplete, missing, duplicate and invalid A/B rows")
+def pending(ids):
+    return "\n".join(row.replace("Concluído", "Parcial") if row.split("|")[1].strip() in ids else row
+                     for row in lines + [f"| {i} | Concluído | work | evidence |"
+                                         for i in sorted(gate.PRODUCTION_REQUIRED)])
+assert gate.blockers(pending(gate.BUILD_DEFERRED)) == []
+assert gate.blockers(pending(gate.BUILD_DEFERRED), "install") == sorted(
+    (i, "Parcial") for i in {"A28", "B03", "B06"})
+assert gate.blockers(pending(gate.BUILD_DEFERRED), "production") == sorted(
+    (i, "Parcial") for i in gate.BUILD_DEFERRED)
+for ident in ("A14", "B01", "B02", "B05"):
+    assert gate.blockers(pending({ident})) == [(ident, "Parcial")]
+assert gate.blockers(pending({"C01", "C02", "B03"}), "install") == [
+    ("B03", "Parcial"), ("C01", "Parcial"), ("C02", "Parcial")]
+assert gate.blockers(pending({"D07"}), "production") == [("D07", "Parcial")]
+for phase in ("install", "production"):
+    try:
+        gate.blockers("\n".join(lines), phase)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("missing image/homologation rows accepted")
+print("OK: phase-specific gates preserve recovery, image and production qualification")
