@@ -455,6 +455,14 @@ case "$1" in
         else
             rtl_verify fenced "$control" || rtl_verify fallback "$control"
         fi;;
+    verify-return-source)
+        # A lost WAN lease is a reason to return to a recovered primary,
+        # not a reason to block failback. Keep the same isolation and
+        # ownership proofs; takeover/compensation still require full L3.
+        gf_journal_is "$DATA/journal" pending:return &&
+            profile_matches && rtl_verify fallback "$control" && gf_probe_available &&
+            { gf_l3_verify || gf_l3_verify_lease_lost; } &&
+            "$QUAL" verify-native-services-off && "$QUAL" verify-l3-fallback;;
     verify-local-gateway)
         profile_matches && rtl_verify fallback "$control" && gf_probe_available &&
             gf_l3_verify && "$QUAL" verify-native-services-off && "$QUAL" verify-l3-fallback;;
