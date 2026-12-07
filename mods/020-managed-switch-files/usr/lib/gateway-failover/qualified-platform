@@ -369,6 +369,8 @@ case "${1:-}" in
         exit 0;;
 esac
 preflight || fail "unqualified board"
+# Dispatcher steps run in the transaction process: return to the caller,
+# never exit the transaction before its remaining steps and verification.
 dispatch_step() {
 case "$1" in
     rebuild-fallback-l3)
@@ -380,7 +382,7 @@ case "$1" in
             rtl_verify fallback "$control" && gf_probe_available &&
             gf_l3_verify && "$QUAL" verify-native-services-off &&
             "$QUAL" verify-l3-fallback; then
-            exit 0
+            return 0
         fi
         if ! fallback_boot_gate pending:takeover; then
             # Resume only a verified partial owned L3 rebuild from this boot.
@@ -392,7 +394,7 @@ case "$1" in
                 "$QUAL" verify-native-services-off &&
                 "$QUAL" verify-recovery-ownership "$DATA/transaction.profile" &&
                 gf_fallback_dhcp_wait_ready &&
-                gf_l3_recover && fallback_boot_gate pending:takeover || exit 1
+                gf_l3_recover && fallback_boot_gate pending:takeover || return 1
         fi
         record_step rebuild-fallback-l3 &&
             gf_l3_prepare_firewall && gf_firewall_verify &&
@@ -426,7 +428,7 @@ case "$1" in
         require_intent return "$1" && gf_l3_off && rtl_close_wan_test "$control";;
     normalize-fence)
         # Normal/fallback/wan-test already have their own recovery path.
-        if rtl_verify fenced "$control" || rtl_verify fallback "$control" || rtl_verify wan-test "$control"; then exit 0; fi
+        if rtl_verify fenced "$control" || rtl_verify fallback "$control" || rtl_verify wan-test "$control"; then return 0; fi
         journal_pending && profile_matches && gf_l3_off &&
             "$QUAL" verify-native-services-off && "$QUAL" verify-l3-off &&
             record_step normalize-fence && rtl_normalize_fence "$control";;
@@ -463,11 +465,11 @@ case "$1" in
         # prove local L3 is off before changing any membership.
         gf_journal_is "$DATA/journal" pending:return && profile_matches &&
             gf_l3_off && "$QUAL" verify-native-services-off &&
-            "$QUAL" verify-l3-off && record_step recover-return-fence || exit 1
-        if rtl_verify fenced "$control"; then exit 0
+            "$QUAL" verify-l3-off && record_step recover-return-fence || return 1
+        if rtl_verify fenced "$control"; then return 0
         elif rtl_verify primary "$control"; then rtl_fence "$control"
         elif rtl_verify wan-test "$control"; then rtl_close_wan_test "$control"
-        else rtl_normalize_fence "$control"; fi || exit 1
+        else rtl_normalize_fence "$control"; fi || return 1
         rtl_verify fenced "$control";;
     restore-local-wan)
         require_intent return "$1" && gf_l3_addresses_services_off && gf_firewall_verify &&
@@ -479,14 +481,14 @@ case "$1" in
     restore-dns-dhcp) require_intent return "$1" && gf_l3_start_dns;;
     recover-l3) require_recovery "$1" && rtl_verify fenced "$control" && gf_l3_recover && gf_probe_restore;;
     recover-local-wan)
-        require_recovery "$1" || exit 1
-        if rtl_verify fenced "$control"; then exit 0; fi
+        require_recovery "$1" || return 1
+        if rtl_verify fenced "$control"; then return 0; fi
         rtl_disable_local_wan "$control";;
     reconnect-primary)
         require_intent return "$1" && gf_l3_off &&
             "$QUAL" verify-native-services-off && "$QUAL" verify-l3-off &&
             gf_probe_verify && "$QUAL" verify-primary-wan-final && rtl_reconnect "$control";;
-    *) fail "unknown platform operation";;
+    *) echo "AX53 platform: unknown platform operation" >&2; return 1;;
 esac
 }
 platform() { dispatch_step "$@"; }
