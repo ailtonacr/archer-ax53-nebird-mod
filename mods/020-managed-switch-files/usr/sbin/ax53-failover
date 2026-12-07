@@ -424,17 +424,41 @@ supervise() {
     selected=none
     while :; do
         requested=$(cat "$MONITOR_REQUEST" 2>/dev/null) || requested=none
-        case "$requested" in observe|auto) ;; *)
+        case "$requested" in observe|auto|lab-recover) ;; *)
             rm -f "$MONITOR_ACTIVE"; selected=none; sleep 2; continue;;
         esac
         if snapshot=$("$0" runner-policy); then
             set -- $snapshot
-            if [ "$1" != "$requested" ]; then
+            expected_mode=$requested
+            [ "$requested" != lab-recover ] || expected_mode=lab
+            if [ "$1" != "$expected_mode" ]; then
                 rm -f "$MONITOR_ACTIVE"; selected=none; sleep 2; continue
             fi
             delay=$2
         else
             rm -f "$MONITOR_ACTIVE"; selected=none; sleep 2; continue
+        fi
+        # Lab recovery restores an already-established fallback after reboot
+        # without ever initiating automatic takeover or failback transitions.
+        if [ "$requested" = lab-recover ]; then
+            rm -f "$MONITOR_ACTIVE"; selected=none
+            if "$0" boot-fallback-pending >/dev/null 2>&1; then
+                rc=0
+                "$0" boot-fallback-l3 || rc=$?
+                if [ "$rc" -eq 75 ]; then
+                    sleep 10; continue
+                elif [ "$rc" -eq 0 ]; then
+                    "$0" clear-lab-recover-request >/dev/null 2>&1 || :
+                    "$0" wan-led-refresh >/dev/null 2>&1 || :
+                    sleep 2; continue
+                else
+                    logger -t ax53-failover "supervised lab fallback boot L3 blocked (rc=$rc)" 2>/dev/null || :
+                    sleep 15; continue
+                fi
+            else
+                "$0" clear-lab-recover-request >/dev/null 2>&1 || :
+                sleep 2; continue
+            fi
         fi
         # A new/restarted supervisor must requalify before advertising an
         # active auto runner. Never steal a stale network lock or retry
@@ -588,12 +612,16 @@ case "${1:-}" in
         [ "$#" -eq 1 ] || die "unexpected arguments"
         acquire; read_conf
         gf_led_bridge_enabled "$DATA/gateway-failover/wan-led.conf" || exit 0
-        case "$mode" in observe|auto) ;; *) exit 0;; esac
-        [ "$(cat "$MONITOR_REQUEST" 2>/dev/null)" = "$mode" ] || exit 0
+        case "$mode" in observe|auto|lab) ;; *) exit 0;; esac
+        if [ "$mode" != lab ]; then
+            [ "$(cat "$MONITOR_REQUEST" 2>/dev/null)" = "$mode" ] || exit 0
+        fi
         # This command is separate from the health/fencing decision. Never
         # let an LED failure influence the network transition result.
         if [ "$mode" = auto ]; then
             gf_journal_stable "$JOURNAL" && auto_allowed && adapter_ok && gf_led_daemon_uses_shim || exit 0
+        elif [ "$mode" = lab ]; then
+            gf_journal_is "$JOURNAL" stable:FAILOVER && adapter_ok && gf_led_daemon_uses_shim || exit 0
         else
             gf_journal_normal_or_absent "$JOURNAL" && [ -x "$ADAPTER" ] && gf_led_daemon_uses_shim || exit 0
             freeze_writers diagnostic
@@ -813,11 +841,11 @@ case "${1:-}" in
     boot-fallback-pending)
         [ "$#" -eq 1 ] || die "unexpected boot-fallback-pending arguments"
         acquire; read_conf
-        [ "$mode" = auto ] || exit 1
+        case "$mode" in auto|lab) ;; *) exit 1;; esac
         d="$DATA/gateway-failover"
         . "$LIB/transaction-profile.sh"
         gf_control_boot_ready "$RUN" &&
-            gf_journal_is "$JOURNAL" pending:takeover &&
+            { gf_journal_is "$JOURNAL" pending:takeover || gf_journal_is "$JOURNAL" stable:FAILOVER; } &&
             gf_transaction_matches "$d" &&
             gf_boot_id_changed "$d/transaction.boot"
         ;;
@@ -830,19 +858,29 @@ case "${1:-}" in
         . "$LIB/transaction-profile.sh"
         gf_control_boot_ready "$RUN" || die "control/PHY boot incomplete"
         [ ! -e "$SWITCH_PENDING" ] && [ ! -L "$SWITCH_PENDING" ] || die "managed switch transition pending"
-        if gf_journal_is "$JOURNAL" stable:FAILOVER && ! gf_boot_id_changed "$d/transaction.boot"; then
-            bounded_adapter 20 verify-takeover || die "fallback already marked stable but not verified"
+        gf_transaction_matches "$d" || die "sealed transaction profile invalid or tampered"
+        if [ "$mode" = auto ]; then auto_reset_allowed && auto_allowed || die "commissioning invalid"; fi
+        adapter_ok || die "fallback control topology not qualified"
+        if gf_journal_is "$JOURNAL" stable:FAILOVER; then
+            bounded_adapter 25 verify-takeover || die "fallback marked stable but live verification failed"
+            if gf_boot_id_changed "$d/transaction.boot"; then
+                gf_boot_id_record "$d/transaction.boot" && sync || die "cannot finalize transaction boot identity"
+            fi
+            policy="$mode:$interval:$fail_samples:$recovery_samples:$auto_return"
+            phase=FAILOVER; reset_samples; save_state
             exit 0
         fi
         gf_journal_is "$JOURNAL" pending:takeover || die "pending:takeover journal required"
-        gf_transaction_matches "$d" && gf_boot_id_changed "$d/transaction.boot" ||
-            die "sealed prior-boot transaction required"
-        if [ "$mode" = auto ]; then auto_reset_allowed && auto_allowed || die "commissioning invalid"; fi
-        adapter_ok || die "fallback control topology not qualified"
-        gf_fallback_dhcp_wait_ready "$CLOCK" || exit 75
-        bounded_adapter 180 rebuild-fallback-l3 && bounded_adapter 25 verify-takeover ||
-            die "automatic fallback L3 rebuild failed; pending journal retained"
+        gf_boot_id_changed "$d/transaction.boot" || die "prior-boot transaction required"
+        # Distinguish already-applied L3 (interrupted before journal commit)
+        # from clean-off or partial owned L3 that must respect the 360s wait.
+        if ! bounded_adapter 25 verify-takeover >/dev/null 2>&1; then
+            gf_fallback_dhcp_wait_ready "$CLOCK" || exit 75
+            bounded_adapter 180 rebuild-fallback-l3 && bounded_adapter 25 verify-takeover ||
+                die "automatic fallback L3 rebuild failed; pending journal retained"
+        fi
         gf_journal_write "$JOURNAL" stable:FAILOVER && sync || die "cannot persist verified fallback"
+        gf_boot_id_record "$d/transaction.boot" && sync || die "cannot finalize transaction boot identity"
         policy="$mode:$interval:$fail_samples:$recovery_samples:$auto_return"
         phase=FAILOVER; reset_samples; save_state
         say "automatic fallback L3 and DHCP restored; monitoring ready"
@@ -850,16 +888,29 @@ case "${1:-}" in
     request-fallback-boot-monitor)
         [ "$#" -eq 1 ] || die "unexpected request-fallback-boot-monitor arguments"
         acquire; read_conf
-        [ "$mode" = auto ] || die "auto mode required"
+        case "$mode" in auto|lab) ;; *) die "owned mode required";; esac
         d="$DATA/gateway-failover"
         . "$LIB/transaction-profile.sh"
         gf_control_boot_ready "$RUN" || die "control/PHY boot incomplete"
         [ "$(gf_lock_state "$RUNNER")" = absent ] || die "legacy runner active or stale"
-        gf_journal_is "$JOURNAL" pending:takeover &&
+        { gf_journal_is "$JOURNAL" pending:takeover || gf_journal_is "$JOURNAL" stable:FAILOVER; } &&
             gf_transaction_matches "$d" &&
             gf_boot_id_changed "$d/transaction.boot" || die "no verified fallback boot recovery pending"
-        auto_reset_allowed && auto_allowed && adapter_ok || die "fallback boot monitor not qualified"
-        atomic "$MONITOR_REQUEST" auto
+        if [ "$mode" = auto ]; then
+            auto_reset_allowed && auto_allowed && adapter_ok || die "fallback boot monitor not qualified"
+            atomic "$MONITOR_REQUEST" auto
+        else
+            adapter_ok || die "lab fallback boot monitor not qualified"
+            atomic "$MONITOR_REQUEST" lab-recover
+        fi
+        ;;
+    clear-lab-recover-request)
+        [ "$#" -eq 1 ] || die "unexpected clear-lab-recover-request arguments"
+        acquire
+        if [ -f "$MONITOR_REQUEST" ] && [ ! -L "$MONITOR_REQUEST" ] &&
+            [ "$(cat "$MONITOR_REQUEST" 2>/dev/null)" = lab-recover ]; then
+            rm -f "$MONITOR_REQUEST"
+        fi
         ;;
     boot-policy-resume)
         [ "$#" -eq 1 ] || die "unexpected boot-policy-resume arguments"
@@ -1101,7 +1152,8 @@ case "${1:-}" in
         fi
         bounded_adapter 180 rebuild-fallback-l3 && bounded_adapter 25 verify-takeover ||
             die "fallback boot repair incomplete; pending journal retained"
-        gf_journal_write "$JOURNAL" stable:FAILOVER || die "cannot persist verified fallback"
+        gf_journal_write "$JOURNAL" stable:FAILOVER && sync || die "cannot persist verified fallback"
+        gf_boot_id_record "$DATA/gateway-failover/transaction.boot" && sync || die "cannot finalize transaction boot identity"
         policy="$mode:$interval:$fail_samples:$recovery_samples:$auto_return"
         phase=FAILOVER; reset_samples; save_state
         say "fallback services reconstructed without reconnecting primary"

@@ -668,3 +668,20 @@ Limites: não há prova física de port link, isolamento desde power-on, GF2/LED
 **Validação e separação de homologação física:**
 - Suíte integral `make test-md5-fix test` em Docker offline (`ax53-recovery-toolchain:562548a`, `--network=none`) aprovada com RC=0, incluindo novas regressões em `test-disarmed-boot.sh` e `test-control-autostart.sh`.
 - **Pendências exclusivamente físicas (não simuláveis offline):** recovery independente em bancada (`B03`), validação de bancada (`B04`), instalação/homologação do Build10 no AX53 real (`D01–D07`, incluindo cold boot em `FAILOVER`, interrupção real de energia, LED físico, SSH bind com seed divergente e `auto_return` com OpenWrt/Proxmox reais). Sincronizar no Obsidian (`Infraestrutura/Homelab/Runbooks/recuperacao.md` e documentação do projeto).
+
+## 2026-12-07 — Correção dos bloqueios P0/P1 da revisão pré-Build10
+
+1. **P0 — Separação pré-PHY do `netifd` em boot FAILOVER/interrompido:**
+   - Adicionado o gate estrito `ax53_vendor_fallback_netifd_boot_allowed` em `vendor-guard.sh` e o entrypoint `boot()` em `etc/init.d/network` (`AX53_FALLBACK_NETIFD_BOOT_V1`), permitindo apenas iniciar `/sbin/netifd` antes de `S99managed-switch` e `S99zphyport` (quando `managed=active`, `l2-only`, `software-only`, `mode=auto|lab`, `journal=stable:FAILOVER|pending:takeover|pending:return`, `transaction.seal` válido e `transaction.boot != current`, sem `boot-ready` atual).
+   - Todas as chamadas runtime de `network` (`start`/`stop`/`restart`/`reload`/`shutdown`), serviços stock (`switch`, `iptv`, `firewall`, `nat`, `dnsmasq`, `radvd`, `dhcp6s`, offload, `phyport`, `networkx`) e hotplugs de interface — incluindo `etc/hotplug.d/iface/25-dnsproxy` agora guardado com `ax53_vendor_allowed` e `AX53_NATIVE_L3_BOOT_POLICY` e incluído em `commission-profile.sh` — permanecem bloqueados.
+   - Assim `br-lan` e `eth1.4094` sobem antes de `S99managed-switch` sem quebrar `fallback_reset_gate`/`gf_l3_off`/`native_off` e mantendo o OpenWrt isolado antes da ativação das portas físicas.
+
+2. **P1 — Recuperação automática em modo `lab` pelo supervisor existente:**
+   - `boot-fallback-pending`, `request-fallback-boot-monitor` e `supervise` agora suportam `lab` (`MONITOR_REQUEST=lab-recover`) além de `auto`, sem criar outro daemon.
+   - Em `lab`, o supervisor aguarda a janela DHCP de 360s (`RC=75`), conclui `boot-fallback-l3`, atualiza o LED WAN (`wan-led-refresh`), limpa `lab-recover` (`clear-lab-recover-request`) e retorna ao repouso — nunca iniciando takeover ou failback automático. Em `auto`, retoma monitoramento, GF2, LED WAN e `auto_return`.
+
+3. **P1 — Consistência transacional entre `journal`, `transaction.boot`, `transaction.step` e estado real:**
+   - `rebuild-fallback-l3` em `qualified-platform` não atualiza mais `transaction.boot` prematuramente e distingue explicitamente quatro estados reais: (a) L3 já completamente aplicado (`verify-takeover` -> no-op), (b) L3 limpo (`fallback_boot_gate`), (c) L3 parcialmente aplicado próprio de uma interrupção anterior neste boot (`transaction.step = pending:takeover rebuild-fallback-l3` + `verify-recovery-ownership` -> `gf_l3_recover` -> rebuild), e (d) estado desconhecido/estrangeiro (falha fechada).
+   - `ax53-failover` (`boot-fallback-l3` e `restore-fallback-boot`) verifica `verify-takeover` antes de gravar `stable:FAILOVER` e só então atualiza `transaction.boot` com `sync`. Interrupções antes, durante ou depois de qualquer gravação (inclusive reboots consecutivos) retomam de forma idempotente sem jamais confiar apenas na presença do arquivo de journal.
+
+4. **Validação:** `python3 scripts/check-build-gate.py CHECKLIST.md` PASS; suíte completa `make test-md5-fix test` em Docker offline (`ax53-recovery-toolchain:562548a`, `--network=none`) RC=0. Homologação física (`B03`, `B04`, `D01–D07`) e congelamento/compilação do `.bin` (`B06`/`C01`/`C02`) permanecem separados da conclusão do software.

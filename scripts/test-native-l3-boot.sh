@@ -143,6 +143,7 @@ for stock_file in \
     etc/hotplug.d/iface/20-firewall \
     etc/hotplug.d/iface/20-nat \
     etc/hotplug.d/iface/08-switch_lut \
+    etc/hotplug.d/iface/25-dnsproxy \
     etc/hotplug.d/iface/99-set_vlanid \
     sbin/giga_lite sbin/jumbo_frame sbin/switch_link_up sbin/switch_link_down sbin/portset usr/sbin/port_flow_control \
     lib/wifi/tplink.sh lib/wifi/qcawificfg80211.sh \

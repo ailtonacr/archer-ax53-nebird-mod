@@ -318,14 +318,35 @@ esac
 preflight || fail "unqualified board"
 case "$1" in
     rebuild-fallback-l3)
-        fallback_boot_gate pending:takeover &&
-            record_step rebuild-fallback-l3 &&
+        # Explicitly distinguish completely applied, clean off, partially
+        # applied owned L3, and unknown/foreign states. Never update
+        # transaction.boot here; the caller commits stable:FAILOVER first.
+        if gf_lock_owned_by_ancestor "$RUN/ax53-network.lock" &&
+            gf_journal_is "$DATA/journal" pending:takeover && profile_matches &&
+            rtl_verify fallback "$control" && gf_probe_available &&
+            gf_l3_verify && "$QUAL" verify-native-services-off &&
+            "$QUAL" verify-l3-fallback; then
+            exit 0
+        fi
+        if ! fallback_boot_gate pending:takeover; then
+            # Resume only a verified partial owned L3 rebuild from this boot.
+            gf_lock_owned_by_ancestor "$RUN/ax53-network.lock" &&
+                gf_journal_is "$DATA/journal" pending:takeover && profile_matches &&
+                gf_boot_id_changed "$DATA/transaction.boot" &&
+                [ "$(cat "$DATA/transaction.step" 2>/dev/null)" = "pending:takeover rebuild-fallback-l3" ] &&
+                rtl_verify fallback "$control" && gf_probe_available &&
+                "$QUAL" verify-native-services-off &&
+                "$QUAL" verify-recovery-ownership "$DATA/transaction.profile" &&
+                gf_fallback_dhcp_wait_ready &&
+                gf_l3_recover && fallback_boot_gate pending:takeover || exit 1
+        fi
+        record_step rebuild-fallback-l3 &&
             gf_l3_prepare_firewall && gf_firewall_verify &&
             rtl_verify fallback "$control" && gf_l3_claim &&
             rtl_verify fallback "$control" && gf_l3_start_routing &&
             rtl_verify fallback "$control" && gf_l3_start_dns &&
             rtl_verify fallback "$control" && gf_l3_verify &&
-            "$QUAL" verify-l3-fallback && gf_boot_id_record "$DATA/transaction.boot";;
+            "$QUAL" verify-l3-fallback;;
     primary-layout) rtl_verify primary "$control" && gf_probe_verify;;
     snapshot-profile) snapshot_profile;;
     verify-isolated-layout) rtl_verify fenced "$control";;

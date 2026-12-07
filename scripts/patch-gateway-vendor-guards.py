@@ -87,6 +87,27 @@ for service, methods in native_services.items():
         edits.append(("\n" + name + "() {\n", "\n" + name + "() {\n    " + marker + "\n    " +
                       extra + source + "\n    " + service_guard + "\n"))
     patch("etc/init.d/" + service, edits)
+# Separate base Linux interface creation (netifd) from gateway service
+# activation during an armed FAILOVER/interrupted cold boot. Runtime
+# network start/stop/restart/reload/shutdown and all hotplugs stay blocked.
+patch("etc/init.d/network", [
+    ("\nstart() {\n",
+     "\nboot() {\n"
+     "    # AX53_FALLBACK_NETIFD_BOOT_V1\n"
+     "    " + source + "\n"
+     "    if ax53_vendor_allowed; then\n"
+     "        start\n"
+     "        return $?\n"
+     "    fi\n"
+     "    ax53_vendor_fallback_netifd_boot_allowed || { logger -t ax53-switch \"vendor network boot blocked by gateway policy\"; return 1; }\n"
+     "    [ -z \"$(pidof netifd 2>/dev/null)\" ] || return 0\n"
+     "    [ -e /proc/sys/kernel/core_pattern ] && {\n"
+     "        ulimit -c unlimited\n"
+     "        echo '/tmp/%e.%p.%s.%t.core' > /proc/sys/kernel/core_pattern\n"
+     "    }\n"
+     "    service_start /sbin/netifd\n"
+     "}\n\nstart() {\n"),
+])
 # Preserve runtime PHY start/stop guards. Only rcS boot requires the
 # managed-switch completion receipt. Factory mode remains stock.
 patch("etc/init.d/phyport", [
@@ -158,11 +179,11 @@ patch("etc/init.d/sysctl", [
      "\t\tdone\n\tif ! { " + native_l3_gate + "; }; then " + native_l3_marker + "\n\t\tprintf '0\\n' > /proc/sys/net/ipv4/ip_forward\n\t\tprintf '0\\n' > /proc/sys/net/ipv6/conf/all/forwarding\n\t\tprintf '0\\n' > /proc/sys/net/ipv6/conf/default/forwarding\n\tfi\n}"),
 ])
 iface_guard = 'ax53_vendor_allowed || { logger -t ax53-switch "vendor L3 callback blocked"; exit 1; }'
-for hook in ("20-firewall", "20-nat", "01-ipv6", "03-lanv6", "08-switch_lut", "99-set_vlanid"):
+for hook in ("20-firewall", "20-nat", "01-ipv6", "03-lanv6", "08-switch_lut", "25-dnsproxy", "99-set_vlanid"):
     path = "etc/hotplug.d/iface/" + hook
     # A Wi-Fi VLAN reconfiguration may also change the physical table.
     selected_guard = iface_guard.replace("ax53_vendor_allowed", "ax53_vendor_vlan_allowed") if hook == "99-set_vlanid" else iface_guard
-    ipv6_l3_guard = ('if ! { ' + native_l3_gate + '; }; then exit 0; fi ' + native_l3_marker + '\n') if hook in ("01-ipv6", "03-lanv6") else ''
+    ipv6_l3_guard = ('if ! { ' + native_l3_gate + '; }; then exit 0; fi ' + native_l3_marker + '\n') if hook in ("01-ipv6", "03-lanv6", "25-dnsproxy") else ''
     patch(path, [("#!/bin/sh\n", "#!/bin/sh\n" + marker + "\n" + source + "\n" + selected_guard + "\n" + ipv6_l3_guard)])
 # Preserve factory asynchronous behavior; in a managed profile retain the
 # lease for the synchronous wifi command. Its internal descendants still

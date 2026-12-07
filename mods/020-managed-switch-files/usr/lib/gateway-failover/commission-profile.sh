@@ -23,7 +23,7 @@ gf_commission_paths() {
         etc/hotplug.d/switch/65-iptv etc/hotplug.d/switch/99-managed-switch \
         etc/hotplug.d/iface/20-firewall etc/hotplug.d/iface/20-nat \
         etc/hotplug.d/iface/01-ipv6 etc/hotplug.d/iface/03-lanv6 \
-        etc/hotplug.d/iface/08-switch_lut etc/hotplug.d/iface/99-set_vlanid; do
+        etc/hotplug.d/iface/08-switch_lut etc/hotplug.d/iface/25-dnsproxy etc/hotplug.d/iface/99-set_vlanid; do
         printf '%s\n' "$root/$name"
     done
 }

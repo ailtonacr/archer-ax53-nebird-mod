@@ -22,7 +22,7 @@ mkdir -p "$fake_root/etc/rc.d" "$fake_root/etc/dropbear" "$fake_root/www/webpage
 for f in etc/inittab etc/init.d/boot etc/init.d/switch_led etc/init.d/switch etc/hotplug.d/switch/65-iptv lib/iptv/iptv_core.sh lib/iptv/iptv_arch.sh \
     etc/init.d/firewall etc/init.d/nat etc/init.d/network etc/init.d/networkx \
     etc/init.d/dnsmasq etc/init.d/radvd etc/init.d/dhcp6s etc/init.d/qca-nss-ecm etc/init.d/shortcut-fe etc/rc.d/S90nf-shortcut etc/init.d/phyport etc/init.d/sysctl lib/switch/core_phy.sh \
-    etc/hotplug.d/iface/08-switch_lut etc/hotplug.d/iface/99-set_vlanid \
+    etc/hotplug.d/iface/08-switch_lut etc/hotplug.d/iface/25-dnsproxy etc/hotplug.d/iface/99-set_vlanid \
     etc/hotplug.d/iface/20-firewall etc/hotplug.d/iface/20-nat \
     etc/hotplug.d/iface/01-ipv6 etc/hotplug.d/iface/03-lanv6 \
     sbin/giga_lite sbin/jumbo_frame sbin/switch_link_up sbin/switch_link_down sbin/portset \
@@ -126,10 +126,12 @@ for f in tplink.sh qcawificfg80211.sh; do
     sh -n "$fake_root/lib/wifi/$f" || fail "stock Wi-Fi script syntax changed: $f"
 done
 grep -Fq ax53_vendor_vlan_allowed "$fake_root/etc/hotplug.d/iface/99-set_vlanid" || fail "wifi VLAN ownership guard missing"
+grep -Fq AX53_FALLBACK_NETIFD_BOOT_V1 "$fake_root/etc/init.d/network" || fail "pre-PHY fallback netifd boot separation missing"
+grep -Fq AX53_NATIVE_L3_BOOT_POLICY "$fake_root/etc/hotplug.d/iface/25-dnsproxy" || fail "dnsproxy native L3 guard missing"
 for f in firewall nat network networkx dnsmasq radvd dhcp6s qca-nss-ecm shortcut-fe; do
     grep -Fq AX53_GATEWAY_VENDOR_GUARD_V1 "$fake_root/etc/init.d/$f" || fail "native service guard missing: $f"
 done
-for f in 20-firewall 20-nat 01-ipv6 03-lanv6 08-switch_lut 99-set_vlanid; do
+for f in 20-firewall 20-nat 01-ipv6 03-lanv6 08-switch_lut 25-dnsproxy 99-set_vlanid; do
     grep -Fq AX53_GATEWAY_VENDOR_GUARD_V1 "$fake_root/etc/hotplug.d/iface/$f" || fail "native callback guard missing: $f"
 done
 

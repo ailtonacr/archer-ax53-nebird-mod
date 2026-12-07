@@ -322,7 +322,8 @@ fallback_reset_gate() {
         case "$(cat "$DATA/transaction.step" 2>/dev/null)" in
             'pending:takeover reset-vid1-start'|'pending:takeover reset-normalize-fence'|\
             'pending:takeover reset-fence'|'pending:takeover reset-enable-local-wan'|\
-            'pending:takeover reset-direct-fallback'|'pending:takeover reset-close-wan-test') ;;
+            'pending:takeover reset-direct-fallback'|'pending:takeover reset-close-wan-test'|\
+            'pending:takeover rebuild-fallback-l3') ;;
             *) return 1;;
         esac
     else

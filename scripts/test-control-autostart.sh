@@ -187,7 +187,6 @@ case "$1" in
     verify-fenced) [ -f "$d/fenced.marker" ];;
     rebuild-fallback-l3)
         [ -f "$d/fenced.marker" ] || exit 1
-        gf_boot_id_record "$d/transaction.boot"
         : > "$d/l3.marker"
         printf 'l3-rebuilt\n' >> "$GF_DATA_ROOT/fb-trace";;
     verify-takeover) [ -f "$d/fenced.marker" ] && [ -f "$d/l3.marker" ];;
@@ -199,13 +198,17 @@ MOCK2
 chmod +x "$GF_LIB_ROOT/board-adapter"
 # Use mode=lab so commission-profile host paths are not required, while still
 # exercising the exact fail-closed transaction seal, boot ID, pre-PHY fence,
-# control boot restore, 360s DHCP wait (exit 75), and L3 completion flow.
+# control boot restore, 360s DHCP wait (exit 75), lab-recover supervisor
+# request, and transactional L3/journal/transaction.boot finalization.
+. "$LIB/vendor-guard.sh"
 sed 's/^mode=.*/mode=lab/' "$d/config" > "$tmp/lab-policy"
 cp "$tmp/lab-policy" "$d/config"
-rm -f "$d/control.profile" "$d/fenced.marker" "$d/l3.marker" "$GF_DATA_ROOT/fb-trace"
+rm -f "$d/control.profile" "$d/fenced.marker" "$d/l3.marker" "$GF_DATA_ROOT/fb-trace" \
+    "$GF_RUN_ROOT/ax53-managed-switch.boot-ready" "$GF_RUN_ROOT/ax53-phy.boot-ready"
 printf 'pending:return\n' > "$d/journal"
 printf '99 install primary %s %s\n' "$(gf_vid1_profile_digest "$d")" 12345678-1234-1234-1234-123456789abc > "$d/vid1.owner"
-# Without a valid transaction.seal, boot-policy-stage and boot-fallback-fence MUST fail closed.
+# Without a valid transaction.seal, netifd boot, boot-policy-stage and boot-fallback-fence MUST fail closed.
+reject ax53_vendor_fallback_netifd_boot_allowed
 reject sh "$CLI" boot-policy-stage
 reject sh "$CLI" boot-fallback-fence
 # Stage a valid prior-boot transaction snapshot.
@@ -214,23 +217,71 @@ cp "$d/board.conf" "$d/transaction.board"
 cp "$GF_DATA_ROOT/managed-switch/config" "$d/transaction.managed"
 printf '12345678-1234-1234-1234-123456789abc\n' > "$d/transaction.boot"
 gf_txn_digest "$d" > "$d/transaction.seal"
+# P0: Pre-PHY netifd boot is allowed ONLY before managed-switch/PHY boot-ready,
+# while all conflicting stock writers and hotplugs remain blocked.
+ax53_vendor_fallback_netifd_boot_allowed
+reject ax53_vendor_policy_allows
+reject ax53_vendor_allowed
+reject ax53_vendor_vlan_allowed
 # Now boot-policy-stage defers cleanly and boot-fallback-fence fences pre-PHY.
 sh "$CLI" boot-policy-stage
 sh "$CLI" boot-fallback-fence
 [ "$(cat "$GF_DATA_ROOT/fb-trace")" = "$(printf 'fence-prephy\ncontrol-boot')" ]
 [ "$(cat "$d/journal")" = pending:takeover ]
+gf_boot_id_record "$GF_RUN_ROOT/ax53-managed-switch.boot-ready"
+# Once managed-switch boot-ready is published, pre-PHY netifd boot gate closes.
+reject ax53_vendor_fallback_netifd_boot_allowed
 # boot-control is an idempotent no-op after pre-PHY fallback fence.
 sh "$CLI" boot-control
+gf_boot_id_record "$GF_RUN_ROOT/ax53-phy.boot-ready"
+# P1 (lab mode): boot-fallback-pending and request-fallback-boot-monitor work in lab,
+# arming lab-recover (never auto) and tick never mutates lab.
+sh "$CLI" boot-fallback-pending
+sh "$CLI" request-fallback-boot-monitor
+[ "$(cat "$GF_RUN_ROOT/gateway-failover.monitor-request")" = lab-recover ]
+sh "$CLI" tick
+[ ! -e "$d/l3.marker" ]
 # Before 360s uptime, boot-fallback-l3 returns exit code 75 (DHCP safety wait).
 printf '120.50 100.00\n' > "$tmp/clock"
 rc=0
 GF_CLOCK_FILE="$tmp/clock" sh "$CLI" boot-fallback-l3 || rc=$?
 [ "$rc" -eq 75 ]
 [ ! -e "$d/l3.marker" ]
-# At >= 360s uptime, boot-fallback-l3 rebuilds L3/DHCP and stabilizes FAILOVER.
+# At >= 360s uptime, boot-fallback-l3 rebuilds L3/DHCP, writes stable:FAILOVER,
+# and commits transaction.boot to current boot.
 printf '361.25 300.00\n' > "$tmp/clock"
 GF_CLOCK_FILE="$tmp/clock" sh "$CLI" boot-fallback-l3
 [ "$(cat "$d/journal")" = stable:FAILOVER ]
 [ -f "$d/l3.marker" ]
+[ "$(cat "$d/transaction.boot")" = "$(gf_boot_id_current)" ]
 grep -q '^FAILOVER ' "$GF_RUN_ROOT/gateway-failover.state"
-echo 'PASS: automatic FAILOVER/interrupted boot recovery (pre-PHY fence, 360s DHCP wait, L3 restore)'
+sh "$CLI" clear-lab-recover-request
+[ ! -e "$GF_RUN_ROOT/gateway-failover.monitor-request" ]
+reject sh "$CLI" boot-fallback-pending
+# P1 (transactional crash #1): crash AFTER rebuild-fallback-l3, BEFORE stable:FAILOVER.
+printf 'pending:takeover\n' > "$d/journal"
+printf '12345678-1234-1234-1234-123456789abc\n' > "$d/transaction.boot"
+sh "$CLI" boot-fallback-pending
+before_lines=$(wc -l < "$GF_DATA_ROOT/fb-trace")
+GF_CLOCK_FILE="$tmp/clock" sh "$CLI" boot-fallback-l3
+[ "$(wc -l < "$GF_DATA_ROOT/fb-trace")" -eq "$before_lines" ]
+[ "$(cat "$d/journal")" = stable:FAILOVER ]
+[ "$(cat "$d/transaction.boot")" = "$(gf_boot_id_current)" ]
+# P1 (transactional crash #2): crash AFTER stable:FAILOVER, BEFORE transaction.boot commit.
+printf '12345678-1234-1234-1234-123456789abc\n' > "$d/transaction.boot"
+sh "$CLI" boot-fallback-pending
+GF_CLOCK_FILE="$tmp/clock" sh "$CLI" boot-fallback-l3
+[ "$(cat "$d/transaction.boot")" = "$(gf_boot_id_current)" ]
+# Never trust stable:FAILOVER if live verify-takeover fails.
+printf '12345678-1234-1234-1234-123456789abc\n' > "$d/transaction.boot"
+rm -f "$d/l3.marker"
+reject env GF_CLOCK_FILE="$tmp/clock" sh "$CLI" boot-fallback-l3
+[ "$(cat "$d/transaction.boot")" = 12345678-1234-1234-1234-123456789abc ]
+# Tampered platform.conf (seal mismatch) must fail closed, and control.key is untouched.
+cp "$d/platform.conf" "$tmp/plat-orig"
+printf '# tamper\n' >> "$d/platform.conf"
+reject sh "$CLI" boot-fallback-pending
+reject env GF_CLOCK_FILE="$tmp/clock" sh "$CLI" boot-fallback-l3
+cp "$tmp/plat-orig" "$d/platform.conf"
+cmp -s "$tmp/key-before" "$d/control.key"
+echo 'PASS: P0 pre-PHY netifd separation, P1 lab fallback recovery, and P1 transactional journal/boot consistency'

@@ -27,6 +27,44 @@ ax53_vendor_policy_allows() {
     fi
     return 0
 }
+# Narrow pre-PHY boot gate allowing ONLY stock netifd to create base Linux
+# interfaces (br-lan, eth1.4094) during an armed FAILOVER/interrupted cold
+# boot BEFORE S99managed-switch and S99zphyport run. All other stock services,
+# runtime network commands, ASIC writers and iface hotplugs remain blocked.
+ax53_vendor_fallback_netifd_boot_allowed() {
+    local data="${GF_DATA_ROOT:-/tp_data}/gateway-failover"
+    local lib="${GF_LIB_ROOT:-/usr/lib/gateway-failover}"
+    local run="${GF_RUN_ROOT:-/var/run}" mode journal current ready f
+    [ "$(ax53_vendor_managed_state)" = active ] || return 1
+    for f in "$run/ax53-lock-recovery.lock" "$run/gateway-failover.arm.pending" \
+        "$run/gateway-failover.monitor-request" "$run/gateway-failover.monitor-active" \
+        "$data/../managed-switch/transition.pending" \
+        "$data/control.pending" "$data/vid1.pending" "$data/control-boot.intent"; do
+        [ ! -e "$f" ] && [ ! -L "$f" ] || return 1
+    done
+    . "$lib/process-lock.sh" || return 1
+    . "$lib/transaction-profile.sh" || return 1
+    . "$lib/native-l3-boot.sh" || return 1
+    . "$lib/offload-boot.sh" || return 1
+    . "$lib/control-autostart.sh" || return 1
+    [ "$(gf_lock_state "$run/gateway-failover.runner")" = absent ] || return 1
+    [ "$(gf_native_l3_boot_read "$data/native-l3-boot.conf")" = l2-only ] || return 1
+    [ "$(gf_offload_boot_read "$data/offload-boot.conf")" = software-only ] || return 1
+    [ "$(gf_control_autostart_read "$data/control-autostart.conf")" != manual ] || return 1
+    [ -f "$data/config" ] && [ ! -L "$data/config" ] || return 1
+    mode=$(sed -n 's/^mode=//p' "$data/config") || return 1
+    case "$mode" in auto|lab) ;; *) return 1;; esac
+    journal=$(gf_journal_read "$data/journal") || return 1
+    case "$journal" in stable:FAILOVER|pending:takeover|pending:return) ;; *) return 1;; esac
+    gf_transaction_matches "$data" && gf_boot_id_changed "$data/transaction.boot" || return 1
+    current=$(gf_boot_id_current) || return 1
+    for f in "$run/ax53-managed-switch.boot-ready" "$run/ax53-phy.boot-ready"; do
+        if [ -e "$f" ] || [ -L "$f" ]; then
+            ready=$(gf_boot_id_read "$f" 2>/dev/null) || return 1
+            [ "$ready" != "$current" ] || return 1
+        fi
+    done
+}
 ax53_vendor_vlan_allowed() {
     ax53_vendor_allowed vlan
 }
