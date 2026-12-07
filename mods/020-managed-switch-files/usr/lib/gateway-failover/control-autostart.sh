@@ -69,9 +69,8 @@ gf_control_boot_ready() {
 # not just the narrower ASIC ownership identity. Never emit the key or its
 # standalone hash; only the composite digest is returned.
 gf_control_boot_digest() (
-    set -o pipefail || return 1
-    local d="$1" f h digest
-    digest=$(
+    local d="$1" f h digest inputs
+    inputs=$(
         {
             printf '%s\n' AX53-CONTROL-BOOT-V2
             for f in board.conf platform.conf config native-l3-boot.conf offload-boot.conf control-autostart.conf control.key ../managed-switch/config; do
@@ -85,8 +84,9 @@ gf_control_boot_digest() (
             else
                 printf '%s=stock\n' "$f"
             fi
-        } | sha256sum
+        }
     ) || return 1
+    digest=$(printf '%s\n' "$inputs" | sha256sum) || return 1
     digest=${digest%% *}
     case "$digest" in ''|*[!0-9a-f]*) return 1;; esac
     [ "${#digest}" -eq 64 ] || return 1

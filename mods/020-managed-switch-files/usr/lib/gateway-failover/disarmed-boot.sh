@@ -93,13 +93,16 @@ gf_boot_disarmed_gate() {
         [ -d "$backup" ] && [ ! -L "$backup" ] || return 1
         gf_txn_regular "$backup/board.conf" && cmp -s "$backup/board.conf" "$data/board.conf" || return 1
         gf_txn_regular "$backup/managed.conf" && cmp -s "$backup/managed.conf" "$data/../managed-switch/config" || return 1
+        if ! gf_boot_absent "$backup/control-boot.intent"; then
+            record=$(gf_control_boot_intent_read "$backup/control-boot.intent") || return 1
+            [ "$record" = "$(gf_control_boot_digest "$data") $boot_intent" ] || return 1
+        fi
         if ! gf_boot_absent "$backup/vid1.owner"; then
             gf_vid1_owner_matches "$backup/vid1.owner" "$GF_CONTROL_VID" "$boot_digest" || return 1
             record=$(gf_vid1_intent_read "$backup/vid1.owner") || return 1
             boot_previous=${record##* }
         else
-            record=$(gf_control_boot_intent_read "$backup/control-boot.intent") || return 1
-            [ "$record" = "$(gf_control_boot_digest "$data") $boot_intent" ] || return 1
+            [ ! -z "${record:-}" ] && [ "$record" = "$(gf_control_boot_digest "$data") $boot_intent" ] || return 1
             boot_previous=$boot_intent
         fi
     fi

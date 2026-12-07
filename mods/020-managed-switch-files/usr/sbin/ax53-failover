@@ -78,6 +78,16 @@ acquire() {
     }
     trap 'gf_lock_release "$LOCK" || :' EXIT
     trap 'exit 1' HUP INT TERM PIPE
+    # Do not invalidate the desired-state seal of an interrupted automatic
+    # enrollment. Status, stop and explicit recovery remain available.
+    case "${requested_command:-}" in
+        set-network-profile|set-native-l3-boot-policy|set-offload-boot-policy|set-wan-led-policy|set-control-boot-policy|set-observe|set-disabled|set-auto|set-auto-return|set-lab|authorize-auto)
+            [ ! -e "$DATA/gateway-failover/control-boot.intent" ] && [ ! -L "$DATA/gateway-failover/control-boot.intent" ] || die "automatic control boot pending"
+            if [ -e "$SWITCH_PENDING" ] || [ -L "$SWITCH_PENDING" ]; then
+                [ -f "$SWITCH_PENDING" ] && [ ! -L "$SWITCH_PENDING" ] || die "invalid switch intent"
+                case "$(cat "$SWITCH_PENDING")" in boot-reconcile:*) die "boot recovery pending";; esac
+            fi;;
+    esac
     # An unresolved physical migration blocks configuration and ownership
     # changes, but not inspection or stopping a monitor.
     case "${requested_command:-}" in

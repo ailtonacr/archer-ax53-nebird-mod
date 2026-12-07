@@ -193,6 +193,10 @@ gf_boot_archive_disarmed "$data"
 [ ! -e "$data/control-boot.intent" ] && [ ! -e "$data/vid1.pending" ]
 [ -f "$backup/control-boot.intent" ] && [ -f "$backup/vid1.pending" ]
 gf_boot_disarmed_gate "$data" "$run"
+printf 'changed after archive\n' >> "$data/platform.conf"
+reject gf_boot_disarmed_gate "$data" "$run"
+cp "$tmp/platform" "$data/platform.conf"
+gf_boot_disarmed_gate "$data" "$run"
 rm "$managed/transition.pending"
 reject gf_boot_disarmed_gate "$data" "$run"
 echo 'PASS: disarmed boot recovery, automatic interrupted enrollment, board ABI, ownership, archive and native lock'
