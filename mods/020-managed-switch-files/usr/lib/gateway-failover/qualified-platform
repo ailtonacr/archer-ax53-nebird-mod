@@ -186,12 +186,16 @@ require_intent() {
     record_step "$2"
 }
 snapshot_profile() {
-    gf_lock_owned_by_ancestor "$RUN/ax53-network.lock" || return 1
-    gf_journal_is "$DATA/journal" pending:takeover || return 1
-    rules=$(gf_rules_read) && gf_policy_precedence "$rules" || return 1
-    rtl_verify primary "$control" && gf_l3_off && gf_probe_verify &&
-        "$QUAL" verify-native-services-off && "$QUAL" verify-l3-off || return 1
-    gf_transaction_snapshot "$DATA" && record_step snapshot-profile
+    gf_lock_owned_by_ancestor "$RUN/ax53-network.lock" || { echo "snapshot-profile: network lock not owned" >&2; return 1; }
+    gf_journal_is "$DATA/journal" pending:takeover || { echo "snapshot-profile: journal not pending:takeover" >&2; return 1; }
+    rules=$(gf_rules_read) || { echo "snapshot-profile: ip rule read failed" >&2; return 1; }
+    gf_policy_precedence "$rules" || { echo "snapshot-profile: ip policy precedence check failed" >&2; return 1; }
+    rtl_verify primary "$control" || { echo "snapshot-profile: ASIC layout not primary" >&2; return 1; }
+    gf_l3_off || { echo "snapshot-profile: fallback L3 not off" >&2; return 1; }
+    gf_probe_verify || { echo "snapshot-profile: primary probe rules/routes invalid" >&2; return 1; }
+    "$QUAL" verify-native-services-off || { echo "snapshot-profile: native services not off" >&2; return 1; }
+    "$QUAL" verify-l3-off || { echo "snapshot-profile: board L3-off verification failed" >&2; return 1; }
+    gf_transaction_snapshot "$DATA" && record_step snapshot-profile || { echo "snapshot-profile: durable snapshot write failed" >&2; return 1; }
 }
 fallback_boot_gate() {
     local expected="$1"

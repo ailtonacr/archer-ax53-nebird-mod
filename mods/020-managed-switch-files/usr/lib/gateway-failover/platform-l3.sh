@@ -483,7 +483,7 @@ gf_policy_precedence() {
         $1!~/^[0-9]+:$/ {bad=1;next}
         {
             p=$1; sub(/:$/,"",p); p+=0
-            if(p==0){if($0!~/^0:[[:space:]]+from all lookup local$/ || ++local_count!=1)bad=1;next}
+            if(p==0){if(NF!=5||$1!="0:"||$2!="from"||$3!="all"||$4!="lookup"||$5!="local"||++local_count!=1)bad=1;next}
             if(p<second && p!=first)bad=1
             if(p!=first && p!=second)for(i=2;i<NF;i++)
                 if(($i=="lookup"||$i=="table")&&$(i+1)==table)bad=1
@@ -499,9 +499,9 @@ gf_routing_verify() {
     gf_rule_matches "$(gf_rule_at "$rules" "$((GF_RULE+1))")" "$((GF_RULE+1))" "$GF_WAN_IP/32" &&
     printf '%s\n' "$routes" | awk -v lan="$GF_LAN" -v wan="$GF_WAN" -v gw="$GF_UPSTREAM" -v net="$GF_NET" -v upstream_net="$GF_WAN_NET" '
         NF==0 {next}
-        $0=="default via " gw " dev " wan {seen["default"]++;next}
-        $0==upstream_net " dev " wan " scope link" {seen["wan"]++;next}
-        $0==net " dev " lan " scope link" {seen["lan"]++;next}
+        NF==5 && $1=="default" && $2=="via" && $3==gw && $4=="dev" && $5==wan {seen["default"]++;next}
+        NF==5 && $1==upstream_net && $2=="dev" && $3==wan && $4=="scope" && $5=="link" {seen["wan"]++;next}
+        NF==5 && $1==net && $2=="dev" && $3==lan && $4=="scope" && $5=="link" {seen["lan"]++;next}
         {bad=1}
         END{exit !(seen["default"]==1&&seen["wan"]==1&&seen["lan"]==1&&!bad)}'
 }

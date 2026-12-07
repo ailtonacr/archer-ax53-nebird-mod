@@ -713,3 +713,21 @@ Limites: não há prova física de port link, isolamento desde power-on, GF2/LED
 | Estado ambíguo/adulterado (`remove`, symlink, selo/digest inválido, `stable:FAILOVER` 3-UUID sem `rebuild-fallback-l3`, recibo inválido em `auto`) | Inconsistente ou estrangeiro | Não (fail-closed) | Bloqueia `netifd`, fencing e PHY; preserva evidências para intervenção explícita |
 
 **Validação:** `sh scripts/test-control-autostart.sh` (regressões 3-UUID + wipe de `/var/run`) PASS; `python3 scripts/check-build-gate.py CHECKLIST.md --phase build` PASS; `make test-md5-fix test` em Docker offline RC=0 (50s).
+
+## 2026-12-07 — Build11: correção do takeover manual, diagnósticos, contenção de locks e otimização de boot
+
+1. **Takeover manual (`iproute2-ss3.3.0` com espaços finais):**
+   - Reproduzida a falha real do Build10 (`manual-takeover` falhando antes de `snapshot-profile`, sem criar `transaction.*`): o `iproute2-ss3.3.0` embarcado emite um espaço final em `0:\tfrom all lookup local `, fazendo falhar o regex ancorado `$0!~/^0:[[:space:]]+from all lookup local$/` em `gf_policy_precedence` (`platform-l3.sh`).
+   - Auditoria completa de todos os parsers encontrou o mesmo risco de comparação de linha inteira (`$0 == ...`) em `gf_routing_verify` (`platform-l3.sh`) e `owned_rules` (`board-qualification`). Os três parsers foram convertidos para validação estrita por campos AWK (`NF==5` e tokens exatos), preservando o comportamento fail-closed.
+
+2. **Diagnósticos estruturados de transição:**
+   - `transition.sh` (`gf_step`) registra `transition_diag op=... step=... rc=... elapsed_s=...` no stderr e syslog ao falhar qualquer etapa; `qualified-platform` (`snapshot_profile`) emite a pré-condição exata que falhou; `ax53-failover` (`transition`) persiste o resumo volátil em `/var/run/gateway-failover.last-error` (exibido em `ax53-failover diagnostics`), sem segredos nem escrita em flash.
+
+3. **Contenção de locks e prioridade administrativa:**
+   - Adicionado sinalizador volátil `/var/run/ax53-admin.waiting.<pid>` verificado por `gf_admin_waiting_present` (`process-lock.sh`): comandos administrativos (`stop-monitor`, `set-lab`, `manual-takeover`, etc.) aguardam de forma limitada (até 15s) apenas locks vivos (`live`, nunca stale/unknown/maintenance), enquanto `supervise` e `tick ... supervised` cedem a vez sem iniciar novas amostragens. Nenhum lock ativo é removido e nenhuma mutação física é interrompida.
+
+4. **Instrumentação monotônica e otimização do boot NORMAL:**
+   - `gf_boot_mark` grava marcos monotônicos em `/var/run/ax53-boot-timing.log` (exibidos em `ax53-failover diagnostics`) para `S20`, `S99managed-switch`, `S99zphyport` (`boot-control`/`boot-phy`) e `S99zzgateway-failover`.
+   - Eliminadas varreduras redundantes no boot NORMAL: `gf_vid1_migrate` removeu 6 leituras ASIC duplicadas (~13s economizados mantendo leitura pré-escrita em `vid1_write` e pós-escrita em `gf_vid1_migrate`); `boot-phy` removeu `adapter_ok` duplicado antes de `owned_boot` (~2,2s); `etc/init.d/gateway-failover` e `etc/init.d/managed-switch` usam `runner-policy` em vez de `status` (~4s); `supervise` reduz o poll ocioso para 1s. A espera DHCP de 360s na recuperação em FAILOVER permanece intacta.
+
+5. **Validação:** `sh scripts/test-control-autostart.sh` PASS; `python3 scripts/check-build-gate.py CHECKLIST.md --phase build` PASS; `make test-md5-fix test` em Docker offline RC=0 (54s). Homologação física (`B03`, `B04`, `D01–D07`) continua pendente no equipamento real.

@@ -23,9 +23,9 @@ gf_vid1_migrate() {
     case "$direction" in install|remove) ;; *) return 1;; esac
     case "$control" in ''|0*|*[!0-9]*) return 1;; esac
     [ "${#control}" -le 4 ] && [ "$control" -ge 6 ] && [ "$control" -le 4093 ] || return 1
+    vid1_gate "$control" || return 1
+    current=$(vid1_read "$control") || return 1
     while [ "$n" -le 3 ]; do
-        vid1_gate "$control" || return 1
-        current=$(vid1_read "$control") || return 1
         case "$direction:$current" in
             install:primary|remove:stock)
                 # Completion requires independently verified physical state.
@@ -40,9 +40,9 @@ EOF
         # Persist intent BEFORE any mutation. A failed or interrupted setter
         # leaves the durable intent and must be reclassified explicitly.
         vid1_record "$control" "$direction" "$current" || return 1
-        vid1_gate "$control" && [ "$(vid1_read "$control")" = "$current" ] || return 1
         vid1_write "$control" "$object" "$target" || return 1
         vid1_gate "$control" && [ "$(vid1_read "$control")" = "$expected" ] || return 1
+        current=$expected
         n=$((n+1))
     done
     return 1

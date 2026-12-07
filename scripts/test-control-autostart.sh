@@ -370,3 +370,50 @@ sh "$CLI" boot-fallback-fence
 [ "$(cat "$d/journal")" = pending:takeover ]
 cmp -s "$tmp/key-before" "$d/control.key"
 echo 'PASS: 3-UUID consecutive power-loss regressions (vid1.pending, control.pending=boot, stable:FAILOVER pre-commit)'
+
+# Build11 regressions: iproute2 trailing-space parsers, admin lock priority,
+# structured transition diagnostics, and monotonic boot timing log.
+. "$LIB/platform-l3.sh"
+gf_l3_load "$d/platform.conf"
+real_rules=$(printf '0:\tfrom all lookup local \n10305:\tfrom 172.24.0.2 to 1.1.1.1 lookup 204 \n10306:\tfrom 172.24.0.2 to 8.8.8.8 lookup 204 \n32766:\tfrom all lookup main \n32767:\tfrom all lookup default \n')
+gf_policy_precedence "$real_rules"
+bad_rule0=$(printf '0:\tfrom all lookup local extra \n32766:\tfrom all lookup main \n')
+reject gf_policy_precedence "$bad_rule0"
+bad_prio=$(printf '0:\tfrom all lookup local \n5000:\tfrom all lookup main \n')
+reject gf_policy_precedence "$bad_prio"
+bad_table=$(printf '0:\tfrom all lookup local \n20000:\tfrom all lookup 203 \n')
+reject gf_policy_precedence "$bad_table"
+# Route table verification with iproute2 trailing spaces.
+gf_rules_read() {
+    printf '0:\tfrom all lookup local \n10303:\tfrom 172.24.0.0/24 lookup 203 \n10304:\tfrom 192.168.0.250 lookup 203 \n32766:\tfrom all lookup main \n'
+}
+gf_table_read() {
+    printf 'default via 192.168.0.1 dev eth1.4094 \n192.168.0.0/24 dev eth1.4094 scope link \n172.24.0.0/24 dev br-lan scope link \n'
+}
+gf_routing_verify
+gf_table_read() {
+    printf 'default via 192.168.0.1 dev eth1.4094 extra \n192.168.0.0/24 dev eth1.4094 scope link \n172.24.0.0/24 dev br-lan scope link \n'
+}
+reject gf_routing_verify
+# Admin lock priority: live admin marker makes supervised tick yield without grabbing lock,
+# and stop-monitor waits cleanly for a brief live lock holder instead of starving.
+rm -rf "$GF_RUN_ROOT"/*
+gf_identity "$$" > "$GF_RUN_ROOT/ax53-admin.waiting.$$"
+gf_admin_waiting_present "$GF_RUN_ROOT"
+rm -f "$GF_RUN_ROOT/ax53-admin.waiting.$$"
+reject gf_admin_waiting_present "$GF_RUN_ROOT"
+printf 'observe\n' > "$GF_RUN_ROOT/gateway-failover.monitor-request"
+(
+    gf_lock_acquire "$GF_RUN_ROOT/ax53-network.lock" "$GF_RUN_ROOT/ax53-lock-recovery.lock"
+    sleep 1
+    gf_lock_release "$GF_RUN_ROOT/ax53-network.lock"
+) &
+holder=$!
+sleep 0.2 2>/dev/null || :
+sh "$CLI" stop-monitor
+wait "$holder"
+[ ! -e "$GF_RUN_ROOT/gateway-failover.monitor-request" ]
+# Boot timing mark writes volatile monotonic log.
+gf_boot_mark test-phase
+grep -q ' test-phase$' "$GF_RUN_ROOT/ax53-boot-timing.log"
+echo 'PASS: Build11 iproute2 trailing-space parsers, admin lock priority, and boot timing instrumentation'

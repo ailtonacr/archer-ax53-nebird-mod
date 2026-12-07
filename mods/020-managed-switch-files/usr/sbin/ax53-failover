@@ -70,12 +70,34 @@ read_conf() {
     [ "$fail_samples" -ge 2 ] && [ "$recovery_samples" -ge 2 ] || die "insufficient hysteresis"
 }
 acquire() {
+    local admin_wait="" admin_id="" attempts=0 rc=0
     mkdir -p "$RUN"
-    gf_lock_acquire "$LOCK" "$MAINTENANCE" || {
-        rc=$?
+    case "${requested_command:-}" in
+        stop-monitor|set-lab|set-auto|set-observe|set-disabled|set-auto-return|manual-takeover|manual-return|authorize-auto|set-network-profile|set-wan-led-policy|set-control-boot-policy|set-offload-boot-policy|set-native-l3-boot-policy|reconcile-normal|reconcile-fallback|recover-isolated|recover-primary|restore-*|install-vid1|remove-vid1|prepare-*|boot-*)
+            admin_id=$(gf_identity "$$" 2>/dev/null) || admin_id=""
+            if [ -n "$admin_id" ]; then
+                admin_wait="$RUN/ax53-admin.waiting.$$"
+                printf '%s\n' "$admin_id" > "$admin_wait" 2>/dev/null || admin_wait=""
+            fi;;
+    esac
+    trap 'if [ -n "${admin_wait:-}" ]; then rm -f "$admin_wait"; fi' EXIT
+    trap 'exit 1' HUP INT TERM PIPE
+    while :; do
+        rc=0
+        gf_lock_acquire "$LOCK" "$MAINTENANCE" || rc=$?
+        [ "$rc" -eq 0 ] && break
+        if [ -n "$admin_wait" ] && [ "$rc" -eq 75 ] && [ "$attempts" -lt 15 ] &&
+            [ ! -e "$MAINTENANCE" ] && [ ! -L "$MAINTENANCE" ] &&
+            [ "$(gf_lock_state "$LOCK")" = live ]; then
+            attempts=$((attempts + 1))
+            sleep 1
+            continue
+        fi
+        if [ -n "$admin_wait" ]; then rm -f "$admin_wait"; admin_wait=""; fi
         echo "network controller busy or lock recovery required" >&2
         exit "$rc"
-    }
+    done
+    if [ -n "$admin_wait" ]; then rm -f "$admin_wait"; admin_wait=""; fi
     trap 'gf_lock_release "$LOCK" || :' EXIT
     trap 'exit 1' HUP INT TERM PIPE
     # Do not invalidate the desired-state seal of an interrupted automatic
@@ -228,20 +250,36 @@ transition() {
         *) die "transition requires lab or auto ownership";;
     esac
     adapter_ok || die "board adapter not qualified"
-    rm -f "$RUN/ax53-wan-led.state" || :
+    rm -f "$RUN/ax53-wan-led.state" "$RUN/gateway-failover.last-error" || :
     # Durable intent precedes any hardware mutation. Interrupted transitions
     # require explicit reconciliation; boot must never blindly retry.
     gf_journal_write "$JOURNAL" "pending:$direction" || die "cannot persist journal"
     sync || die "cannot sync transition intent"
+    t0=$(monotonic_now)
+    diag_tmp=$(mktemp "$RUN/gateway-failover.diag.XXXXXX") || diag_tmp=""
     result=0
-    bounded_adapter 180 "$direction" || result=$?
+    if [ -n "$diag_tmp" ]; then
+        bounded_adapter 180 "$direction" 2>"$diag_tmp" || result=$?
+    else
+        bounded_adapter 180 "$direction" || result=$?
+    fi
     if [ "$result" -eq 42 ] && [ "$direction" = return ] && bounded_adapter 25 verify-takeover; then
+        [ -z "$diag_tmp" ] || rm -f "$diag_tmp"
         gf_journal_write "$JOURNAL" stable:FAILOVER || die "cannot persist journal"
         phase=FAILOVER; reset_samples; save_state
         say "primary WAN trial failed; verified AX53 contingency restored"
         return 0
     fi
-    if [ "$result" -eq 0 ] && bounded_adapter 25 "verify-$direction"; then
+    verify_rc=0
+    if [ "$result" -eq 0 ]; then
+        if [ -n "$diag_tmp" ]; then
+            bounded_adapter 25 "verify-$direction" 2>>"$diag_tmp" || verify_rc=$?
+        else
+            bounded_adapter 25 "verify-$direction" || verify_rc=$?
+        fi
+    fi
+    if [ "$result" -eq 0 ] && [ "$verify_rc" -eq 0 ]; then
+        [ -z "$diag_tmp" ] || rm -f "$diag_tmp"
         case "$direction" in takeover) next=FAILOVER;; return) next=NORMAL;; esac
         gf_journal_write "$JOURNAL" "stable:$next" || die "cannot persist journal"
         sync || die "cannot sync transition completion"
@@ -252,8 +290,19 @@ transition() {
         fi
         say "transition verified: $next"
     else
+        t1=$(monotonic_now)
+        dt=$((t1 - t0))
+        [ "$dt" -ge 0 ] || dt=0
+        detail=""
+        if [ -n "$diag_tmp" ] && [ -s "$diag_tmp" ]; then
+            detail=$(tail -n 4 "$diag_tmp" | tr '\n' ';' | sed 's/;*$//')
+            cat "$diag_tmp" >&2
+        fi
+        [ -z "$diag_tmp" ] || rm -f "$diag_tmp"
+        summary="direction=$direction rc=$result verify_rc=$verify_rc elapsed_s=$dt journal=pending:$direction detail=${detail:-none}"
+        atomic "$RUN/gateway-failover.last-error" "$summary" || :
         phase=ERROR; reset_samples; action=blocked; save_state
-        say "transition failed; pending journal retained, manual reconciliation required"
+        say "transition failed ($summary); pending journal retained, manual reconciliation required"
         return 1
     fi
 }
@@ -321,6 +370,9 @@ publish_supervised_led_sample() {
 }
 tick() {
     local tick_source="${2:-}"
+    if [ "$tick_source" = supervised ] && gf_admin_waiting_present "$RUN"; then
+        return 0
+    fi
     acquire
     read_conf
     if [ -n "${1:-}" ] && [ "$mode" != "$1" ]; then return 0; fi
@@ -423,9 +475,12 @@ supervise() {
     trap 'exit 0' HUP INT TERM
     selected=none
     while :; do
+        if gf_admin_waiting_present "$RUN"; then
+            sleep 1; continue
+        fi
         requested=$(cat "$MONITOR_REQUEST" 2>/dev/null) || requested=none
         case "$requested" in observe|auto|lab-recover) ;; *)
-            rm -f "$MONITOR_ACTIVE"; selected=none; sleep 2; continue;;
+            rm -f "$MONITOR_ACTIVE"; selected=none; sleep 1; continue;;
         esac
         if snapshot=$("$0" runner-policy); then
             set -- $snapshot
@@ -763,6 +818,7 @@ case "${1:-}" in
         ;;
     boot-policy-stage)
         [ "$#" -eq 1 ] || die "unexpected boot-policy-stage arguments"
+        gf_boot_mark S20:boot-policy-stage
         if [ "$DATA" = /tp_data ]; then
             awk '$2=="/tp_data" && $3=="ubifs"{n++}END{exit !(n==1)}' /proc/mounts || die "persistent data unavailable"
         fi
@@ -946,6 +1002,7 @@ case "${1:-}" in
         ;;
     boot-control)
         [ "$#" -eq 1 ] || die "unexpected boot-control arguments"
+        gf_boot_mark S99zphyport:boot-control:start
         if [ "$DATA" = /tp_data ]; then
             awk '$2=="/tp_data" && $3=="ubifs"{n++}END{exit !(n==1)}' /proc/mounts || die "persistent data unavailable"
         fi
@@ -1040,6 +1097,7 @@ case "${1:-}" in
         ;;
     boot-phy)
         [ "$#" -eq 1 ] || die "unexpected boot-phy arguments"
+        gf_boot_mark S99zphyport:boot-phy:start
         if [ "$DATA" = /tp_data ]; then
             awk '$2=="/tp_data" && $3=="ubifs"{n++}END{exit !(n==1)}' /proc/mounts || die "persistent data unavailable"
         fi
@@ -1063,13 +1121,13 @@ case "${1:-}" in
             [ ! -e "$f" ] && [ ! -L "$f" ] || die "unresolved boot transaction"
         done
         freeze_writers diagnostic
-        adapter_ok || die "control topology not qualified before PHY"
         [ "$(gf_lock_state "$RUNNER")" = absent ] || die "monitor must not start before PHY"
-        # The stock init command has a separate, lock-bound entrypoint for
-        # this one operation. Never bypass its ordinary runtime writer guard.
+        # owned_boot independently verifies board-qualification preflight right
+        # before setup_ports; re-verify adapter_ok right after PHY activation.
         /etc/rc.d/S99zphyport owned_boot || die "owned PHY start failed"
         adapter_ok || die "control topology changed during PHY activation"
         gf_boot_id_record "$RUN/ax53-phy.boot-ready" || die "cannot publish PHY receipt"
+        gf_boot_mark S99zphyport:boot-phy:done
         ;;
     install-vid1|remove-vid1|restore-vid1-normal-boot)
         [ "$#" -eq 2 ] && [ "$2" = --confirmed-local-lab ] || die "independent local lab required"
@@ -1375,7 +1433,14 @@ case "${1:-}" in
         ;;
     diagnostics)
         # Read only; no config creation or secret disclosure.
-        bounded_adapter 25 diagnostics ;;
+        bounded_adapter 25 diagnostics
+        if [ -f "$RUN/gateway-failover.last-error" ] && [ ! -L "$RUN/gateway-failover.last-error" ]; then
+            printf 'last_transition_error=%s\n' "$(cat "$RUN/gateway-failover.last-error")"
+        fi
+        if [ -f "$RUN/ax53-boot-timing.log" ] && [ ! -L "$RUN/ax53-boot-timing.log" ]; then
+            printf '%s\n' '--- boot timing (monotonic seconds) ---'
+            cat "$RUN/ax53-boot-timing.log"
+        fi ;;
     lock-status)
         printf 'network=%s\nrunner=%s\nmaintenance=%s\n'             "$(gf_lock_state "$LOCK")" "$(gf_lock_state "$RUNNER")" "$(gf_lock_state "$MAINTENANCE")"
         printf 'freeze=%s\n' "$(gf_owner_state "$ARM")"

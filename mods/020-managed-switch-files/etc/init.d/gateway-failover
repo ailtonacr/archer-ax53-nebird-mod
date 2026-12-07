@@ -7,6 +7,7 @@ CLI=/usr/sbin/ax53-failover
 boot() {
     . /usr/lib/gateway-failover/process-lock.sh || return 1
     . /usr/lib/gateway-failover/control-autostart.sh || return 1
+    gf_boot_mark S99zzgateway-failover:start
     desired=$("$CLI" control-boot-policy) || return 1
     if [ "$desired" != manual ] && "$CLI" boot-fallback-pending >/dev/null 2>&1; then
         gf_control_boot_ready /var/run || return 1
@@ -15,6 +16,7 @@ boot() {
         if [ "$rc" -eq 75 ]; then
             "$CLI" request-fallback-boot-monitor || return 1
             logger -t ax53-failover "fallback L3 deferred until DHCP safety window completes; supervisor armed"
+            gf_boot_mark S99zzgateway-failover:deferred-360s
             return 0
         elif [ "$rc" -ne 0 ]; then
             logger -t ax53-failover "fallback L3 boot recovery refused (rc=$rc)"
@@ -27,11 +29,14 @@ boot() {
             logger -t ax53-failover "saved policy retained; effective observation continues"
     fi
     start
+    rc=$?
+    gf_boot_mark S99zzgateway-failover:done
+    return "$rc"
 }
 start() {
     "$CLI" init || return 1
-    status=$("$CLI" status) || return 1
-    mode=$(printf '%s\n' "$status" | sed -n 's/^mode=//p')
+    snapshot=$("$CLI" runner-policy) || return 1
+    mode=${snapshot%% *}
     case "$mode" in
         observe|auto) ;;
         disabled|lab) stop; return $?;;

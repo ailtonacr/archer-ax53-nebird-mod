@@ -215,3 +215,31 @@ gf_native_switch_lock_init() (
     fi
     [ -f "$file" ] && [ ! -L "$file" ]
 )
+
+# Volatile monotonic boot timing log (zero flash writes, bounded to 64 lines).
+gf_boot_mark() {
+    local phase="$1" run="${GF_RUN_ROOT:-/var/run}" log up
+    log="$run/ax53-boot-timing.log"
+    [ -d "$run" ] && [ ! -L "$log" ] || return 0
+    if [ -f "$log" ] && [ "$(wc -l < "$log" 2>/dev/null || echo 0)" -ge 64 ]; then
+        return 0
+    fi
+    up=$(awk 'NR==1&&$1~/^[0-9]+([.][0-9]+)?$/{print $1;exit}' "${GF_CLOCK_FILE:-/proc/uptime}" 2>/dev/null) || up=0
+    printf '%s %s\n' "${up:-0}" "$phase" >> "$log" 2>/dev/null || :
+}
+
+# Check whether a live administrative CLI is waiting for ax53-network.lock so
+# supervised periodic sampling yields cleanly without starving admin commands.
+gf_admin_waiting_present() (
+    set +f
+    local run="${1:-${GF_RUN_ROOT:-/var/run}}" f state
+    for f in "$run"/ax53-admin.waiting.*; do
+        [ -e "$f" ] || [ -L "$f" ] || continue
+        state=$(gf_owner_state "$f")
+        case "$state" in
+            live) return 0;;
+            stale) rm -f "$f" 2>/dev/null || :;;
+        esac
+    done
+    return 1
+)

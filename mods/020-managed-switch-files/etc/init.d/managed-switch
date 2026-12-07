@@ -8,11 +8,13 @@ STOP=5
 boot()
 {
     . /usr/lib/gateway-failover/process-lock.sh || return 1
+    gf_boot_mark S99managed-switch:start
     ready=/var/run/ax53-managed-switch.boot-ready
     [ ! -L "$ready" ] || return 1
     if [ -e "$ready" ]; then [ -f "$ready" ] && rm -f "$ready" || return 1; fi
     start boot || return 1
-    gf_boot_id_record "$ready"
+    gf_boot_id_record "$ready" || return 1
+    gf_boot_mark S99managed-switch:done
 }
 
 start()
@@ -46,8 +48,8 @@ start()
         [ ! -e "$file" ] && [ ! -L "$file" ] || return 1
     done
     # Never reset a commissioned or interrupted gateway layout during boot.
-    status=$(/usr/sbin/ax53-failover status) || return 1
-    mode=$(printf '%s\n' "$status" | sed -n 's/^mode=//p')
+    snapshot=$(/usr/sbin/ax53-failover runner-policy) || return 1
+    mode=${snapshot%% *}
     if [ "$mode" = auto ] || [ "$mode" = lab ]; then
         [ "${1:-}" != boot ] || return 1
         /etc/init.d/gateway-failover start
