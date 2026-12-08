@@ -80,7 +80,7 @@ gf_boot_disarmed_gate() {
         boot_owner_present=yes
     fi
     if [ "$intent" != none ]; then
-        [ "${intent%% *}" = "$(gf_control_boot_digest "$data")" ] || return 1
+        gf_control_boot_intent_matches "$data" "$intent" "${intent##* }" || return 1
         [ -z "$boot_previous" ] || [ "$boot_previous" = "${intent##* }" ] || return 1
         boot_previous=${intent##* }
         boot_auto_interrupted=yes
@@ -95,14 +95,14 @@ gf_boot_disarmed_gate() {
         gf_txn_regular "$backup/managed.conf" && cmp -s "$backup/managed.conf" "$data/../managed-switch/config" || return 1
         if ! gf_boot_absent "$backup/control-boot.intent"; then
             record=$(gf_control_boot_intent_read "$backup/control-boot.intent") || return 1
-            [ "$record" = "$(gf_control_boot_digest "$data") $boot_intent" ] || return 1
+            gf_control_boot_intent_matches "$data" "$record" "$boot_intent" || return 1
         fi
         if ! gf_boot_absent "$backup/vid1.owner"; then
             gf_vid1_owner_matches "$backup/vid1.owner" "$GF_CONTROL_VID" "$boot_digest" || return 1
             record=$(gf_vid1_intent_read "$backup/vid1.owner") || return 1
             boot_previous=${record##* }
         else
-            [ ! -z "${record:-}" ] && [ "$record" = "$(gf_control_boot_digest "$data") $boot_intent" ] || return 1
+            [ ! -z "${record:-}" ] && gf_control_boot_intent_matches "$data" "$record" "$boot_intent" || return 1
             boot_previous=$boot_intent
         fi
     fi
