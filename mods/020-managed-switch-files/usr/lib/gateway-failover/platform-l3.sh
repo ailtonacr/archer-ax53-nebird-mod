@@ -688,6 +688,32 @@ gf_wan_process_events() {
     return "$last_rc"
 }
 
+# Called under the existing controller lock, only for stable fallback.
+# An absent client or interrupted apply is work even if no event remains.
+gf_wan_runtime_work_pending() {
+    local event
+    [ "$GF_WAN_MODE" = dhcp ] || return 1
+    [ ! -e "$GF_RUN/wan.reconcile" ] && [ ! -L "$GF_RUN/wan.reconcile" ] || return 0
+    gf_l3_wan_dhcp_pid >/dev/null 2>&1 || return 0
+    for event in "$GF_RUN/dhcp-events"/ev-*; do
+        [ -f "$event" ] && [ ! -L "$event" ] && return 0
+    done
+    return 1
+}
+
+gf_wan_service_runtime() {
+    [ "$GF_WAN_MODE" = dhcp ] || return 0
+    if ! gf_l3_wan_dhcp_pid >/dev/null 2>&1 ||
+        [ -e "$GF_RUN/wan.reconcile" ] || [ -L "$GF_RUN/wan.reconcile" ]; then
+        # Reacquire rather than assuming a vanished client still owns a valid
+        # lease. Reconcile old kernel resources before starting a new client.
+        gf_l3_wan_dhcp_stop &&
+            gf_wan_deconfig_apply &&
+            gf_l3_wan_dhcp_start || return 1
+    fi
+    gf_wan_process_events runtime
+}
+
 gf_upstream_address_valid() {
     LC_ALL=C awk -v ip="$1" -v network="$GF_WAN_NET" -v gateway="$GF_UPSTREAM" -v fallback="$GF_WAN_IP" '
         function ipv4(s,a,i){if(split(s,a,".")!=4)return 0;for(i=1;i<=4;i++)if(a[i]!~/^(0|[1-9][0-9]?[0-9]?)$/||a[i]+0>255)return 0;return 1}
