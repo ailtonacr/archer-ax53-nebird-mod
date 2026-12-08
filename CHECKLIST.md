@@ -2,24 +2,17 @@
 
 Atualizado: 2026-12-07. Branch: feat/managed-switch-router-on-a-stick. Build9 instalado, baseline/LED físico validados; Build10 código de persistência e boot automático desarmado implementado/testado offline, sem novo artefato.
 
-**Reabertura pós-2cab267 (candidato Build14):** refatoração GF3/DHCP do
-commit publicado não recebeu aceite integrado. A15, A12 e A13 continuam
-Parciais; B01/B02/B05/B06 exigem revalidação da revisão presente. Build13
-permanece artefato histórico verificado, NÃO contém as correções GF3. C01/C02
-não são evidência do Build14. A execução local de `make test-md5-fix test`
-falhou inicialmente porque o `rootfs` de desenvolvimento é esparso; em Docker
-offline (`ax53-recovery-toolchain:562548a`, `--network none`), com o
-`rootfs` completo preservado do Build13 montado somente para leitura,
-**`make test-md5-fix test` passou RC0** após corrigir uma expectativa de DNS
-de teste obsoleta (`server=1.1.1.1` versus `server=1.1.1.1@eth1.4094`),
-status sob contenção e regressões GF3/GF2. Log:
-`/tmp/opencode/ax53-suite-fullroot.log`. B01/B02 foram reabertos na tabela
-para a revisão atual; B05/B06/C01/C02 ainda exibem evidências **históricas
-do Build13**, não aceite do Build14. Não converter mock em qualificação ARM
-nem gerar firmware enquanto B01/B02 de software estiverem Parciais. A decisão
-de fases aprovada permite A07/A10–A13/A15/A17/B03/B04 físicos permanecerem
-abertos para um candidato desarmado, preservando integralmente instalação e
-produção bloqueadas.
+**Build14 — revisão de software no `bf0556d` (2026-12-08):** B01 e B02 foram
+concluídos para o escopo de software após a suíte integral Docker RC=0 e
+revisão dos caminhos de supervisão, mutação, deadline DHCP, recuperação,
+GF3 e boot. Log atual:
+`/tmp/opencode/ax53-suite-bf0556d-review.log` (`TEST_RC=0`, `HOST_RC=0`).
+Build13 permanece evidência histórica e não contém o código atual. B05 foi
+atualizado para esta revisão; B06 (freeze Build14) e C01/C02 ainda dependem
+da preparação, compilação e reextração independentes. A decisão de fases de
+06/12 permite os critérios que realmente requerem ARM/peer/PHY/bancada ficarem
+pendentes para um candidato desarmado; nenhum mock ou build conclui instalação
+ou produção.
 
 **Revisão dos gates diferidos para o candidato Build14 (sem promover status):**
 A07 (mapa Linux e tráfego), A10 (readback autoritativo e VIDs omitidos),
@@ -97,11 +90,11 @@ Os critérios A/B preservados permanecem no tracker, com fase definida pela deci
 
 | ID | Status | Trabalho | Evidência atual / critério para concluir |
 | --- | --- | --- | --- |
-| B01 | Parcial | Cobertura de testes | Build13: suíte offline RC0, evidência histórica. Candidato Build14: teste integrado do reconciliador real com adaptador de kernel privado cobre bound, renew, novo IP/gateway, leasefail, callback de outra geração/sem identidade, falha parcial e reacquire; `make test-md5-fix test` deve passar novamente após as alterações mais recentes. Testes de callback udhcpc ARM e bancada não foram executados; não inferir aceitação física de mocks. Continuação pós-8c1f5f5: regressões adicionais de parada/retomada do cliente, limpeza da fila com inode preservado, callback atrasado, falha de leitura do kernel, retorno a partir de WAN degradada e compensação. Cópias verificadas dos trechos de código em sandbox x86_64: quatro grupos de supervisão/IPv4/fila/processo + matriz reduzida de retorno + callback atrasado, todos PASS em sh e BusyBox ash. Não é execução da suíte do repositório nem ARM. Reexecutar suíte completa no host. Continuação após 097dce3: teste real de fila administrativa com processos privados, argumentos/RC, admissão de filho do supervisor e geração obsoleta; testes de boot V4 sem chave e compatibilidade V3. Cópia conferida por FNV-1a da fila final (33ee41ff), subset process-lock (3b1d1e88), teste (3a5b51fd), lógica de boot (f73903e7) e hash (1a50fa54): PASS em sh e BusyBox ash x86_64. Adaptados o worker/identidade init e parsers locais; não substituem a suíte Docker nem ABI ARM. Revisão após b766209: novas regressões para retorno manual RC42, falha de publicação de lease, drenagem DHCP em pausas curtas, HTTP 403/503 e argumentos wget/qualificação explícita. Executado em sandbox x86_64: função controller_pause copiada e conferida FNV-1a 15da0d0, PASS em sh/BusyBox ash para pausas de 1s e prioridade de comandos; teste de /proc/self/stat e $! antes de exec, PASS nos dois shells; regex HTTP 403 rejeita 503 e dígitos no URL, PASS. Não é suíte integral nem ABI ARM. |
-| B02 | Parcial | Revisão técnica ponta a ponta | Build13: revisão concluída historicamente. Candidato Build14: encontrada publicação de `wan.applied` antes de verificar rotas e fallback de leitura por `wan.lease` após publicação interrompida; agora verificação da candidata precede publicação e reconciliação em andamento não aceita recibo/mirror. Removida recuperação implícita de lock com dono morto (filhos podem continuar vivos); `recover-locks --confirmed-quiescent` permanece explícito. Revisão independente integral da versão final e evidência ARM ainda pendentes; não reutilizar aceite Build13. Continuação pós-8c1f5f5: corrigidos encerramento do udhcpc, PID estável com foreground assíncrono, publicação tardia, ack de eventos após processamento, restart/reconciliação da lease em fallback estável, verificação de retorno degradado e erros de leitura. Centralização integral (um controlador persistente), boot NORMAL independente de autenticação e revisão da integração final ainda não demonstrados. Host MCP indisponível; sem build. Continuação após 097dce3: implementada admissão de comandos de runtime na fila do supervisor init, worker síncrono com lock de hardware existente, sem replay de geração antiga; DHCP somente publisher, consumo periódico independente da amostragem; status padrão somente leitura, --verify explícito; LED lab em amostrador independente; boot NORMAL usa preflight-local sem chave/HTTP/nonce, intenção V4 não inclui credenciais, V3 histórico verificável com chave antiga. Revisão direcionada e testes isolados concluídos, revisão integral/execução no alvo ainda pendentes. Revisão estática após b766209 corrigiu falso sucesso no retorno compensado, diferenciação entre fallback degradado estável e takeover novo, relógio persistente de drenagem DHCP, falhas de cleanup/publicação e ack, identidade DHCP obrigatória com barreira antes de exec, admissão de órfão comprovado apenas no recovery, falha de publicação da fila, status HTTP 503 para transporte indisponível após autenticação e parsing específico de 403. Pendência identificada: lease/timestamp recebidos ainda não controlam expiração independente de callback; revisar contrato temporal e testar perda de evento. Revisão integral e suíte final ainda não concluídas. |
+| B01 | Concluído | Cobertura de testes | **Checkout `bf0556d` (2026-12-08):** `make test-md5-fix test` passou RC=0 no Docker isolado `ax53-recovery-toolchain:562548a` (`--network none`, 2 CPU/2 GiB), com o rootfs completo do Build13 montado somente para leitura. Evidência: `/tmp/opencode/ax53-suite-bf0556d-review.log`, `TEST_RC=0`, `HOST_RC=0`. Inclui `test-controller-queue.sh` e integração de lease cobrindo publisher+consumer, atribuição/publicação concorrente da sequência, bound/renew, mudança IP/gateway, leasefail, expiração sem callback, fila/identidade obsoletas, falha parcial/compensação, recuperação de recibo Build13 sem `expires_at`, recibo duplicado e compatibilidade estática. HMAC/GF3, staging OpenWrt e testes build/context também passam. Teste de ARM BusyBox 1.19.4 e validação física não foram executados; continuam pendências de A13/A15/A12 e D, não evidência mock. |
+| B02 | Concluído | Revisão técnica ponta a ponta | **Revisão do checkout `bf0556d` (2026-12-08):** inspeção estática dos caminhos de despacho/supervisor, admissão e lock comum, transições/journal/compensação, publicação e consumo DHCP, timeout/descendentes, boot NORMAL sem dependência GF3 e retorno degradado. CLI após `rcS` encaminha mutações ao supervisor init por fila com geração PID/start-time, argumentos preservados, RC/stdout/stderr e sem replay em troca de geração; workers síncronos conservam `ax53-network.lock`, enquanto o callback DHCP somente publica. Eventos são verificados contra identidade viva, deadline monotônico e recursos reais; recibo aplicado só é aceito após verificação, e recuperação de formato antigo sem deadline descarta/reconcilia estado em vez de prolongá-lo. Revisão cruzada com as regressões reais `test-controller-queue.sh`, `test-wan-dhcp-reconciliation.sh`, `test-control-autostart.sh`, `test-disarmed-boot.sh`, `test-gateway-transition.sh`, `test-gateway-failover.sh`, `test-gateway-health-cgi.sh` e suíte integral RC=0. Não foi encontrado defeito de software aberto no escopo revisado. Isso não prova ABI ARM, exclusão de writer binário/filhos stock nem segurança física do ASIC; esses critérios permanecem nos A/B/D físicos correspondentes, sem promoção por mocks. |
 | B03 | Pendente | Plano e acesso de recovery independente | SSH Ubuntu e AX53 recuperados via host-ssh dependem do Proxmox/VM100; não constituem recovery independente. Recovery Kit montado em `~/projects/router_turbo/ax53-recovery-kit/` (`stock.bin`, `ax53_recovery.pub`, backup protegido `ax53-build2-config-backup.tar.gz` SHA256 `74262387e573d2fb9c9ca5850d4f4079d087e55e0c67a8b4a5abe33cfe91ecb7`, `RECOVERY-README.txt` e `SHA256SUMS` verificados), além do roteiro em `docs/BENCH-QUALIFICATION-RUNBOOK.md` (Bloco 1). Faltam: copiar o `.bin` do Build 2 para a estação externa e validar acesso/TFTP físico em LAN2–4 sem Proxmox. |
 | B04 | Pendente | Validar bancada física | Sequência agrupada de bancada de homologação (A07, A10–A15, A17 sem tocar trunk ativo sem B03) documentada em `docs/BENCH-QUALIFICATION-RUNBOOK.md` (Bloco 2); execução física pendente. Reorganização aprovada e aplicada: runtime integrado em D01–D06; provas pré-build independentes continuam obrigatórias. |
-| B05 | Concluído | Documentação e rastreabilidade final | Build9: documentação do incidente, mitigação e contrato de reconciliação registrados no tracker e GATEWAY-FAILOVER.md; Obsidian permanece canônico. **Histórico anterior:** Checklist, `docs/FAILOVER-HANDOFF.md`, `docs/GATEWAY-FAILOVER.md`, `docs/BENCH-QUALIFICATION-RUNBOOK.md`, `docs/CHECKLIST-REORG-PROPOSAL.md` e AI Memory atualizados com kits offline (`ax53-recovery-kit`, `ax53-vlan99-staging-kit` + `OPENWRT-PROXMOX-APPLY.txt`), evidência SSH Build 2 (`ax53-live-ssh-audit.vq73PS`), qualificação ARMv7 real GF2/runtime (`ax53-live-arm-gf2.VFmJnl`), fix OpenWrt BusyBox `ip` (`f2454e4`) e `make test` RC0. Obsidian sincronizado anteriormente pelo operador; nota de atualização registrada no AI Memory. Aceite de documentação para geração: decisão de fases, evidências e restrições registradas neste tracker e runbooks; documentação de homologação e autorização permanece obrigatória em D07. |
+| B05 | Concluído | Documentação e rastreabilidade final | Build14 software: critérios B01/B02 e decisão de três fases atualizados em CHECKLIST.md e GATEWAY-FAILOVER.md; Obsidian `Infraestrutura/Homelab/Redes/ax53-gf3-revisao-2026-12-07.md` e nota AI Memory atualizados com evidência atual. A suite integral RC=0, revisão dos fluxos e pendências ARM/físicas são discriminadas, sem herdar aceite Build13. Runbook de laboratório e D01–D07 continuam sendo os critérios de instalação/produção; nenhum teste físico alegado. |
 | B06 | Pendente | Congelar candidato final | **Build13 congelado (07/12/2026):** workspace `~/projects/router_turbo/ax53-final-build13-ab18f76` a partir do commit `ab18f7614b6a6aea608ff183b288e22acaee81d1`, archive SHA256 `da2910942b98b70c06dc9e9c66075dc9f107dc7a425f7edee5381cc7676b6a93`, toolchain imutável `sha256:70eeb9accaa839cddfe1a49225ed6f22f5446917038d4a55c2c1e01fde03b1b7`, base stock `5051c0bb...` e recibo ARM `a94f2e6b...`, sem rede. **Build14:** congelamento do novo HEAD ainda pendente; manifesto Build13 não qualifica a revisão atual. |
 
 ## C — Build final (somente após A/B concluídos)
@@ -148,7 +141,7 @@ Visão auxiliar por componente, sem criar ou eliminar gates. **Concluído** aqui
 | A25 / política e indicador web | Concluído | Pendente | Refresh automático primário e fallback integrado com budgets; LED físico permanece stock, propriedade/cadência ainda não qualificadas Prova on-target pendente em D06. |
 | A26 / UI | Concluído | Pendente | Editor/exportação e CAS implementados, suite RC0; transporte/CSRF e concorrência reais Prova on-target pendente em D01. |
 | A28 / preparação final | Concluído | Concluído | Workspace congelado `9d91db1`, manifesto v2, `stock_decrypted.bin` e imagem Docker verificados |
-| B01/B02 / testes e auditoria integrados | Concluído | Parcial | Suite offline e `make firmware` RC0; provas físicas pendentes em bancada/D |
+| B01/B02 / testes e auditoria integrados | Concluído | Parcial | B01/B02 concluídos para software no checkout `bf0556d`: suite completa Docker RC0 e revisão estática ponta a ponta; B03/B04/D01–D07 e contratos ARM/peer físico permanecem pendentes |
 
 ## Visão auxiliar de pendências (software vs. externo vs. físico)
 
@@ -156,14 +149,13 @@ Separação explícita das pendências reais após a rodada de auditoria e conso
 
 | Categoria | Quantidade / Itens | Estado real |
 | --- | --- | --- |
-| Código faltante | **0** | Nenhum |
-| Código incompleto | **0** | Nenhum |
-| Integração faltante | **0** | Nenhuma (`restore-fallback`, `init.d` stop, UI error recovery, lints fechados) |
-| Defeito concreto de software | **0** | Todos os defeitos das auditorias e revisão P0/P1 (netifd pré-PHY, lab recovery, consistência transacional, traps ash) corrigidos e testados |
-| Dependência externa bloqueada | **0** | Nenhuma (`A14` concluído com GNU `timeout` 9.1 ARMv7 e recibo verificado) |
-| Validação ARM / operador pendente | **3** (`A13`, `A15`, `A18`) | Contratos `vconfig`/`arping` no ARM; peer físico GF2 no ARM; revalidação pré-ativação de reservas no ambiente |
-| Homologação física em bancada | **17** (`A07`, `A10`–`A12`, `A16`–`A26`, `B03`, `B04`, `D01`–`D07`) | Estação de recovery independente LAN2–4 (`B03`), bancada pré-build (`B04`), mapa Linux/tráfego/isolamento VID1/writers binários/cold boot/LED/UI reais e homologação da imagem (`D01`–`D07`) |
-| Build candidato e verificação offline | **3 concluídos para Build13** (`B06`, `C01`, `C02`) | Build13 gerado (`ab18f76`, SHA256 `fa31030d...`, `OOM=0`) e verificado por reextração independente (`BUILD13_INDEPENDENT_VERIFY_PASS`); pronto para instalação manual; produção exige todos `A–D` |
+| Código faltante | **0 conhecido no escopo de Build14** | B01/B02 revisão atual concluída; novas falhas descobertas reabrem esses itens antes de qualquer build |
+| Código incompleto | **0 conhecido no escopo de Build14** | Testes integrados DHCP/supervisor/GF3 e suite completa RC=0 em `bf0556d`; não significa qualificação ARM/ASIC |
+| Integração faltante de software | **0 conhecida no escopo de Build14** | Publisher → fila → supervisor → worker → reconciliador exercitado; boot local e staging GF3 cobertos offline |
+| Defeito concreto de software | **0 conhecido após revisão `bf0556d`** | Full suite e revisão de mutações, deadline lease, geração, journal, queue e recuperação aprovadas; qualquer nova falha reabre B01/B02 |
+| Validação ARM / hardware pendente | A13/A15 e itens físicos A07/A10–A12/A16–A26 | BusyBox ARMv7 1.19.4/GF3 corrente, peer OpenWrt, PHY/ASIC, tráfego e exclusividade física não foram executados nesta rodada |
+| Homologação física em bancada | B03, B04, D01–D07 e critérios on-target em A | Recovery independente LAN2–4, isolamento e takeover/failback, reboot, LED/UI e autorização de produção permanecem pendentes |
+| Build candidato e verificação offline | Pendente até C01/C02 Build14 | Build13 (`ab18f76`, SHA256 `fa31030d...`) é apenas histórico; Build14 será congelado após commit `bf0556d` e reextraído/verificado independentemente |
 
 ## Evidências e referências
 

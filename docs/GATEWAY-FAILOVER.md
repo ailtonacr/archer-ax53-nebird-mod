@@ -865,3 +865,45 @@ EVIDÊNCIA: controller_pause copiado e conferido por FNV-1a 15da0d0; teste de de
 ## Expiração autônoma DHCP (Build14)
 
 Implementação: prazo absoluto monotônico calculado a partir do timestamp de aquisição e duração do evento, gravado atomicamente nos registros received/applied. Eventos vencidos, futuros ou com duração inválida são recusados; registros aplicados sem prazo válido não constituem autoridade. Supervisor drena renovações válidas antes de recuperar configuração vencida, preservando recursos LAN pelo deconfig existente. A duração máxima DHCP de 4294967295 segundos é tratada conservadoramente como finita, com aritmética awk para evitar overflow de shell ARM. Regressões adicionadas ao teste de reconciliação: renovação na fronteira, callback perdido, evento atrasado, relógio inválido e duração máxima. Validação integrada e homologação física ainda pendentes; sem alteração de rede ativa.
+
+
+## Fechamento dos gates de software B01/B02 — bf0556d (2026-12-08)
+
+**B01 — testes:** `make test-md5-fix test` executado integralmente no checkout
+`bf0556d78c97583d147e37976b029714946672e3`, dentro de
+`ax53-recovery-toolchain:562548a` (`--network none`, 2 CPU/2 GiB). A cópia
+congelada do rootfs Build13 foi montada somente leitura como fixture de
+compatibilidade. Marcadores finais `TEST_RC=0`, `HOST_RC=0`;
+log `/tmp/opencode/ax53-suite-bf0556d-review.log`. A suite inclui publisher
+DHCP → fila → reconciliador, leases renovadas/expiradas e recibos legados,
+fila do supervisor com geração antiga, HMAC/GF3/OpenWrt staged, transições,
+boot, journal, propriedade, preparação/manifesto de build e timeout. São
+testes de software com adaptadores privados, não homologação do AX53.
+
+**B02 — revisão do código atual:** foi percorrido o fluxo de mutação de rede,
+admissão, journal, callbacks, supervisão e boot. O supervisor init é o
+agendador pós-rcS; workers síncronos conservam o lock de rede, requests
+transportam argv/saída/RC e geração PID+start-time, e uma geração obsoleta não
+é reproduzida. O caminho pré-supervisor é síncrono sob o mesmo lock. O callback
+udhcpc apenas publica; o consumidor valida origem/generation, idade da lease,
+modo/journal e propriedade antes de reconciliar. O recibo applied é publicado
+após verificar o kernel; recuperação de aplicação parcial/falha remove somente
+recursos próprios. Boot NORMAL usa preflight local sem depender da autenticação
+GF3, enquanto operação automática continua qualificada. A análise não encontrou
+defeito de software pendente no escopo do candidato.
+
+**Limite explícito:** não executados neste ambiente a ABI BusyBox ARMv7 atual,
+peer OpenWrt real, writers binários/descendentes não cooperantes, readback PHY,
+tráfego, cold boot ou recovery independente. Permanecem nos critérios A13/A15,
+A07/A10–A12/A17, B03/B04 e D01–D07, sem promoção por mock. O fechamento B01/B02
+permite apenas a fase de candidato desarmado; instalação e produção continuam
+com seus gates próprios.
+
+
+## Revisão de software B01/B02 — checkout bf0556d (2026-12-08)
+
+`make test-md5-fix test` passou no checkout exato `bf0556d78c97583d147e37976b029714946672e3`, Docker `ax53-recovery-toolchain:562548a` (`--network none`, 2 CPU/2 GiB), com o rootfs de referência Build13 montado somente leitura. Evidência `/tmp/opencode/ax53-suite-bf0556d-review.log`, marcadores `TEST_RC=0` e `HOST_RC=0`. A suite executa `test-controller-queue.sh` e `test-wan-dhcp-reconciliation.sh` além dos testes build, HMAC/GF3, OpenWrt staged, journal, transições, boot, ownership, offload, UI, packaging e firmware tooling.
+
+Revisão ponta a ponta verificou: (1) após o boot, o supervisor respawn do init agenda mutações e mudanças administrativas; workers síncronos adquirem o lock de rede, preservando serialização com ax53-switch/escritores conhecidos; pedidos carregam argv/stdout/stderr/RC e geração PID/start-time, com geração obsoleta recusada e sem replay em reinício; o caminho pré-supervisor é síncrono e opera sob o mesmo lock. (2) O callback udhcpc é somente publisher; geração e publicação da fila são serializadas; consumidor exige identidade viva, verifica deadline, estado/journal e propriedade real antes de alterar kernel; atualização de lease verifica endereços/rotas antes do recibo aplicado; perda de callback é recuperada por deadline monotônico, e recibo Build13 sem `expires_at` não é adotado como DHCP válido. (3) Transições e recuperação mantêm intent/journal em falha; lock morto não é prova de descendentes encerrados; recuperação manual continua explícita e fail-closed. (4) Boot NORMAL/preflight-local não depende de autenticação GF3; modo auto mantém qualificação/HMAC. (5) GF3 mantém chave/nonce atuais, identidade de papel estável separada do transporte, não faz downgrade por 403 e trata disponibilidade como dado autenticado separado.
+
+Resultado de software: **B01/B02 Concluídos para geração de candidato desarmado**, sem transferir evidência Build13. Não foram executados nesta rodada BusyBox ARMv7 1.19.4 do código atual, peer OpenWrt físico, exclusividade contra binários/writers desconhecidos, PHY/ASIC, tráfego, cold boot ou recovery independente. Esses itens permanecem A07/A10–A13/A15/A17, B03/B04 e D01–D07 conforme sua classificação; nenhum resultado mock os conclui. Build14 ainda exige congelamento B06, build C01 e reextração C02 antes da entrega.
