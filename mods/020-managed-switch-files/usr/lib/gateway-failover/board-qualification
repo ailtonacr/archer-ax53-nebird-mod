@@ -287,11 +287,12 @@ preflight() {
     [ "$(id -u)" = 0 ] || { reject "root UID required"; return 1; }
     firmware_matches || { reject "firmware soft-version/ABI mismatch"; return 1; }
     gf_managed_profile_matches "${GF_DATA_ROOT:-/tp_data}/managed-switch/config" || { reject "managed-switch profile inactive or unsupported"; return 1; }
-    for cmd in ip iptables sysctl sha256sum awk ls timeout wget tr flock mktemp wc cat arping; do
+    for cmd in ip iptables sysctl sha256sum awk ls timeout tr flock mktemp wc cat arping; do
         command -v "$cmd" >/dev/null || { reject "missing required runtime tool: $cmd"; return 1; }
     done
     control_profile_matches || { reject "control.profile missing or differs from board.conf"; return 1; }
     if [ "${1:-}" != local ]; then
+        command -v wget >/dev/null || { reject "missing HTTP health client"; return 1; }
         command -v hexdump >/dev/null || command -v od >/dev/null || { reject "missing hexdump/od nonce tool"; return 1; }
         gf_health_key_ok "$KEY" || { reject "control.key missing or invalid"; return 1; }
     fi
@@ -308,6 +309,9 @@ preflight() {
     native_off || return 1
     local state
     state=$(layout_state) || { reject "authoritative ASIC layout readback failed"; return 1; }
+    if [ "${1:-}" = local ] && [ "$state" != primary ]; then
+        reject "NORMAL boot requires primary layout"; return 1
+    fi
     case "$state" in
         primary) gf_probe_verify || { reject "primary layout without valid control probe route"; return 1; };;
         fallback) gf_probe_available || { reject "fallback layout with unexpected control probe route"; return 1; };;
@@ -577,7 +581,7 @@ recover_control_linux() {
 
 case "${1:-}" in
     preflight) [ "$(control_intent)" = none ] && preflight;;
-    preflight-local) [ "$(control_intent)" = none ] && gf_journal_normal_or_absent "$DATA/journal" && preflight local && layout_matches primary && gf_l3_off;;
+    preflight-local) [ "$(control_intent)" = none ] && gf_journal_normal_or_absent "$DATA/journal" && preflight local && gf_l3_off;;
     verify-fallback-reset) fallback_reset_gate full;;
     verify-fallback-reset-l2) fallback_reset_gate l2-only;;
     control-plan) gf_control_manifest;;
