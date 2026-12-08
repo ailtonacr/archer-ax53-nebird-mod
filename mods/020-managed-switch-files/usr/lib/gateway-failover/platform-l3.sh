@@ -277,13 +277,33 @@ gf_wan_lease_validate() {
         }' </dev/null
 }
 
+# Boot-local monotonic seconds. Never substitute wall time or zero on read failure.
+gf_wan_now() {
+    LC_ALL=C awk 'NR==1 && $1~/^[0-9]+([.][0-9]+)?$/ {sub(/[.].*/,"",$1); print $1; ok=1; exit} END {if(!ok) exit 1}' "${GF_CLOCK_FILE:-/proc/uptime}"
+}
+gf_wan_deadline_live() {
+    local now
+    now=$(gf_wan_now) || return 1
+    LC_ALL=C awk -v now="$now" -v end="$1" 'BEGIN {exit !(end~/^[0-9]+$/ && end+0>now+0)}'
+}
+gf_wan_event_deadline() {
+    local now
+    now=$(gf_wan_now) || return 1
+    # Use awk numeric arithmetic, not 32-bit shell arithmetic. Treat the
+    # infinite DHCP sentinel as a conservative finite upper bound.
+    LC_ALL=C awk -v now="$now" -v ts="$1" -v lease="$2" 'BEGIN {
+        if(ts!~/^[0-9]+$/ || lease!~/^[0-9]+$/ || lease+0<1 ||
+           lease+0>4294967295 || ts+0>now+0 || ts+0+lease+0<=now+0) exit 1
+        printf "%.0f\n", ts+0+lease+0
+    }'
+}
 gf_wan_record_write() {
-    local target="$1" ip="$2" prefix="$3" gw="$4" dns="${5:-}" net tmp
+    local target="$1" ip="$2" prefix="$3" gw="$4" dns="${5:-}" deadline="${6:-}" net tmp
     net=$(gf_wan_lease_validate "$ip" "$prefix" "$gw") || return 1
     mkdir -p "$GF_RUN" || return 1
     tmp=$(mktemp "$target.tmp.XXXXXX") || return 1
-    if ! printf 'wan_ip=%s\nwan_prefix=%s\nwan_net=%s\nupstream_gateway=%s\ndns=%s\n' \
-        "$ip" "$prefix" "$net" "$gw" "$dns" > "$tmp" || ! mv "$tmp" "$target"; then
+    if ! printf 'wan_ip=%s\nwan_prefix=%s\nwan_net=%s\nupstream_gateway=%s\ndns=%s\nexpires_at=%s\n' \
+        "$ip" "$prefix" "$net" "$gw" "$dns" "$deadline" > "$tmp" || ! mv "$tmp" "$target"; then
         rm -f "$tmp"; return 1
     fi
 }
@@ -293,19 +313,20 @@ gf_wan_record_read() {
     [ -f "$f" ] && [ ! -L "$f" ] || return 1
     row=$(awk -F= '
         /^$/ {next}
-        NF!=2 || $1!~/^(wan_ip|wan_prefix|wan_net|upstream_gateway|dns)$/ || seen[$1]++ {bad=1;next}
+        NF!=2 || $1!~/^(wan_ip|wan_prefix|wan_net|upstream_gateway|dns|expires_at)$/ || seen[$1]++ {bad=1;next}
         {v[$1]=$2}
         END {
             if(bad || v["wan_ip"]=="" || v["wan_prefix"]=="" || v["upstream_gateway"]=="") exit 1
             print v["wan_ip"], v["wan_prefix"], v["upstream_gateway"], v["dns"]
         }' "$f") || return 1
-    local ip pre gw dns
+    local ip pre gw dns deadline
     ip=$(printf '%s\n' "$row" | awk '{print $1}')
     pre=$(printf '%s\n' "$row" | awk '{print $2}')
     gw=$(printf '%s\n' "$row" | awk '{print $3}')
     dns=$(printf '%s\n' "$row" | awk '{$1="";$2="";$3="";sub(/^[ ]+/,"");print}')
     net=$(gf_wan_lease_validate "$ip" "$pre" "$gw") || return 1
-    GF_WAN_IP="$ip" GF_WAN_PREFIX="$pre" GF_WAN_NET="$net" GF_UPSTREAM="$gw" GF_WAN_LEASE_DNS="$dns"
+    deadline=$(sed -n 's/^expires_at=//p' "$f") || return 1
+    GF_WAN_IP="$ip" GF_WAN_PREFIX="$pre" GF_WAN_NET="$net" GF_UPSTREAM="$gw" GF_WAN_LEASE_DNS="$dns" GF_WAN_EXPIRES="$deadline"
 }
 
 # Separation of lease lifecycle states:
@@ -322,7 +343,8 @@ gf_wan_applied_save() {
 gf_wan_applied_load() {
     # A stale mirror must not become authority after a torn publication.
     [ ! -e "$GF_RUN/wan.reconcile" ] && [ ! -L "$GF_RUN/wan.reconcile" ] || return 1
-    gf_wan_record_read "$GF_RUN/wan.applied"
+    gf_wan_record_read "$GF_RUN/wan.applied" || return 1
+    [ "$GF_WAN_MODE" != dhcp ] || gf_wan_deadline_live "$GF_WAN_EXPIRES"
 }
 
 # Backwards-compatible aliases used by existing callers/tests:
@@ -530,10 +552,11 @@ gf_wan_deconfig_apply() {
 # Publishes wan.applied ONLY AFTER kernel address + routing updates succeed!
 # On partial failure, compensates cleanly via gf_wan_deconfig_apply.
 gf_wan_lease_apply() {
-    local new_ip="$1" new_prefix="$2" new_gw="$3" new_dns="${4:-}" routing_mode="${5:-auto}"
+    local new_ip="$1" new_prefix="$2" new_gw="$3" new_dns="${4:-}" routing_mode="${5:-auto}" deadline="${6:-}"
     local new_net want_routing=0 rules
     new_net=$(gf_wan_lease_validate "$new_ip" "$new_prefix" "$new_gw") || return 1
-    gf_wan_received_save "$new_ip" "$new_prefix" "$new_gw" "$new_dns" || return 1
+    gf_wan_deadline_live "$deadline" || return 1
+    gf_wan_received_save "$new_ip" "$new_prefix" "$new_gw" "$new_dns" "$deadline" || return 1
     gf_wan_reconcile_mark "applying:$new_ip/$new_prefix:$new_gw" || return 1
 
     if [ "$routing_mode" = active ]; then
@@ -594,7 +617,8 @@ gf_wan_lease_apply() {
     fi
 
     # Publish only after verification, never while the kernel is partial.
-    if ! gf_wan_applied_save "$new_ip" "$new_prefix" "$new_gw" "$new_dns" ||
+    if ! gf_wan_deadline_live "$deadline" ||
+        ! gf_wan_applied_save "$new_ip" "$new_prefix" "$new_gw" "$new_dns" "$deadline" ||
         ! gf_wan_record_read "$GF_RUN/wan.applied"; then
         gf_wan_deconfig_apply >/dev/null 2>&1 || :
         return 1
@@ -636,7 +660,7 @@ gf_wan_event_valid() {
 }
 gf_wan_process_events() {
     local context_mode="${1:-runtime}" qdir="$GF_RUN/dhcp-events" active_id evf
-    local ev="" cid="" iface="" eip="" esub="" egw="" edns="" pre="" rc=0 last_rc=0
+    local ev="" cid="" iface="" eip="" esub="" egw="" edns="" pre="" rc=0 last_rc=0 deadline
     [ "$GF_WAN_MODE" = dhcp ] || return 0
     [ -d "$qdir" ] || return 0
     active_id=$(gf_l3_wan_dhcp_identity 2>/dev/null || echo "")
@@ -676,6 +700,11 @@ gf_wan_process_events() {
                 gf_wan_deconfig_apply || last_rc=1
                 ;;
             bound|renew)
+                if ! deadline=$(gf_wan_event_deadline "$(sed -n 's/^timestamp=//p' "$evf")" "$(sed -n 's/^lease=//p' "$evf")"); then
+                    rm -f "$evf" || return 1
+                    last_rc=1
+                    continue
+                fi
                 if [ -z "$eip" ] || [ -z "$esub" ] || [ -z "$egw" ] || ! pre=$(gf_mask_to_prefix "$esub"); then
                     rm -f "$evf" || return 1
                     last_rc=1
@@ -683,9 +712,9 @@ gf_wan_process_events() {
                 fi
                 rc=0
                 if [ "$context_mode" = claim ]; then
-                    gf_wan_lease_apply "$eip" "$pre" "$egw" "$edns" address-only || rc=$?
+                    gf_wan_lease_apply "$eip" "$pre" "$egw" "$edns" address-only "$deadline" || rc=$?
                 else
-                    gf_wan_lease_apply "$eip" "$pre" "$egw" "$edns" active || rc=$?
+                    gf_wan_lease_apply "$eip" "$pre" "$egw" "$edns" active "$deadline" || rc=$?
                 fi
                 [ "$rc" -eq 0 ] || last_rc="$rc"
                 ;;
@@ -700,11 +729,17 @@ gf_wan_process_events() {
 
 # Called under the existing controller lock, only for stable fallback.
 # An absent client or interrupted apply is work even if no event remains.
+gf_wan_applied_invalid() (
+    # Absence during acquisition is normal; a present but invalid record is work.
+    [ -e "$GF_RUN/wan.applied" ] || [ -L "$GF_RUN/wan.applied" ] || return 1
+    ! gf_wan_applied_load
+)
 gf_wan_runtime_work_pending() {
     local event
     [ "$GF_WAN_MODE" = dhcp ] || return 1
     [ ! -e "$GF_RUN/wan.reconcile" ] && [ ! -L "$GF_RUN/wan.reconcile" ] || return 0
     gf_l3_wan_dhcp_pid >/dev/null 2>&1 || return 0
+    gf_wan_applied_invalid && return 0
     for event in "$GF_RUN/dhcp-events"/ev-*; do
         [ -f "$event" ] && [ ! -L "$event" ] && return 0
     done
@@ -721,7 +756,16 @@ gf_wan_service_runtime() {
             gf_wan_deconfig_apply &&
             gf_l3_wan_dhcp_start || return 1
     fi
-    gf_wan_process_events runtime
+    local rc=0
+    gf_wan_process_events runtime || rc=$?
+    # Drain queued valid renewals first. A lost callback must not leave
+    # expired WAN resources in the kernel even while the client is alive.
+    if gf_wan_applied_invalid; then
+        gf_l3_wan_dhcp_stop &&
+            gf_wan_deconfig_apply &&
+            gf_l3_wan_dhcp_start || return 1
+    fi
+    return "$rc"
 }
 
 gf_upstream_address_valid() {

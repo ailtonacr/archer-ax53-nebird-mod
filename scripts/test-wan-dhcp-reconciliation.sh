@@ -7,6 +7,8 @@ root=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 GF_RUN="$tmp/run"
+GF_CLOCK_FILE="$tmp/clock"
+printf '1.00 2.00\n' > "$GF_CLOCK_FILE"
 GF_CONTROL_IP=192.168.250.1
 mkdir -p "$GF_RUN/dhcp-events"
 cat > "$tmp/profile" <<'EOF'
@@ -69,8 +71,8 @@ ip=$ip
 subnet=255.255.255.0
 router=$gw
 dns=1.1.1.1
-lease=3600
-timestamp=1
+lease=${TEST_LEASE:-3600}
+timestamp=${TEST_TIMESTAMP:-1}
 EOF
 }
 assert_ip() {
@@ -255,6 +257,39 @@ echo 'OK: real lease reconciler with private kernel adapter: renew, address chan
     gf_wan_service_runtime
     [ "$(cat "$tmp/supervision.trace")" = "$(printf 'stop\ndeconfig\nstart\ndrain')" ]
 )
+# A live client with a lost callback must lose expired WAN state.
+(
+    GF_RUN="$tmp/expiry"
+    mkdir -p "$GF_RUN/dhcp-events"
+    gf_l3_wan_dhcp_pid() { return 0; }
+    gf_l3_wan_dhcp_stop() { :; }
+    gf_l3_wan_dhcp_start() { :; }
+    TEST_LEASE=10 TEST_TIMESTAMP=1 publish 00000001 bound '111 222' 192.168.0.91 192.168.0.1
+    gf_wan_process_events
+    grep -Fxq 'expires_at=11' "$GF_RUN/wan.applied"
+    printf '10.00 0.00\n' > "$GF_CLOCK_FILE"
+    gf_wan_applied_load
+    TEST_LEASE=10 TEST_TIMESTAMP=10 publish 00000002 renew '111 222' 192.168.0.91 192.168.0.1
+    printf '11.00 0.00\n' > "$GF_CLOCK_FILE"
+    gf_wan_service_runtime
+    grep -Fxq 'expires_at=20' "$GF_RUN/wan.applied"
+    printf '20.00 0.00\n' > "$GF_CLOCK_FILE"
+    if gf_wan_applied_load; then exit 1; fi
+    gf_wan_runtime_work_pending
+    gf_wan_service_runtime
+    [ ! -e "$GF_RUN/wan.applied" ]
+    [ ! -s "$tmp/wan" ]
+    gf_wan_routing_degraded_verify
+    TEST_LEASE=10 TEST_TIMESTAMP=1 publish 00000003 bound '111 222' 192.168.0.91 192.168.0.1
+    if gf_wan_process_events; then exit 1; fi
+    [ ! -e "$GF_RUN/wan.applied" ]
+    if gf_wan_event_deadline 21 10 || gf_wan_event_deadline 20 0 ||
+        gf_wan_event_deadline 20 4294967296; then exit 1; fi
+    [ "$(gf_wan_event_deadline 20 4294967295)" = 4294967315 ]
+    printf 'bad\n' > "$GF_CLOCK_FILE"
+    if gf_wan_event_deadline 20 10; then exit 1; fi
+)
+printf '1.00 2.00\n' > "$GF_CLOCK_FILE"
 # Read errors are not proof of absent IPv4.
 (
     gf_ip() { return 2; }

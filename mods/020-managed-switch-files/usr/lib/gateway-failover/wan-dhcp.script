@@ -62,8 +62,10 @@ ip_clean=$(sanitize_token "${ip:-}")
 mask_clean=$(sanitize_token "${subnet:-}")
 gw_clean=$(sanitize_token "$gw")
 dns_clean=$(sanitize_token "${dns:-}")
-lease_clean=$(sanitize_token "${lease:-}")
-up_now=$(awk 'NR==1&&$1~/^[0-9]+([.][0-9]+)?$/{sub(/[.].*/,"",$1);print $1;exit}' "${GF_CLOCK_FILE:-/proc/uptime}" 2>/dev/null || echo 0)
+lease_clean="${lease:-}"
+case "$lease_clean" in *[!0-9]*) lease_clean="";; esac
+up_now=$(awk 'NR==1&&$1~/^[0-9]+([.][0-9]+)?$/{sub(/[.].*/,"",$1);print $1;exit}' "${GF_CLOCK_FILE:-/proc/uptime}" 2>/dev/null) || exit 1
+[ -n "$up_now" ] || exit 1
 
 # Serialize assignment AND publication: otherwise a later callback can
 # publish/consume seq N+1 before a delayed callback publishes seq N.
