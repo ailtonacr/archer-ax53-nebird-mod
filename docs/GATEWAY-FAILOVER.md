@@ -929,3 +929,53 @@ match stock bit-for-bit; Build14 identity, runtime source copies, timeout
 ARM receipt, public key and disarmed defaults were checked. This is a software
 candidate only: not flashed, installed or physically qualified. Install gate
 still requires B03 and authorized isolated recovery; production requires A–D.
+
+
+## Build15 — Otimização de desempenho e confiabilidade (pós-58e2378)
+
+### Resumo das alterações implementadas (Checklists 01–07)
+
+1. **Instrumentação monotônica sub-segundo (Checklist 01):**
+   - Novo módulo `/usr/lib/gateway-failover/telemetry.sh` usando `/proc/uptime` em centésimos de segundo (`gf_mono_now`, `gf_mono_diff_ms`), emitindo telemetria estruturada volátil em RAM (`$GF_RUN_ROOT/gateway-failover.telemetry`, truncado em >256 linhas para 192; `$GF_RUN_ROOT/gateway-failover.last-timing`; `$GF_RUN_ROOT/gateway-failover.txn-phases`) e resumo no syslog (`transition_timing`), sem gravação em `/tp_data` e sem chaves/nonces/credenciais.
+   - `transition.sh` (`gf_step`) passou a medir e emitir o tempo individual tanto no sucesso quanto na falha, acumulando fases `prep`, `fence`, `cutover`, `restore`, `verify` e `compensate`.
+   - `ax53-failover` (`transition`, `recover-isolated`, `recover-primary`, `recover-normal`, `diagnostics`) passou a preservar `last_transition_timing` com `total_ms`, `prep_ms`, `outage_ms`, `verify_ms`, `compensate_ms` e `restore_ms` (em recuperação) no sucesso, `RC=42` e falha, além de delimitar `t_post0` logo após `verify-$direction`/`verify-takeover` para que persistência de journal e recibo `lab` não inflam `verify_ms`.
+
+2. **Redução de leituras do ASIC e preflight em processo (Checklist 02):**
+   - `board-qualification` expõe `# AX53-QUAL-SOURCEABLE-V1` (`GF_BOARD_QUAL_SOURCE=1`) para execução em processo a partir do `qualified-platform` (`preflight-classify`, `classify-layout`, `verify-layout-any`), evitando dezenas de subshells repetidos sem alterar a execução standalone em CLI/testes.
+   - `rtl8367s.sh` e `qualified-platform` substituíram sequências de leituras completas alternativas por classificação em captura única (`rtl_classify` em `verify-fenced`, `rtl_normalize_fence`, `recover-return-fence`, `require_recovery`) e rastreamento transacional em memória `GF_TXN_ASIC_STATE` (`rtl_verify_txn`), invalidado via `rtl_invalidate_asic` antes de cada mutação (`rtl_pre_verify`), após `gf_l3_claim`/`gf_l3_start_dns`/`gf_l3_recover`/`gf_l3_wan_dhcp_stop` (inclusive em erro) e antes de toda recuperação.
+   - Readbacks obrigatórios pós-escrita em `rtl8367s.sh` (`rtl_verify`), pós-DHCP em `qualified-platform` e verificação final permanecem sempre leituras vivas ao hardware/driver.
+   - `board-adapter` expõe `# AX53-ADAPTER-SELF-PREFLIGHT-V1`, permitindo ao `ax53-failover` eliminar chamadas redundantes `adapter_ok` e `verify-$direction` externas quando `board-adapter` já concluiu preflight e verificação no próprio passo.
+   - `scripts/collect-rtl-vlan-batch.sh` consolidou `within_budget` em uma única chamada `awk` sobre `/proc/uptime`; `board-qualification` (`native_off`) e `platform-l3.sh` (`gf_l3_stop_dns`) lêem `/proc/[0-9]*/comm` em shell puro sem fork de `ps`/`basename`/`tr`.
+
+3. **Persistência direcionada sem `sync` global por arquivo (Checklist 03):**
+   - `process-lock.sh` introduz `gf_durable_sync`, `gf_durable_install` (`fsync <tmp> && mv && fsync <dir>`) e `gf_durable_remove` (`rm && fsync <dir>`), utilizando `/bin/fsync` do BusyBox 1.19.4 presente no rootfs stock e recuando fail-closed para `sync` global quando `fsync` não existe ou falha (registrando `fallback=1` na telemetria).
+   - Adotado em `process-lock.sh` (`gf_journal_write`, `gf_boot_id_record`), `transaction-profile.sh` (`gf_transaction_snapshot`, `gf_transaction_step_record`), `commission-profile.sh` (`gf_commission_receipt_write` + hashing único via `sha256sum "$@"`), `vid1-transition.sh`, `control-autostart.sh`, `offload-boot.sh`, `native-l3-boot.sh`, `board-qualification` e `ax53-failover`.
+
+4. **DHCP, GF3, ARP e dnsmasq no caminho crítico e cold boot (Checklists 04, 05, 06, 07):**
+   - Polling sub-segundo (`gf_sleep_ms`, `gf_l3_sleep_ms`, `usleep 200000` em `controller_pause`) mantendo compatibilidade com mocks de `sleep` por segundo em testes unitários.
+   - Parser zero-fork de eventos DHCP (`gf_wan_process_events` com `IFS='=' read -r`) após validação estrita de esquema em `gf_wan_event_valid`; `gf_l3_off` consolidado em duas chamadas `iptables -S` (`filter` e `nat`); intervalo de WAN trial (`fo_wan_trial_pause`) reduzido para 500ms com verificação GF3 antes do readback `wan-test`.
+   - `gf_dns_config` passou a incluir `edns-packet-max=1232` e `cache-size=500`; `gf_arp_announce_ip` envia GARP rápido em duas fases (`-U -c 1` e `-A -c 1` com pausa de 100ms); `reconnect-primary` remove vizinho ARP obsoleto (`ip -4 neigh del "$GF_GW" dev "$GF_LAN"`) após reconexão L2.
+   - Cold boot em fallback DHCP (`gf_fallback_dhcp_arp_probe_ready` + `_gf_fallback_probe_pool`): se uptime ≥ 360s, libera diretamente como antes; entre 15s e 359s, exige `br-lan` (`operstate` up/unknown + `carrier=1`), sysfs legível, `arping` funcional e `/proc/net/arp` regular, executa varredura paralela limitada em lotes de 16 do pool `GF_POOL_START..GF_POOL_END` com `-f -w 1 -c 1`, analisa respostas vivas no stdout do `arping` (`reply from <ip> [<mac>]` — essencial com `arp_accept=0` no kernel Linux) combinadas com entradas `0x2` do `/proc/net/arp`, pré-semeia `dhcp.leases` com TTL de 360s, grava `dhcp-pool.probed` vinculado ao UUID do boot, e recua fail-closed para a janela de 360s em qualquer erro de `arping`, sysfs ou cache inválido. `ax53-failover` (`boot-fallback-l3`) carrega explicitamente `platform.conf` antes de chamar `gf_fallback_dhcp_wait_ready`.
+
+### Drift-Report (Build14 `58e2378` vs. Build15 software)
+
+| Dimensão | Build14 (`58e2378`) | Build15 (software atual) | Invariantes preservadas / notas |
+|---|---|---|---|
+| Leituras completas ASIC | ~29 capturas/transição (várias duplas por etapa) | Mock medido: `takeover=7 reads`, `return=8 reads` | Readbacks pós-setter `rtl_verify`, pós-DHCP e `verify-primary-wan-final` mantidos ao vivo; sem cache temporal |
+| Sincronização de disco | `sync` global antes e após `mv` de arquivos críticos | `fsync` em arquivo + diretório (`gf_durable_*`) com fallback para `sync` | Ordem atômica e selo de transação/journal idênticos; falhas de `fsync` recuam para `sync` |
+| Cold boot fallback DHCP | Espera cega de 360s sem RTC | Sonda ARP paralela do pool após 15s + `dhcp.leases` pré-semeado | Falha fechada retorna `1` e preserva janela de 360s; exige `carrier=1`, sysfs e `arping` sem erros |
+| Retorno WAN trial / polling | Pausa de 2s/tentativa; polling 1s em DHCP/dnsmasq/GARP | Pausa WAN trial 500ms; polling 50–200ms (`usleep`/`sleep` decimal) | Mantém assinatura HMAC/GF3, nonce, `expires_at` monotônico, identidade PID/start-time e sem downgrade GF2 |
+| Diagnóstico e telemetria | Durações registradas sobretudo em falha; diagnósticos descartados no sucesso | Telemetria de etapas e resumo `total/prep/outage/verify/compensate/restore` em RAM + syslog em sucesso, RC=42 e falha | Zero gravação em `/tp_data`, sem chaves/nonces, rotação >256→192 linhas |
+
+### Fronteira explícita de evidência, riscos residuais e rollback
+
+- **Evidência atual (x86_64 Docker offline `--network none`, sem rede/hardware real):**
+  - Revisão adversarial independente read-only concluída (`0 CRITICAL`, `1 HIGH`, `2 MEDIUM`, `3 LOW/INFO`), seguida de correção integral e regressões adicionadas em `scripts/test-build15-performance-reliability.sh`.
+  - Suíte integral `make test-md5-fix test` executada após a última edição em `ax53-recovery-toolchain:562548a` com rootfs Build14 montado somente leitura: **`SUITE_RC=0`** (todos os alvos existentes + `test-build15-performance-reliability.sh`), confirmando sintaxe POSIX `sh -n`, contagem `takeover=7 reads` / `return=8 reads`, parse direto de respostas stdout do `arping`, fallback fail-closed de 360s, telemetria sem vazamento de segredos e `recover-normal`.
+  - `python3 scripts/check-build-gate.py CHECKLIST.md --phase build` passou (`RC=0`); `BUILD` permanece `14` e nenhuma imagem `.bin` nova foi gerada.
+- **Pendências fora do alcance x86/mock (exigem bancada ARMv7 + hardware físico antes de instalação/produção):**
+  - Tempos reais em hardware dos fluxos completos (takeover, failback, recuperação, cold boot) no BusyBox 1.19.4 / Linux 4.4.60 ARMv7 e leitura do ASIC RTL8367S com carga real (meta de engenharia: takeover/failback 5–15s, detecção 3–5s, recuperação ≤30s).
+  - Validação ao vivo de continuidade dos clientes (IPv4 DHCP/DNS, TCP/UDP DNS, HTTPS, clientes Wi-Fi/cabeados, GARP no failback emitido pelo OpenWrt VM103, e continuidade / expiração de Router Advertisements e rotas IPv6 entre VM103 e AX53 em contingência).
+  - Todos os gates físicos `A07`, `A10`–`A13`, `A15`, `A17`, `B03`, `B04` e `D01`–`D07`.
+- **Rollback e compatibilidade:**
+  - Nenhuma alteração de formato em `/tp_data` foi feita em `board.conf`, `platform.conf`, `control.key`, `journal` ou recibos `commission`, preservando compatibilidade com estados persistentes do Build14; `GF_FORCE_GLOBAL_SYNC=1` força `sync` global imediato se necessário diagnosticar `fsync` em UBIFS no hardware. Reversão completa de software via `git checkout 58e2378` ou manutenção no Build14 flashado.
