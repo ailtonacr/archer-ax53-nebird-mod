@@ -898,7 +898,7 @@ case "${1:-}" in
         . "$LIB/health-auth.sh"
         . "$LIB/transaction-profile.sh"
         . "$LIB/vid1-transition.sh"
-        gf_control_enrollment_ok "$d" || die "persisted enrollment incomplete"
+        gf_control_topology_ok "$d" || die "persisted topology incomplete"
         [ "$(gf_control_autostart_read "$d/control-autostart.conf")" != manual ] || die "manual enrollment policy"
         [ "$(gf_lock_state "$RUNNER")" = absent ] || die "monitor must not start before recovery"
         journal=$(gf_journal_read "$JOURNAL") || die "invalid durable journal"
@@ -909,6 +909,7 @@ case "${1:-}" in
                 say "desired gateway policy preserved; restoring effective L2 first"
                 ;;
             stable:FAILOVER|pending:takeover|pending:return)
+                gf_control_enrollment_ok "$d" || die "persisted fallback enrollment incomplete"
                 gf_transaction_matches "$d" && gf_boot_id_changed "$d/transaction.boot" &&
                     gf_fallback_pending_state_valid "$d" "$(gf_boot_id_current)" pre-phy ||
                     die "armed non-NORMAL boot lacks verified prior-boot transaction"
@@ -1117,7 +1118,7 @@ case "${1:-}" in
         . "$LIB/transaction-profile.sh"
         if [ "$desired" = legacy ]; then
             # Only adopt an existing complete, explicitly L2-only enrollment.
-            if ! gf_control_enrollment_ok "$d"; then
+            if ! gf_control_topology_ok "$d"; then
                 if [ -e "$d/board.conf" ] || [ -L "$d/board.conf" ] ||
                     [ -e "$d/control.key" ] || [ -L "$d/control.key" ]; then
                     die "existing enrollment incomplete; preserve configuration"
@@ -1125,7 +1126,7 @@ case "${1:-}" in
                 exit 0
             fi
         else
-            gf_control_enrollment_ok "$d" || die "persisted enrollment incomplete"
+            gf_control_topology_ok "$d" || die "persisted enrollment incomplete"
         fi
         gf_control_baseline_ready "$RUN" || die "baseline boot receipt missing"
         [ "$(gf_lock_state "$RUNNER")" = absent ] || die "monitor runner not stopped"
@@ -1148,10 +1149,10 @@ case "${1:-}" in
             gf_vid1_owner_current "$d/vid1.owner" "$GF_CONTROL_VID" "$(gf_vid1_profile_digest "$d")" ||
                 die "stale control ownership; baseline reconciliation required"
             # A healthy repeated start is a read-only no-op.
-            if adapter_ok; then
+            if bounded_adapter 15 preflight-local >/dev/null 2>&1; then
                 intent=$(gf_control_boot_intent_read "$d/control-boot.intent") || die "invalid automatic control intent"
                 if [ "$intent" != none ]; then
-                    [ "$intent" = "$(gf_control_boot_digest "$d") $(gf_boot_id_current)" ] ||
+                    gf_control_boot_intent_matches "$d" "$intent" "$(gf_boot_id_current)" ||
                         die "automatic intent does not match current ownership"
                     rm -f "$d/control-boot.intent" && sync || die "cannot finish automatic control intent"
                 fi
@@ -1202,7 +1203,11 @@ case "${1:-}" in
         # owned_boot independently verifies board-qualification preflight right
         # before setup_ports; re-verify adapter_ok right after PHY activation.
         /etc/rc.d/S99zphyport owned_boot || die "owned PHY start failed"
-        adapter_ok || die "control topology changed during PHY activation"
+        if gf_journal_normal_or_absent "$JOURNAL"; then
+            bounded_adapter 15 preflight-local || die "local topology changed during PHY activation"
+        else
+            adapter_ok || die "control topology changed during PHY activation"
+        fi
         gf_boot_id_record "$RUN/ax53-phy.boot-ready" || die "cannot publish PHY receipt"
         gf_boot_mark S99zphyport:boot-phy:done
         ;;
