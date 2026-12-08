@@ -46,7 +46,8 @@ esac
 controller_epoch=$(gf_identity "$$")
 printf '%s\n' "$controller_epoch" > "$RUN/gateway-failover.controller"
 # Synchronous supervisor child is admitted without re-queueing.
-[ "$("$0" admit set-test)" = direct-worker ]
+"$0" admit set-test > "$RUN/direct"
+[ "$(cat "$RUN/direct")" = direct-worker ]
 # A non-worker submits to the actual queue; the worker preserves argv and RC.
 "$0" submit "$controller_epoch" set-test 'a b' '$literal' '' > "$RUN/out" 2> "$RUN/err" &
 caller=$!
