@@ -504,9 +504,15 @@ gf_l3_wan_dhcp_start() {
 # in table 203, and rule 10304) cleanly on deconfig/lease loss/failure, while
 # preserving LAN gateway 172.24.0.1 and firewall isolation during FAILOVER.
 gf_wan_deconfig_apply() {
-    local has_lan_route=0 tbl
+    local has_lan_route=0 tbl rules lan_rule
     gf_wan_reconcile_mark "deconfig" || return 1
     tbl=$(gf_table_read) || return 1
+    rules=$(gf_rules_read) || return 1
+    lan_rule=$(gf_rule_at "$rules" "$GF_RULE") || return 1
+    if [ -n "$lan_rule" ]; then
+        gf_rule_matches "$lan_rule" "$GF_RULE" "$GF_NET" || return 1
+        has_lan_route=1
+    fi
     if printf '%s\n' "$tbl" | awk -v net="$GF_NET" -v lan="$GF_LAN" '$1==net && $2=="dev" && $3==lan {found=1} END{exit !found}'; then
         has_lan_route=1
     fi
@@ -1205,10 +1211,26 @@ gf_wan_ipv4_empty() {
     printf '%s\n' "$addresses" | awk '$1=="inet"{bad=1} END{exit bad}'
 }
 
+# A lease or even the WAN client may be absent while the isolated local
+# gateway is still a valid source for failback. Verify the degraded kernel
+# state, not a process or receipt that need not exist for safe return.
+gf_wan_routing_degraded_verify() {
+    local rules routes
+    rules=$(gf_rules_read) || return 1
+    routes=$(gf_table_read) || return 1
+    gf_policy_precedence "$rules" &&
+        gf_rule_matches "$(gf_rule_at "$rules" "$GF_RULE")" "$GF_RULE" "$GF_NET" &&
+        [ -z "$(gf_rule_at "$rules" "$((GF_RULE+1))")" ] &&
+        printf '%s\n' "$routes" | awk -v net="$GF_NET" -v lan="$GF_LAN" '
+            NF==5 && $1==net && $2=="dev" && $3==lan && $4=="scope" && $5=="link" {n++;next}
+            NF!=0 {bad=1}
+            END{exit !(n==1&&!bad)}'
+}
+
 gf_l3_verify_lease_lost() {
     [ "$GF_WAN_MODE" = dhcp ] || return 1
     [ ! -e "$GF_RUN/wan.applied" ] && [ ! -e "$GF_RUN/wan.lease" ] && [ ! -e "$GF_RUN/wan.reconcile" ] || return 1
-    gf_l3_wan_dhcp_pid >/dev/null || return 1
+    gf_wan_routing_degraded_verify || return 1
     gf_has_addr "$GF_LAN" "$GF_GW/24" && gf_legacy_verify &&
     [ "$(gf_forwarding_get)" = 1 ] &&
     gf_firewall_verify &&
