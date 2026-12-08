@@ -138,14 +138,25 @@ native_off() {
                 [ "$(gf_l3_dns_pid 2>/dev/null || :)" = "$pid" ] ||
                     { reject "unauthorized dnsmasq process running (pid=$pid)"; return 1; };;
             udhcpc)
-                [ "$GF_WAN_MODE" = dhcp ] && [ "$(gf_l3_wan_dhcp_pid 2>/dev/null || :)" = "$pid" ] ||
-                    { reject "unauthorized udhcpc process running (pid=$pid)"; return 1; };;
+                if [ "$GF_WAN_MODE" = dhcp ] && [ "$(gf_l3_wan_dhcp_pid 2>/dev/null || :)" = "$pid" ]; then
+                    :
+                elif [ "${1:-}" = recovery ] &&
+                    gf_lock_owned_by_ancestor "${GF_RUN_ROOT:-/var/run}/ax53-network.lock" &&
+                    { gf_journal_pending "$DATA/journal" || gf_journal_is "$DATA/journal" stable:FAILOVER; } &&
+                    gf_wan_client_matches "$pid" "$(gf_identity "$pid" 2>/dev/null || :)"; then
+                    # A proven orphan of our callback may be stopped by the
+                    # recovery worker even if its pidfile/identity was lost.
+                    # No foreign or stock DHCP process is admitted here.
+                    :
+                else
+                    reject "unauthorized udhcpc process running (pid=$pid)"; return 1
+                fi;;
             odhcpd|udhcpd|dhcpd|dhcp6s|radvd|dnsproxy|dhcp6c)
                 { reject "native L3 daemon running: $name (pid=$pid)"; return 1; };;
         esac
     done
     offload_off || return 1
-    [ "${1:-}" != early ] || return 0
+    case "${1:-}" in early|recovery) return 0;; esac
     if [ "$GF_WAN_MODE" = dhcp ]; then
         GF_WAN_IP="" GF_WAN_PREFIX=""
         gf_wan_applied_load 2>/dev/null || :
@@ -300,7 +311,7 @@ preflight() {
     gf_journal_read "$DATA/journal" >/dev/null || { reject "invalid failover journal"; return 1; }
     if gf_journal_pending "$DATA/journal"; then
         # During pending recovery, allow owned partial resources (including missing wan.applied).
-        native_off early &&
+        native_off recovery &&
             gf_probe_partial_owned &&
             layout_matches primary fenced fallback wan-test wan-fenced lan-fenced wan-test-pvid ||
             { reject "pending journal with unrecognized probe, service, or layout"; return 1; }
@@ -617,7 +628,7 @@ case "${1:-}" in
         # (e.g. failure before snapshot-profile or Build12 inherited journal)
         # or if wan.lease was deleted by deconfig!
         gf_recovery_profiles_valid "$DATA" &&
-            native_off early && owned_rules && gf_probe_partial_owned;;
+            native_off recovery && owned_rules && gf_probe_partial_owned;;
     health-detailed) health_detailed;;
     probe-primary)
         layout=$(layout_state) || { echo unknown; exit 0; }
