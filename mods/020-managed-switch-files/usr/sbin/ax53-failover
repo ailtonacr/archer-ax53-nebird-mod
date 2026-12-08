@@ -511,7 +511,8 @@ controller_submit() {
     shift
     mkdir -p "$queue" || return 1
     stage=$(mktemp -d "$queue/.submit.XXXXXX") || return 1
-    job="$queue/request.${stage##*.}"
+    job="$queue/request.$.${stage##*.}"
+    [ ! -e "$job" ] || { rm -rf "$stage"; return 1; }
     if ! gf_identity "$" > "$stage/caller" ||
         ! printf '%s\n' "$epoch" > "$stage/controller"; then
         rm -rf "$stage"; return 1
