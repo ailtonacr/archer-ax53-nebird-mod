@@ -27,7 +27,11 @@ controller_identity() {
     [ "$(gf_owner_state "$RUN/gateway-failover.controller")" = live ] || return 1
     cat "$RUN/gateway-failover.controller"
 }
+die() { printf '%s\n' "$*" >&2; exit 1; }
 case "${1:-}" in
+    process-dhcp-events)
+        printf 'service\n' >> "$RUN/service-trace"
+        exit 0;;
     set-test)
         printf 'arg:%s\n' "$2" "$3" "$4"
         printf 'worker-error\n' >&2
@@ -89,3 +93,17 @@ grep -q 'controller restarted' "$RUN/lost-err"
 if controller_dispatch_one "$controller_epoch"; then exit 1; fi
 [ "$(cat "$RUN/trace")" = executed ]
 echo 'OK: actual controller queue, argument transport, return code and stale epoch'
+
+# A series of short pauses must not indefinitely postpone WAN lease work.
+# The fixture clock advances deterministically without wall-clock sleeps.
+JOURNAL="$RUN/journal"
+printf 'stable:FAILOVER\n' > "$JOURNAL"
+gf_journal_is() { [ "$(cat "$1")" = "$2" ]; }
+monotonic_now() { cat "$RUN/clock"; }
+sleep() { printf '%s\n' "$(( $(cat "$RUN/clock") + $1 ))" > "$RUN/clock"; }
+printf '1\n' > "$RUN/clock"
+dhcp_last_service=0
+for n in 1 2 3 4 5 6 7 8 9 10; do controller_pause 1; done
+[ "$(cat "$RUN/service-trace")" = "$(printf 'service\nservice')" ]
+echo 'OK: repeated short supervisor pauses drain DHCP on a persistent schedule'
+
