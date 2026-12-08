@@ -379,8 +379,10 @@ gf_wan_client_exited() {
 }
 
 gf_wan_client_matches() {
-    local pid="$1" identity="$2"
-    [ "$(gf_identity "$pid" 2>/dev/null || :)" = "$identity" ] || return 1
+    local pid="$1" identity="$2" current
+    [ -n "$identity" ] || return 1
+    current=$(gf_identity "$pid" 2>/dev/null) || return 1
+    [ "$current" = "$identity" ] || return 1
     [ -r "/proc/$pid/cmdline" ] || return 1
     tr '\000' '\n' < "/proc/$pid/cmdline" 2>/dev/null | awk -v s="${GF_LIB_ROOT:-/usr/lib/gateway-failover}/wan-dhcp.script" -v wan="$GF_WAN" '
         NR==1 && ($0=="udhcpc" || $0=="/sbin/udhcpc") {u=1}
