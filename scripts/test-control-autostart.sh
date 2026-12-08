@@ -92,7 +92,11 @@ printf 'mode=software-only\n' > "$d/offload-boot.conf"
 reject sh "$CLI" boot-control
 [ ! -f "$d/control-autostart.conf" ]
 gf_boot_id_record "$GF_RUN_ROOT/ax53-managed-switch.boot-ready"
+# First enrollment of local transport also does not require a key.
+mv "$d/control.key" "$tmp/key-held"
 sh "$CLI" boot-control
+[ ! -e "$d/control.key" ]
+mv "$tmp/key-held" "$d/control.key"
 [ ! -e "$GF_RUN_ROOT/ax53-phy.boot-ready" ]
 gf_boot_id_record "$GF_RUN_ROOT/ax53-phy.boot-ready"
 [ "$(cat "$GF_DATA_ROOT/trace")" = "$(printf 'asic\nlinux')" ]
