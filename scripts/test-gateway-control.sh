@@ -42,14 +42,14 @@ if gf_health_reply "$(printf 'GF2 %s\nhealthy %s' "$nonce" "$mac")" "$nonce" "$t
         "$@"
     }
     wget() {
-        [ "$1 $2 $3 $4" = "-Y off -q -O" ] || return 91
-        [ "$#" -eq 6 ] || return 92
-        case "$6" in http://192.168.250.2:18765/cgi-bin/health?proto=GF3\&nonce=*) ;; *) return 93;; esac
+        [ "$1 $2 $3" = "-Y off -O" ] || return 91
+        [ "$#" -eq 5 ] || return 92
+        case "$5" in http://192.168.250.2:18765/cgi-bin/health?proto=GF3\&nonce=*) ;; *) return 93;; esac
         case "$FETCH" in
-            good) printf 'GF3 %s healthy - %s\n' "$fixed_nonce" "$reply_mac" > "$5";;
-            no-newline) printf 'GF3 %s healthy - %s' "$fixed_nonce" "$reply_mac" > "$5";;
-            wrong-state) printf 'GF3 %s not-ready - %s\n' "$fixed_nonce" "$reply_mac" > "$5";;
-            too-long) printf '%0200d\n' 0 > "$5";;
+            good) printf 'GF3 %s healthy - %s\n' "$fixed_nonce" "$reply_mac" > "$4";;
+            no-newline) printf 'GF3 %s healthy - %s' "$fixed_nonce" "$reply_mac" > "$4";;
+            wrong-state) printf 'GF3 %s not-ready - %s\n' "$fixed_nonce" "$reply_mac" > "$4";;
+            too-long) printf '%0200d\n' 0 > "$4";;
             failed) return 1;;
             *) return 94;;
         esac
