@@ -40,7 +40,12 @@ init() {
     [ -f "$CONF" ] || { cp "$ETC/gateway-failover/default.conf" "$CONF.tmp.$$" && mv "$CONF.tmp.$$" "$CONF"; }
 }
 read_conf() {
-    init
+    local config_file="$CONF"
+    if [ "${1:-}" = read-only ]; then
+        [ -f "$config_file" ] || config_file="$ETC/gateway-failover/default.conf"
+    else
+        init
+    fi
     mode=disabled interval=5 fail_samples=6 recovery_samples=24 auto_return=0
     seen=""
     while IFS='=' read -r key value || [ -n "$key$value" ]; do
@@ -56,7 +61,7 @@ read_conf() {
             ''|\#*) ;;
             *) die "unknown config key: $key" ;;
         esac
-    done < "$CONF"
+    done < "$config_file"
     for key in mode interval fail_samples recovery_samples auto_return; do
         case " $seen " in *" $key "*) ;; *) die "missing configuration key: $key";; esac
     done
@@ -1524,9 +1529,9 @@ case "${1:-}" in
         # Read-only inspection WITHOUT acquiring ax53-network.lock unless caller
         # passes --verify. Published policy, runtime state, and journal files
         # are updated atomically by the controller.
-        mkdir -p "$RUN"
-        read_conf; load_state
+        read_conf read-only; load_state
         if [ "${2:-}" = --verify ]; then
+            mkdir -p "$RUN"
             rc=0
             gf_lock_acquire "$LOCK" "$MAINTENANCE" || rc=$?
             if [ "$rc" -eq 0 ]; then
@@ -1841,6 +1846,6 @@ case "${1:-}" in
         [ "$mode" = auto ] && auto_allowed && adapter_ok || die "auto not qualified for boot"
         load_state; reconcile
         ;;
-    runner-policy) read_conf; printf '%s %s\n' "$mode" "$interval" ;;
+    runner-policy) read_conf read-only; printf '%s %s\n' "$mode" "$interval" ;;
     *) die "usage: ax53-failover control-boot-policy|set-control-boot-policy managed|manual|boot-control|wan-led-policy|set-wan-led-policy stock|managed --confirmed-local-lab|wan-led-refresh|offload-boot-policy|set-offload-boot-policy stock|software-only --confirmed-local-lab|native-l3-boot-policy|set-native-l3-boot-policy stock|l2-only --confirmed-local-lab|network-profile|set-network-profile REVISION_OR_NONE WAN_IP PREFIX UPSTREAM PRIMARY_WAN_OR_NONE PRIMARY_START PRIMARY_END FALLBACK_START FALLBACK_END DNS1 DNS2 ALIAS_OR_NONE|init|status|tick|run|run-auto|install-vid1 --confirmed-local-lab|remove-vid1 --confirmed-local-lab|restore-vid1-normal-boot --confirmed-local-lab|prepare-control-linux --confirmed-local-lab|remove-control-linux --confirmed-local-lab|recover-control-linux --confirmed-local-lab|restore-control-boot --confirmed-local-lab|cleanup-control-boot --confirmed-local-lab|restore-fallback-boot --confirmed-local-lab|prepare-ecm --confirmed-local-lab|wan-indicator|wan-led-plan|set-lab --confirmed-local-lab|authorize-auto --validated-local-lab|set-auto|set-auto-return 0|1|manual-takeover --confirmed-local-lab|manual-return|set-observe|set-disabled|reconcile-normal|reconcile-fallback|recover-isolated|recover-primary|recover-normal --confirmed-local-lab|diagnose-rtl --confirmed-local-lab ABI CONTROL_VID|diagnose-full-layout --confirmed-local-lab SECONDS|diagnose-vid1-state --confirmed-local-lab SECONDS CONTROL_VID|diagnostics|lock-status|recover-locks --confirmed-quiescent" ;;
 esac
