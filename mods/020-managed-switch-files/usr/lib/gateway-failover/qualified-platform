@@ -322,13 +322,16 @@ snapshot_profile() {
 }
 
 fallback_boot_gate() {
-    local expected="$1"
+    local expected="$1" dhcp_mode="${2:-full}"
     gf_lock_owned_by_ancestor "$RUN/ax53-network.lock" &&
         gf_journal_is "$DATA/journal" "$expected" && profile_matches &&
         gf_boot_id_changed "$DATA/transaction.boot" &&
         rtl_verify fallback "$control" && gf_probe_available &&
-        gf_l3_off && "$QUAL" verify-native-services-off && "$QUAL" verify-l3-off &&
-        gf_fallback_dhcp_wait_ready
+        gf_l3_off && "$QUAL" verify-native-services-off && "$QUAL" verify-l3-off || return 1
+    if [ "$dhcp_mode" = full ]; then
+        gf_fallback_dhcp_wait_ready || return 1
+    fi
+    return 0
 }
 
 boot_recovery_profile() {
@@ -480,7 +483,10 @@ case "${1:-}" in
     process-dhcp-events)
         boot_recovery_profile || exit 1
         gf_lock_owned_by_ancestor "$RUN/ax53-network.lock" || exit 1
-        if gf_journal_is "$DATA/journal" stable:FAILOVER; then
+        if gf_journal_is "$DATA/journal" stable:FAILOVER ||
+            { gf_journal_is "$DATA/journal" pending:takeover &&
+              gf_boot_id_changed "$DATA/transaction.boot" &&
+              [ "$(gf_l3_dns_mode_active 2>/dev/null || :)" = dns-only ]; }; then
             gf_wan_runtime_work_pending || exit 0
             # Only verify physical ownership when there is actual work.
             # A lease event never authorizes a different ASIC layout.
@@ -522,24 +528,109 @@ if ! command -v rtl_verify_txn >/dev/null 2>&1; then
     }
 fi
 case "$1" in
+    rebuild-fallback-l3-dns-only)
+        rtl_invalidate_asic
+        if gf_lock_owned_by_ancestor "$RUN/ax53-network.lock" &&
+            gf_journal_is "$DATA/journal" pending:takeover && profile_matches &&
+            gf_boot_id_changed "$DATA/transaction.boot" &&
+            rtl_verify_txn "$control" fallback && gf_probe_available &&
+            { gf_l3_verify dns-only || gf_l3_verify_lease_lost dns-only; } &&
+            "$QUAL" verify-native-services-off &&
+            "$QUAL" verify-l3-fallback-dns-only; then
+            return 0
+        fi
+        if ! fallback_boot_gate pending:takeover dns-only; then
+            local _pstep=""
+            _pstep=$(cat "$DATA/transaction.step" 2>/dev/null || :)
+            gf_lock_owned_by_ancestor "$RUN/ax53-network.lock" &&
+                gf_journal_is "$DATA/journal" pending:takeover && profile_matches &&
+                gf_boot_id_changed "$DATA/transaction.boot" &&
+                case "$_pstep" in
+                    'pending:takeover rebuild-fallback-l3-dns-only'|'pending:takeover rebuild-fallback-l3'|'pending:takeover promote-fallback-dhcp') ;;
+                    *) false;;
+                esac &&
+                rtl_verify_txn "$control" fallback && gf_probe_available &&
+                "$QUAL" verify-recovery-ownership &&
+                gf_l3_recover && fallback_boot_gate pending:takeover dns-only || return 1
+        fi
+        record_step rebuild-fallback-l3-dns-only &&
+            gf_l3_prepare_firewall && gf_firewall_verify &&
+            rtl_verify_txn "$control" fallback && gf_l3_claim &&
+            rtl_invalidate_asic &&
+            rtl_verify_txn "$control" fallback && gf_l3_start_routing &&
+            gf_l3_start_dns_only &&
+            rtl_invalidate_asic &&
+            rtl_verify_txn "$control" fallback && gf_l3_verify dns-only &&
+            "$QUAL" verify-l3-fallback-dns-only;;
+    promote-fallback-dhcp)
+        rtl_invalidate_asic
+        if gf_lock_owned_by_ancestor "$RUN/ax53-network.lock" &&
+            gf_journal_is "$DATA/journal" pending:takeover && profile_matches &&
+            gf_fallback_dhcp_wait_ready &&
+            rtl_verify_txn "$control" fallback && gf_probe_available &&
+            { gf_l3_verify full || gf_l3_verify_lease_lost full; } &&
+            "$QUAL" verify-native-services-off &&
+            "$QUAL" verify-l3-fallback; then
+            return 0
+        fi
+        gf_lock_owned_by_ancestor "$RUN/ax53-network.lock" &&
+            gf_journal_is "$DATA/journal" pending:takeover && profile_matches &&
+            gf_boot_id_changed "$DATA/transaction.boot" &&
+            gf_fallback_dhcp_wait_ready &&
+            rtl_verify fallback "$control" && gf_probe_available &&
+            "$QUAL" verify-native-services-off && "$QUAL" verify-recovery-ownership || return 1
+        gf_wan_process_events runtime >/dev/null 2>&1 || :
+        if gf_l3_verify dns-only || gf_l3_verify_lease_lost dns-only; then
+            record_step promote-fallback-dhcp &&
+                gf_l3_promote_dhcp &&
+                rtl_invalidate_asic &&
+                rtl_verify fallback "$control" &&
+                { gf_l3_verify full || gf_l3_verify_lease_lost full; } &&
+                "$QUAL" verify-l3-fallback && return 0
+            return 1
+        fi
+        local _pstep=""
+        _pstep=$(cat "$DATA/transaction.step" 2>/dev/null || :)
+        case "$_pstep" in
+            'pending:takeover promote-fallback-dhcp'|'pending:takeover rebuild-fallback-l3-dns-only'|'pending:takeover rebuild-fallback-l3')
+                gf_l3_recover && dispatch_step rebuild-fallback-l3;;
+            *) return 1;;
+        esac;;
     rebuild-fallback-l3)
         rtl_invalidate_asic
         if gf_lock_owned_by_ancestor "$RUN/ax53-network.lock" &&
             gf_journal_is "$DATA/journal" pending:takeover && profile_matches &&
             rtl_verify_txn "$control" fallback && gf_probe_available &&
-            gf_l3_verify && "$QUAL" verify-native-services-off &&
+            { gf_l3_verify full || gf_l3_verify_lease_lost full; } &&
+            "$QUAL" verify-native-services-off &&
             "$QUAL" verify-l3-fallback; then
             return 0
         fi
-        if ! fallback_boot_gate pending:takeover; then
+        if gf_lock_owned_by_ancestor "$RUN/ax53-network.lock" &&
+            gf_journal_is "$DATA/journal" pending:takeover && profile_matches &&
+            gf_boot_id_changed "$DATA/transaction.boot" &&
+            gf_fallback_dhcp_wait_ready &&
+            rtl_verify_txn "$control" fallback && gf_probe_available &&
+            { gf_l3_verify dns-only || gf_l3_verify_lease_lost dns-only; } &&
+            "$QUAL" verify-native-services-off &&
+            "$QUAL" verify-l3-fallback-dns-only; then
+            dispatch_step promote-fallback-dhcp
+            return $?
+        fi
+        if ! fallback_boot_gate pending:takeover full; then
+            local _pstep=""
+            _pstep=$(cat "$DATA/transaction.step" 2>/dev/null || :)
             gf_lock_owned_by_ancestor "$RUN/ax53-network.lock" &&
                 gf_journal_is "$DATA/journal" pending:takeover && profile_matches &&
                 gf_boot_id_changed "$DATA/transaction.boot" &&
-                [ "$(cat "$DATA/transaction.step" 2>/dev/null)" = "pending:takeover rebuild-fallback-l3" ] &&
+                case "$_pstep" in
+                    'pending:takeover rebuild-fallback-l3'|'pending:takeover rebuild-fallback-l3-dns-only'|'pending:takeover promote-fallback-dhcp') ;;
+                    *) false;;
+                esac &&
                 rtl_verify_txn "$control" fallback && gf_probe_available &&
                 "$QUAL" verify-recovery-ownership &&
                 gf_fallback_dhcp_wait_ready &&
-                gf_l3_recover && fallback_boot_gate pending:takeover || return 1
+                gf_l3_recover && fallback_boot_gate pending:takeover full || return 1
         fi
         record_step rebuild-fallback-l3 &&
             gf_l3_prepare_firewall && gf_firewall_verify &&
@@ -548,7 +639,7 @@ case "$1" in
             rtl_verify_txn "$control" fallback && gf_l3_start_routing &&
             gf_l3_start_dns &&
             rtl_invalidate_asic &&
-            rtl_verify_txn "$control" fallback && gf_l3_verify &&
+            rtl_verify_txn "$control" fallback && gf_l3_verify full &&
             "$QUAL" verify-l3-fallback;;
     primary-layout) rtl_verify_txn "$control" primary && gf_probe_verify;;
     snapshot-profile) snapshot_profile;;
@@ -562,12 +653,23 @@ case "$1" in
             rtl_verify_txn "$control" primary && gf_probe_verify;;
     verify-takeover)
         profile_matches && rtl_verify_txn "$control" fallback && gf_probe_available &&
-            { gf_l3_verify || {
-                # A stable fallback can degrade later. A pending takeover or
-                # compensation must not be committed without a working lease.
-                gf_journal_is "$DATA/journal" stable:FAILOVER && gf_l3_verify_lease_lost
+            { gf_l3_verify full || {
+                # A stable fallback (or an active cold-boot dns-only fallback
+                # completing its >=360s DHCP pool promotion) can tolerate a
+                # lost WAN lease; fresh takeover or compensation cannot.
+                { gf_journal_is "$DATA/journal" stable:FAILOVER || {
+                    gf_journal_is "$DATA/journal" pending:takeover &&
+                    [ "$(cat "$DATA/transaction.step" 2>/dev/null || :)" = "pending:takeover promote-fallback-dhcp" ] &&
+                    gf_boot_id_changed "$DATA/transaction.boot" &&
+                    gf_fallback_dhcp_wait_ready
+                }; } && gf_l3_verify_lease_lost full
             }; } &&
             "$QUAL" verify-native-services-off && "$QUAL" verify-l3-fallback;;
+    verify-takeover-dns-only)
+        profile_matches && rtl_verify_txn "$control" fallback && gf_probe_available &&
+            gf_boot_id_changed "$DATA/transaction.boot" &&
+            { gf_l3_verify dns-only || gf_l3_verify_lease_lost dns-only; } &&
+            "$QUAL" verify-native-services-off && "$QUAL" verify-l3-fallback-dns-only;;
     primary-ready-isolated) "$QUAL" verify-primary-ready-isolated;;
     verify-primary-forwarding) "$QUAL" verify-primary-forwarding;;
     verify-primary-wan)
@@ -628,14 +730,24 @@ case "$1" in
     verify-return-source)
         # A lost WAN lease is a reason to return to a recovered primary,
         # not a reason to block failback. Keep the same isolation and
-        # ownership proofs; takeover/compensation still require full L3.
+        # ownership proofs; takeover/compensation still require full L3
+        # (or verified cold-boot dns-only while uptime < 360s).
         gf_journal_is "$DATA/journal" pending:return &&
             profile_matches && rtl_verify_txn "$control" fallback && gf_probe_available &&
-            { gf_l3_verify || gf_l3_verify_lease_lost; } &&
-            "$QUAL" verify-native-services-off && "$QUAL" verify-l3-fallback;;
+            { gf_l3_verify any || gf_l3_verify_lease_lost any; } &&
+            "$QUAL" verify-native-services-off && "$QUAL" verify-l3-fallback-any;;
     verify-local-gateway)
         profile_matches && rtl_verify_txn "$control" fallback && gf_probe_available &&
-            gf_l3_verify && "$QUAL" verify-native-services-off && "$QUAL" verify-l3-fallback;;
+            "$QUAL" verify-native-services-off || return 1
+        if gf_l3_verify full && "$QUAL" verify-l3-fallback; then
+            return 0
+        fi
+        if gf_journal_is "$DATA/journal" pending:return &&
+            gf_boot_id_changed "$DATA/transaction.boot" 2>/dev/null &&
+            gf_l3_verify dns-only && "$QUAL" verify-l3-fallback-dns-only; then
+            return 0
+        fi
+        return 1;;
     fence-primary) require_intent takeover "$1" && rtl_fence "$control";;
     enable-local-wan)
         require_intent takeover "$1" && gf_l3_addresses_services_off && gf_firewall_verify &&
@@ -704,7 +816,13 @@ case "$1" in
         require_intent return "$1" && gf_l3_start_routing;;
     restore-dns-dhcp)
         export GF_RECOVERY_ACTIVE=1
-        require_intent return "$1" && gf_l3_start_dns && rtl_invalidate_asic;;
+        require_intent return "$1" || return 1
+        if gf_boot_id_changed "$DATA/transaction.boot" 2>/dev/null &&
+            ! gf_fallback_dhcp_wait_ready 2>/dev/null; then
+            gf_l3_start_dns_only && rtl_invalidate_asic
+        else
+            gf_l3_start_dns && rtl_invalidate_asic
+        fi;;
     recover-l3)
         require_recovery "$1" && rtl_verify_txn "$control" fenced || return 1
         rtl_invalidate_asic

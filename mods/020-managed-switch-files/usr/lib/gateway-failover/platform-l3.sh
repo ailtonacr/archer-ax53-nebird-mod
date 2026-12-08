@@ -1098,14 +1098,32 @@ EOF
 }
 
 gf_dns_config_matches() {
-    local expected actual
-    expected=$(gf_dns_config "${1:-full}") || return 1
-    actual=$(cat "$GF_RUN/dnsmasq.conf") || return 1
-    [ "$expected" = "$actual" ]
+    local expected actual mode="${1:-full}"
+    actual=$(cat "$GF_RUN/dnsmasq.conf" 2>/dev/null) || return 1
+    case "$mode" in
+        full|dns-only)
+            expected=$(gf_dns_config "$mode") || return 1
+            [ "$expected" = "$actual" ];;
+        any)
+            if expected=$(gf_dns_config full 2>/dev/null) && [ "$expected" = "$actual" ]; then
+                return 0
+            fi
+            expected=$(gf_dns_config dns-only) || return 1
+            [ "$expected" = "$actual" ];;
+        *) return 1;;
+    esac
 }
 
-gf_l3_dhcp_pool_release_allowed() {
-    gf_fallback_dhcp_wait_ready "${1:-${GF_CLOCK_FILE:-/proc/uptime}}" strict
+gf_l3_dns_mode_active() {
+    gf_l3_dns_running 2>/dev/null || return 1
+    if gf_dns_config_matches full 2>/dev/null; then
+        printf '%s\n' full
+        return 0
+    elif gf_dns_config_matches dns-only 2>/dev/null; then
+        printf '%s\n' dns-only
+        return 0
+    fi
+    return 1
 }
 
 gf_l3_start_dns_mode() {
@@ -1139,9 +1157,42 @@ gf_l3_start_dns_only() {
 }
 
 gf_l3_promote_dhcp() {
-    gf_l3_dhcp_pool_release_allowed "${1:-${GF_CLOCK_FILE:-/proc/uptime}}" || return 1
-    gf_l3_stop_dns || return 1
-    gf_l3_start_dns
+    local clock="${1:-${GF_CLOCK_FILE:-/proc/uptime}}" tmp_conf="" t0="" t1="" dt_ms=0
+    gf_fallback_dhcp_wait_ready "$clock" || return 1
+    [ ! -L "$GF_RUN/dnsmasq.conf" ] || return 1
+    mkdir -p "$GF_RUN" || return 1
+    if command -v gf_mono_now_safe >/dev/null 2>&1; then t0=$(gf_mono_now_safe); fi
+    tmp_conf=$(mktemp "$GF_RUN/dnsmasq.conf.next.XXXXXX") || return 1
+    if ! gf_dns_config full > "$tmp_conf" || ! gf_dnsmasq --test -C "$tmp_conf"; then
+        rm -f "$tmp_conf"
+        return 1
+    fi
+    if ! gf_l3_stop_dns; then
+        rm -f "$tmp_conf"
+        return 1
+    fi
+    umask 077
+    if chmod 0600 "$tmp_conf" && mv "$tmp_conf" "$GF_RUN/dnsmasq.conf" &&
+        gf_dnsmasq -C "$GF_RUN/dnsmasq.conf" &&
+        gf_l3_dns_record && gf_l3_dns_running && gf_dns_config_matches full; then
+        if command -v gf_telemetry_emit >/dev/null 2>&1; then
+            t1=$(gf_mono_now_safe)
+            dt_ms=$(gf_mono_diff_ms "$t0" "$t1")
+            gf_telemetry_emit boot promote-dhcp promote-dhcp 0 "$dt_ms"
+        fi
+        gf_gateway_announce >/dev/null 2>&1 || :
+        gf_legacy_announce >/dev/null 2>&1 || :
+        return 0
+    fi
+    rm -f "$tmp_conf" 2>/dev/null || :
+    gf_l3_stop_dns >/dev/null 2>&1 || :
+    gf_l3_start_dns_only >/dev/null 2>&1 || :
+    if command -v gf_telemetry_emit >/dev/null 2>&1; then
+        t1=$(gf_mono_now_safe)
+        dt_ms=$(gf_mono_diff_ms "$t0" "$t1")
+        gf_telemetry_emit boot compensate promote-rollback 1 "$dt_ms"
+    fi
+    return 1
 }
 
 gf_l3_stop_dns() {
@@ -1398,6 +1449,7 @@ gf_routing_paths_verify() {
 # Calling gf_l3_verify strict (default) requires active WAN lease; calling
 # gf_l3_verify_degraded permits temporary lease loss during active FAILOVER.
 gf_l3_verify() {
+    local dns_mode="${1:-full}"
     gf_l3_wan_active_load || return 1
     [ ! -e "$GF_RUN/wan.reconcile" ] || return 1
     gf_has_addr "$GF_LAN" "$GF_GW/24" &&
@@ -1405,7 +1457,7 @@ gf_l3_verify() {
     [ "$(gf_forwarding_get)" = 1 ] &&
     gf_firewall_verify &&
     gf_routing_verify && gf_routing_paths_verify &&
-    gf_dns_config_matches && gf_l3_dns_running
+    gf_dns_config_matches "$dns_mode" && gf_l3_dns_running
 }
 
 # A failed kernel read is unknown, never evidence of an empty interface.
@@ -1432,13 +1484,14 @@ gf_wan_routing_degraded_verify() {
 }
 
 gf_l3_verify_lease_lost() {
+    local dns_mode="${1:-full}"
     [ "$GF_WAN_MODE" = dhcp ] || return 1
     [ ! -e "$GF_RUN/wan.applied" ] && [ ! -e "$GF_RUN/wan.lease" ] && [ ! -e "$GF_RUN/wan.reconcile" ] || return 1
     gf_wan_routing_degraded_verify || return 1
     gf_has_addr "$GF_LAN" "$GF_GW/24" && gf_legacy_verify &&
     [ "$(gf_forwarding_get)" = 1 ] &&
     gf_firewall_verify &&
-    gf_dns_config_matches && gf_l3_dns_running &&
+    gf_dns_config_matches "$dns_mode" && gf_l3_dns_running &&
     gf_wan_ipv4_empty
 }
 
@@ -1475,212 +1528,15 @@ gf_l3_off() {
 }
 
 # Post-reboot fallback DHCP duplicate-IP protection:
-# AX53 has no battery-backed RTC. Waiting a blind 360s when disjoint pool
-# 172.24.0.60-89 can be actively swept causes a 6-minute outage on cold boot.
-# Evidence-based readiness:
-#   1. If monotonic uptime >= 360s, previous 5m leases are guaranteed expired.
-_gf_fallback_probe_pool() {
-    local probe_dir="$1" net_prefix="$2" start_oct="$3" end_oct="$4"
-    local i ip out err pids inflight pair pid r_oct rc failed=0
-    mkdir -p "$probe_dir" || return 1
-    i=$start_oct
-    pids=""
-    inflight=0
-    while [ "$i" -le "$end_oct" ]; do
-        ip="$net_prefix.$i"
-        out="$probe_dir/$i.out"
-        err="$probe_dir/$i.err"
-        arping -f -w 1 -c 1 -I "$GF_LAN" "$ip" >"$out" 2>"$err" &
-        pids="$pids $!:$i"
-        inflight=$((inflight + 1))
-        if [ "$inflight" -ge 16 ] || [ "$i" -eq "$end_oct" ]; then
-            for pair in $pids; do
-                pid=${pair%:*}
-                r_oct=${pair#*:}
-                rc=0
-                wait "$pid" || rc=$?
-                if [ "$rc" -gt 1 ]; then
-                    failed=1
-                elif [ "$rc" -eq 1 ] && [ -s "$probe_dir/$r_oct.err" ] &&
-                    ! grep -q 'Received ' "$probe_dir/$r_oct.out" 2>/dev/null; then
-                    failed=1
-                fi
-            done
-            [ "$failed" -eq 0 ] || return 1
-            pids=""
-            inflight=0
-        fi
-        i=$((i + 1))
-    done
-    return 0
-}
-
-#   2. Otherwise, once uptime >= 15s (PHY/bridge settle), br-lan is carrier-UP,
-#      arping and /proc/net/arp are readable, and a bounded parallel ARP sweep
-#      across GF_POOL_START..GF_POOL_END completes, live arping replies (for
-#      Linux arp_accept=0) plus any 0x2 /proc/net/arp entries are pre-seeded
-#      into dnsmasq dhcp.leases (epoch_now + 360) before starting dnsmasq.
-#   3. Fail-closed: if bridge/link/arping/ARP table checks are unavailable or
-#      any arping invocation fails with an error, return 1 so the caller retains
-#      the strict 360s monotonic safety window.
-gf_fallback_dhcp_arp_probe_ready() {
-    local elapsed="${1:-0}" sys_net="${GF_SYS_NET:-/sys/class/net}" arp_file="${GF_ARP_FILE:-/proc/net/arp}"
-    local net_prefix start_oct end_oct boot_id probed pboot prange pcount pextra
-    local st car active_entries epoch_now lease_exp seeded tmp_leases tmp_probe probe_dir rc
-    local t0="" t1="" dt_ms=0
-    case "$elapsed" in ''|*[!0-9]*) return 1;; esac
-    [ "$elapsed" -ge 15 ] || return 1
-    [ -n "${GF_LAN:-}" ] || return 1
-    command -v arping >/dev/null 2>&1 || return 1
-    [ -f "$arp_file" ] && [ -r "$arp_file" ] && [ ! -L "$arp_file" ] || return 1
-    [ -n "${GF_POOL_START:-}" ] && [ -n "${GF_POOL_END:-}" ] || return 1
-    net_prefix=${GF_POOL_START%.*}
-    [ "$net_prefix" = "${GF_POOL_END%.*}" ] || return 1
-    start_oct=${GF_POOL_START##*.}
-    end_oct=${GF_POOL_END##*.}
-    case "$start_oct:$end_oct" in ''|*[!0-9:]*) return 1;; esac
-    [ "$start_oct" -ge 1 ] && [ "$end_oct" -le 254 ] &&
-        [ "$start_oct" -le "$end_oct" ] && [ $((end_oct - start_oct)) -le 64 ] || return 1
-    [ -d "$sys_net/$GF_LAN" ] || return 1
-    [ -r "$sys_net/$GF_LAN/operstate" ] && [ ! -L "$sys_net/$GF_LAN/operstate" ] || return 1
-    IFS= read -r st < "$sys_net/$GF_LAN/operstate" 2>/dev/null || return 1
-    case "$st" in up|unknown) ;; *) return 1;; esac
-    [ -r "$sys_net/$GF_LAN/carrier" ] && [ ! -L "$sys_net/$GF_LAN/carrier" ] || return 1
-    IFS= read -r car < "$sys_net/$GF_LAN/carrier" 2>/dev/null || return 1
-    [ "$car" = 1 ] || return 1
-    if command -v gf_boot_id_current >/dev/null 2>&1; then
-        boot_id=$(gf_boot_id_current 2>/dev/null) || return 1
-    else
-        [ -r /proc/sys/kernel/random/boot_id ] || return 1
-        IFS= read -r boot_id < /proc/sys/kernel/random/boot_id 2>/dev/null || return 1
-    fi
-    [ -n "$boot_id" ] || return 1
-    [ ! -L "$GF_RUN" ] || return 1
-    [ -d "$GF_RUN" ] || { [ ! -e "$GF_RUN" ] && mkdir -p "$GF_RUN"; } || return 1
-    probed="$GF_RUN/dhcp-pool.probed"
-    [ ! -L "$probed" ] && [ ! -L "$GF_RUN/dhcp.leases" ] || return 1
-    if [ -f "$probed" ] && [ -f "$GF_RUN/dhcp.leases" ]; then
-        pboot="" prange="" pcount="" pextra=""
-        if read -r pboot prange pcount pextra < "$probed" 2>/dev/null &&
-            [ -z "$pextra" ] && [ "$pboot" = "$boot_id" ] &&
-            [ "$prange" = "$GF_POOL_START-$GF_POOL_END" ]; then
-            case "$pcount" in ''|*[!0-9]*) ;; *) return 0;; esac
-        fi
-    fi
-
-    if command -v gf_mono_now_safe >/dev/null 2>&1; then t0=$(gf_mono_now_safe); fi
-    probe_dir=$(mktemp -d "$GF_RUN/dhcp-probe.XXXXXX") || return 1
-    if ! _gf_fallback_probe_pool "$probe_dir" "$net_prefix" "$start_oct" "$end_oct"; then
-        rm -rf "$probe_dir"
-        return 1
-    fi
-
-    rc=0
-    active_entries=$(LC_ALL=C awk -v pfx="$net_prefix." -v lo="$start_oct" -v hi="$end_oct" \
-        -v lan="$GF_LAN" -v arp_file="$arp_file" '
-        function valid_mac(m, a, k) {
-            if (split(tolower(m), a, ":") != 6) return 0
-            if (tolower(m) == "00:00:00:00:00:00") return 0
-            for (k = 1; k <= 6; k++) if (a[k] !~ /^[0-9a-f][0-9a-f]$/) return 0
-            return 1
-        }
-        function in_pool(ip_str, oct) {
-            if (index(ip_str, pfx) != 1) return 0
-            oct = substr(ip_str, length(pfx) + 1)
-            return (oct ~ /^[0-9]+$/ && oct+0 >= lo+0 && oct+0 <= hi+0)
-        }
-        BEGIN {
-            while ((getline line < arp_file) > 0) {
-                n = split(line, f)
-                if (n >= 6 && f[1] != "IP" && f[3] == "0x2" && f[6] == lan &&
-                    in_pool(f[1]) && valid_mac(f[4])) {
-                    seen_mac[f[1]] = tolower(f[4])
-                }
-            }
-            close(arp_file)
-        }
-        /(Unicast|Broadcast) reply from / && NF >= 5 {
-            ip = $4
-            mac = $5
-            sub(/^\[/, "", mac)
-            sub(/\]$/, "", mac)
-            if (in_pool(ip) && valid_mac(mac)) {
-                seen_mac[ip] = tolower(mac)
-            }
-        }
-        END {
-            for (ip in seen_mac) {
-                print seen_mac[ip], ip
-            }
-        }' "$probe_dir"/*.out 2>/dev/null) || rc=$?
-    rm -rf "$probe_dir"
-    [ "$rc" -eq 0 ] || return 1
-
-    mkdir -p "$GF_RUN" || return 1
-    epoch_now=$(date +%s 2>/dev/null || echo 0)
-    case "$epoch_now" in ''|*[!0-9]*) epoch_now=0;; esac
-    lease_exp=$((epoch_now + 360))
-    tmp_leases=$(mktemp "$GF_RUN/dhcp.leases.tmp.XXXXXX") || return 1
-    seeded=0
-    if [ -f "$GF_RUN/dhcp.leases" ] && [ -s "$GF_RUN/dhcp.leases" ]; then
-        LC_ALL=C awk -v seeded_list="$active_entries" '
-            BEGIN {
-                n = split(seeded_list, lines, "\n")
-                for (i = 1; i <= n; i++) {
-                    if (split(lines[i], kv, " ") == 2) skip_ip[kv[2]] = 1
-                }
-            }
-            !($3 in skip_ip) { print }' "$GF_RUN/dhcp.leases" > "$tmp_leases" 2>/dev/null || { rm -f "$tmp_leases"; return 1; }
-    else
-        : > "$tmp_leases" || { rm -f "$tmp_leases"; return 1; }
-    fi
-    if [ -n "$active_entries" ]; then
-        while IFS=' ' read -r mac ip; do
-            [ -n "$mac" ] && [ -n "$ip" ] || continue
-            printf '%s %s %s * *\n' "$lease_exp" "$mac" "$ip" >> "$tmp_leases" || { rm -f "$tmp_leases"; return 1; }
-            seeded=$((seeded + 1))
-        done <<EOF
-$active_entries
-EOF
-    fi
-    if ! chmod 0600 "$tmp_leases" || ! mv "$tmp_leases" "$GF_RUN/dhcp.leases"; then
-        rm -f "$tmp_leases"
-        return 1
-    fi
-    tmp_probe=$(mktemp "$probed.tmp.XXXXXX") || return 1
-    if ! printf '%s %s-%s %s\n' "$boot_id" "$GF_POOL_START" "$GF_POOL_END" "$seeded" > "$tmp_probe" ||
-        ! chmod 0600 "$tmp_probe" || ! mv "$tmp_probe" "$probed"; then
-        rm -f "$tmp_probe"
-        return 1
-    fi
-    if command -v gf_telemetry_emit >/dev/null 2>&1; then
-        t1=$(gf_mono_now_safe)
-        dt_ms=$(gf_mono_diff_ms "$t0" "$t1")
-        gf_telemetry_emit boot dhcp-probe boot-dhcp-probe 0 "$dt_ms" "seeded=$seeded"
-    fi
-    return 0
-}
-
-gf_fallback_dhcp_arp_clear() {
-    gf_fallback_dhcp_arp_probe_ready 15
-}
-
-# Absence of ARP replies does NOT prove pre-reboot leases expired for
-# suspended or temporarily disconnected clients; therefore cold-boot DHCP pool
-# release defaults to strict (monotonic uptime >= 360s) unless an operator or
-# caller explicitly selects arp-probe mode. Separating L3+DNS availability from
-# DHCP pool release allows returning clients with valid leases to regain gateway
-# + DNS without risking duplicate DHCP assignments before 360s.
+# AX53 has no battery-backed RTC. Absence of ARP replies never proves expiration
+# of leases held by suspended or temporarily disconnected clients; therefore the
+# DHCP server pool MUST NOT be released until monotonic uptime reaches 360s
+# (previous 5m leases guaranteed expired). L3 routing, NAT, firewall, and
+# dns-only DNS may be restored immediately after boot while holding the pool.
 gf_fallback_dhcp_wait_ready() {
-    local clock="${1:-${GF_CLOCK_FILE:-/proc/uptime}}" mode="${2:-${GF_FALLBACK_DHCP_BOOT_POLICY:-strict}}" elapsed
+    local clock="${1:-${GF_CLOCK_FILE:-/proc/uptime}}" elapsed
     [ -r "$clock" ] || return 1
     elapsed=$(awk 'NR==1&&$1~/^[0-9]+([.][0-9]+)?$/{sub(/[.].*/,"",$1);print $1;ok=1}END{exit !ok}' "$clock") || return 1
     case "$elapsed" in ''|*[!0-9]*) return 1;; esac
-    if [ "$elapsed" -ge 360 ]; then
-        return 0
-    fi
-    if [ "$mode" = arp-probe ] && gf_fallback_dhcp_arp_probe_ready "$elapsed"; then
-        return 0
-    fi
-    return 1
+    [ "$elapsed" -ge 360 ]
 }

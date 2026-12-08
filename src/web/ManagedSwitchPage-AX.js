@@ -137,7 +137,7 @@ export function openManagedSwitch() {
     q('[data-act="observe-off"]').disabled = busy || !gateway || (!["observe","lab","auto"].includes(gateway.mode) && gateway.running !== "yes") || !["none","stable:NORMAL"].includes(gateway.journal);
     q('[data-act="auto-return"]').disabled = busy || !gateway || gateway.mode !== "auto" || gateway.commissioned !== "yes" || !["stable:NORMAL","stable:FAILOVER"].includes(gateway.journal);
     q('[data-act="auto-return"]').textContent = gateway && gateway.auto_return==="1" ? "Desativar retorno automático" : "Ativar retorno automático";
-    q('[data-act="manual-return"]').disabled = busy || !gateway || gateway.mode !== "auto" || gateway.phase !== "RECOVERY" || gateway.probe !== "ready" || gateway.freshness !== "recent" || gateway.adapter !== "qualified" || gateway.commissioned !== "yes" || gateway.journal !== "stable:FAILOVER";
+    q('[data-act="manual-return"]').disabled = busy || !gateway || gateway.mode !== "auto" || gateway.phase !== "RECOVERY" || gateway.probe !== "ready" || gateway.freshness !== "recent" || gateway.adapter !== "qualified" || gateway.commissioned !== "yes" || !(gateway.journal === "stable:FAILOVER" || (gateway.journal === "pending:takeover" && gateway.dhcp_state === "held"));
     q('[data-act="apply"]').disabled = busy || blocked || changed || policyBlocked;
     q('[data-act="rollback"]').disabled = busy || !state || policyBlocked || gateway.mode === "observe";
     const networkLocked = busy || !networkProfile || !gateway || gateway.mode !== "disabled" || !["none","stable:NORMAL"].includes(gateway.journal) || gateway.running !== "no" || pending();
@@ -250,8 +250,9 @@ export function openManagedSwitch() {
       const data=unwrap(await req(operation));
       if (!data || !["disabled","observe","lab","auto"].includes(data.mode) || !data.phase) throw new Error("Política indisponível");
       gateway=data;
+      const dhcpLabel = data.dhcp_state ? " | DHCP: " + (data.dhcp_state === "held" ? "retido pós-reboot (L3/DNS ativo)" : data.dhcp_state) : "";
       el.textContent="Política: "+data.mode+" | Estado registrado: "+data.phase+" | Adaptador: "+data.adapter+
-        " | Monitor: "+(data.running==="yes"?"em execução":"parado/não confirmado")+" | Sonda: "+(data.probe==="ready"?"pronto para teste WAN isolado (Internet não confirmada)":data.probe)+" | Amostra: "+data.freshness+" | Homologação: "+data.commissioned+" | Journal: "+data.journal;
+        " | Monitor: "+(data.running==="yes"?"em execução":"parado/não confirmado")+" | Sonda: "+(data.probe==="ready"?"pronto para teste WAN isolado (Internet não confirmada)":data.probe)+" | Amostra: "+data.freshness+" | Homologação: "+data.commissioned+" | Journal: "+data.journal+dhcpLabel;
     } catch(e) {
       el.textContent="Política não verificada: "+errMsg(e);
       throw e;
@@ -275,7 +276,7 @@ export function openManagedSwitch() {
     clearPhysical();busy=true;syncControls();
     try {
       await readGateway(operation);
-      if (operation==="gateway_manual_return" && gateway && gateway.journal==="stable:FAILOVER")
+      if (operation==="gateway_manual_return" && gateway && (gateway.journal==="stable:FAILOVER" || (gateway.journal==="pending:takeover" && gateway.dhcp_state==="held")))
         toast("Retorno não concluído; contingência AX53 restaurada.",false);
       else toast("Operação confirmada; confira o estado e o journal.",true);
     }

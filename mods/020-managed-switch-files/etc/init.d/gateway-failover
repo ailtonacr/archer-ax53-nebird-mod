@@ -15,8 +15,15 @@ boot() {
         "$CLI" boot-fallback-l3 || rc=$?
         if [ "$rc" -eq 75 ]; then
             "$CLI" request-fallback-boot-monitor || return 1
-            logger -t ax53-failover "fallback L3 deferred until DHCP safety window completes; supervisor armed"
-            gf_boot_mark S99zzgateway-failover:deferred-360s
+            if [ -f /var/run/ax53-fallback/dnsmasq.conf ] &&
+                grep -q '^no-dhcp-interface=' /var/run/ax53-fallback/dnsmasq.conf 2>/dev/null; then
+                logger -t ax53-failover "fallback L3 and DNS-only active; DHCP pool held until 360s safety window; supervisor armed"
+                gf_boot_mark S99zzgateway-failover:l3-dns-only-deferred-dhcp
+                "$CLI" wan-led-refresh >/dev/null 2>&1 &
+            else
+                logger -t ax53-failover "fallback L3 deferred until DHCP safety window completes; supervisor armed"
+                gf_boot_mark S99zzgateway-failover:deferred-360s
+            fi
             return 0
         elif [ "$rc" -ne 0 ]; then
             logger -t ax53-failover "fallback L3 boot recovery refused (rc=$rc)"

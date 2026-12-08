@@ -81,8 +81,13 @@ assert(invoke({operation="apply"}).success)
 assert(#calls == 2 and calls[1]:find("'activate'",1,true), "apply must be single mutation")
 assert(invoke({operation="gateway_status"}).data.mode == "disabled")
 local saved_gateway = gateway
-gateway = gateway:gsub("probe=unknown", "probe=ready")
-assert(invoke({operation="gateway_status"}).data.probe == "ready")
+gateway = gateway:gsub("probe=unknown", "probe=ready") .. "dhcp_state=held\nrecovery_stage=failover-dns-only\n"
+local st_held = invoke({operation="gateway_status"}).data
+assert(st_held.probe == "ready" and st_held.dhcp_state == "held" and st_held.recovery_stage == "failover-dns-only")
+gateway = saved_gateway .. "dhcp_state=bogus\n"
+assert(not invoke({operation="gateway_status"}).success)
+gateway = saved_gateway .. "recovery_stage=bogus\n"
+assert(not invoke({operation="gateway_status"}).success)
 gateway = saved_gateway
 assert(invoke({operation="gateway_observe"}).data.mode == "observe")
 assert(#calls == 3 and calls[2]:find("/etc/init.d/gateway-failover",1,true) and calls[2]:find("'start'",1,true))

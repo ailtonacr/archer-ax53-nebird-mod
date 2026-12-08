@@ -608,160 +608,482 @@ ARP
         esac
     }
     reject gf_l3_off
+
+    # Real gf_wan_event_valid & gf_wan_process_events (bound, renew, deconfig, malformed rejection).
+    GF_WAN=eth0.4094 GF_WAN_MODE=dhcp
+    gf_l3_wan_dhcp_identity() { printf '1234 100\n'; }
+    gf_l3_wan_dhcp_pid() { echo 1234; }
+    _wan_events_seen=""
+    gf_wan_lease_apply() { _wan_events_seen="${_wan_events_seen}apply:$1/$2:$5;"; }
+    gf_wan_deconfig_apply() { _wan_events_seen="${_wan_events_seen}deconfig;"; rm -f "$GF_RUN/wan.reconcile"; }
+    cat > "$tmp/l3-run/dhcp-events/ev-00000001" <<'EV1'
+seq=00000001
+event=bound
+client_identity=1234 100
+interface=eth0.4094
+ip=192.168.0.250
+subnet=255.255.255.0
+router=192.168.0.1
+dns=1.1.1.1 8.8.8.8
+lease=300
+timestamp=50
+EV1
+    gf_wan_event_valid "$tmp/l3-run/dhcp-events/ev-00000001" || fail "valid bound event rejected"
+    cat > "$tmp/l3-run/dhcp-events/ev-00000002" <<'EV2'
+seq=00000002
+event=deconfig
+client_identity=1234 100
+interface=eth0.4094
+ip=
+subnet=
+router=
+dns=
+lease=
+timestamp=55
+EV2
+    gf_wan_event_valid "$tmp/l3-run/dhcp-events/ev-00000002" || fail "valid deconfig event rejected"
+    cat > "$tmp/l3-run/dhcp-events/ev-00000003" <<'EV3'
+seq=99999999
+event=renew
+client_identity=1234 100
+interface=eth0.4094
+ip=192.168.0.250
+subnet=255.255.255.0
+router=192.168.0.1
+dns=1.1.1.1
+lease=300
+timestamp=60
+EV3
+    reject gf_wan_event_valid "$tmp/l3-run/dhcp-events/ev-00000003"
+    rc=0; gf_wan_process_events runtime || rc=$?
+    [ "$rc" -eq 1 ] || fail "malformed ev-00000003 did not flag rc=1"
+    [ "$_wan_events_seen" = "apply:192.168.0.250/24:active;deconfig;" ] || fail "unexpected WAN event actions: $_wan_events_seen"
+    [ ! -e "$tmp/l3-run/dhcp-events/ev-00000001" ] && [ ! -e "$tmp/l3-run/dhcp-events/ev-00000002" ] &&
+        [ ! -e "$tmp/l3-run/dhcp-events/ev-00000003" ] || fail "processed/bad events not cleaned"
 )
-echo "OK: Checklist 04/07 EDNS0 dnsmasq, dual -U/-A GARP, 2-call gf_l3_off"
+echo "OK: Checklist 04/07 EDNS0 dnsmasq, dual -U/-A GARP, 2-call gf_l3_off, WAN events"
 
 ###############################################################################
-# 5. Checklist 06 + Point 1: Strict default cold boot, L3/DNS separation & arp-probe opt-in
+# 5. End-to-end Cold-Boot FAILOVER (L3 + dns-only -> Auto Promotion -> Failback)
 ###############################################################################
 (
-    . "$LIB/process-lock.sh"
-    . "$LIB/platform-l3.sh"
-    mkdir -p "$tmp/cb-run" "$tmp/cb-sys/br-lan" "$tmp/cb-bin"
-    GF_RUN="$tmp/cb-run"
-    GF_SYS_NET="$tmp/cb-sys"
-    GF_ARP_FILE="$tmp/cb-arp"
-    GF_CLOCK_FILE="$tmp/cb-clock"
-    GF_POOL_START=172.24.0.60
-    GF_POOL_END=172.24.0.65
-    GF_DNS1=1.1.1.1
-    GF_DNS2=8.8.8.8
-    GF_WAN_IP=192.168.0.250
+    export GF_LIB_ROOT="$tmp/cb-e2e-lib"
+    export GF_DATA_ROOT="$tmp/cb-e2e-data"
+    export GF_RUN_ROOT="$tmp/cb-e2e-run"
+    export GF_ETC_ROOT="$ROOT/mods/020-managed-switch-files/etc"
+    export GF_CLOCK_FILE="$tmp/cb-e2e-clock"
+    export GF_TEST_DRIVER="$tmp/cb-e2e-driver"
+    mkdir -p "$GF_LIB_ROOT" "$GF_DATA_ROOT/gateway-failover" "$GF_DATA_ROOT/managed-switch" \
+        "$GF_RUN_ROOT/ax53-fallback" "$GF_TEST_DRIVER" "$tmp/cb-e2e-bin"
+    cp -R "$LIB/"* "$GF_LIB_ROOT/"
+    sed -i "s|DRIVER=/proc/driver/rtl8367s|DRIVER=\"$GF_TEST_DRIVER\"|" "$GF_LIB_ROOT/qualified-platform"
+    : > "$GF_TEST_DRIVER/vlan"
+    : > "$GF_TEST_DRIVER/port"
+    : > "$GF_RUN_ROOT/switch-set.lock"
 
-    cat > "$tmp/cb-bin/arping" <<'ARP'
+    cat > "$GF_DATA_ROOT/gateway-failover/board.conf" <<'EOF'
+control_vid=99
+control_ip=192.168.250.1
+peer_ip=192.168.250.2
+board_abi=ax53-v1-rtl8367s-1
+EOF
+    cp "$GF_DATA_ROOT/gateway-failover/board.conf" "$GF_DATA_ROOT/gateway-failover/control.profile"
+    cat > "$GF_DATA_ROOT/gateway-failover/platform.conf" <<'EOF'
+wan_ip=192.168.0.250
+wan_prefix=24
+upstream_gateway=192.168.0.1
+primary_wan_observed=192.168.0.21
+primary_dhcp_start=172.24.0.100
+primary_dhcp_end=172.24.0.249
+dhcp_start=172.24.0.60
+dhcp_end=172.24.0.89
+dns1=1.1.1.1
+dns2=8.8.8.8
+legacy_dns_alias=none
+EOF
+    cat > "$GF_DATA_ROOT/managed-switch/config" <<'EOF'
+enabled=1
+profile=router-on-a-stick
+wan_vid=4094
+lan_vid=2
+trunk_port=1
+access_ports="2 3 4"
+cpu_lan=1
+cpu_wan=0
+EOF
+    printf 'mode=lab\ninterval=5\nfail_samples=6\nrecovery_samples=24\nauto_return=0\n' > "$GF_DATA_ROOT/gateway-failover/config"
+    printf 'deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef\n' > "$GF_DATA_ROOT/gateway-failover/control.key"
+    chmod 0600 "$GF_DATA_ROOT/gateway-failover/control.key"
+
+    . "$GF_LIB_ROOT/process-lock.sh"
+    . "$GF_LIB_ROOT/control-profile.sh"
+    . "$GF_LIB_ROOT/vid1-transition.sh"
+    . "$GF_LIB_ROOT/transaction-profile.sh"
+    . "$GF_LIB_ROOT/platform-l3.sh"
+    gf_control_load "$GF_DATA_ROOT/gateway-failover/board.conf"
+    cur_boot=$(gf_boot_id_current)
+    vdigest=$(gf_vid1_profile_digest "$GF_DATA_ROOT/gateway-failover")
+    printf '99 install primary %s %s\n' "$vdigest" "$cur_boot" > "$GF_DATA_ROOT/gateway-failover/vid1.owner"
+    gf_boot_id_record "$GF_RUN_ROOT/ax53-managed-switch.boot-ready"
+    gf_boot_id_record "$GF_RUN_ROOT/ax53-phy.boot-ready"
+
+    for t in flock arping wget sysctl ping iptables ip; do
+        printf '#!/bin/sh\nexit 0\n' > "$tmp/cb-e2e-bin/$t"
+        chmod +x "$tmp/cb-e2e-bin/$t"
+    done
+    cat > "$tmp/cb-e2e-bin/dnsmasq" <<'DM'
 #!/bin/sh
-printf '%s\n' "$*" >> "$GF_CB_ARP_LOG"
-eval "target=\${$#}"
-printf 'ARPING to %s from 172.24.0.2 via br-lan\n' "$target"
-case "$target" in
-    172.24.0.60)
-        printf 'Unicast reply from 172.24.0.60 [00:11:22:33:44:60]  0.312ms\nSent 1 probe(s) (1 broadcast(s))\nReceived 1 repl(s)\n'
-        exit 0;;
-    *)
-        printf 'Sent 1 probe(s) (1 broadcast(s))\nReceived 0 repl(s)\n'
-        exit 1;;
-esac
-ARP
-    chmod +x "$tmp/cb-bin/arping"
-    export GF_CB_ARP_LOG="$tmp/cb-arp.log"
+if [ "${1:-}" = --test ]; then
+    conf="$3"
+    grep -q '^interface=' "$conf" && grep -q '^server=' "$conf"
+    exit $?
+fi
+conf="$2"
+if [ -f "$GF_DATA_ROOT/dm.fail_full" ] && grep -q '^dhcp-range=' "$conf"; then
+    exit 1
+fi
+if [ -f "$GF_DATA_ROOT/clock.bump_on_dns_only" ] && grep -q '^no-dhcp-interface=' "$conf"; then
+    rm -f "$GF_DATA_ROOT/clock.bump_on_dns_only"
+    printf '360.50 100.50\n' > "$GF_CLOCK_FILE"
+fi
+: > "$GF_RUN_ROOT/ax53-fallback/dnsmasq.pid"
+exit 0
+DM
+    chmod +x "$tmp/cb-e2e-bin/dnsmasq"
 
-    printf 'up\n' > "$tmp/cb-sys/br-lan/operstate"
-    printf '1\n' > "$tmp/cb-sys/br-lan/carrier"
-    cat > "$GF_ARP_FILE" <<'ARP'
-IP address       HW type     Flags       HW address            Mask     Device
-172.24.0.61      0x1         0x2         aa:bb:cc:dd:ee:01     *        br-lan
-172.24.0.64      0x1         0x0         00:00:00:00:00:00     *        br-lan
-172.24.0.65      0x1         0x2         AA:BB:CC:DD:EE:05     *        br-lan
-172.24.0.100     0x1         0x2         aa:bb:cc:dd:ee:99     *        br-lan
-ARP
-
-    # Default policy MUST remain strict even with arping + br-lan UP (protects
-    # suspended/disconnected returning client e.g. 172.24.0.62 silent at boot).
-    printf '25.00 10.00\n' > "$GF_CLOCK_FILE"
-    : > "$GF_CB_ARP_LOG"
-    PATH="$tmp/cb-bin:$PATH" reject gf_fallback_dhcp_wait_ready "$GF_CLOCK_FILE"
-    [ ! -s "$GF_CB_ARP_LOG" ] || fail "strict default unexpectedly ran arp-probe"
-    printf '120.00 50.00\n' > "$GF_CLOCK_FILE"
-    PATH="$tmp/cb-bin:$PATH" reject gf_fallback_dhcp_wait_ready "$GF_CLOCK_FILE"
-    PATH="$tmp/cb-bin:$PATH" reject gf_l3_dhcp_pool_release_allowed "$GF_CLOCK_FILE"
-
-    # L3+DNS separation: dns-only serves DNS + keeps no-dhcp-interface before 360s,
-    # allowing suspended clients with valid pre-reboot leases to reach gateway + DNS
-    # without DHCP pool release until >= 360s.
-    reject gf_dns_config bogus-mode
-    dns_only_cfg=$(gf_dns_config dns-only)
-    printf '%s\n' "$dns_only_cfg" | grep -q '^no-dhcp-interface=br-lan$' || fail "dns-only missing no-dhcp-interface"
-    printf '%s\n' "$dns_only_cfg" | grep -q '^edns-packet-max=1232$' || fail "dns-only missing edns-packet-max"
-    if printf '%s\n' "$dns_only_cfg" | grep -Eq '^dhcp-(range|authoritative|leasefile)'; then
-        fail "dns-only leaked DHCP pool settings"
+    cat > "$GF_LIB_ROOT/rtl-readback" <<'MOCK'
+#!/bin/sh
+d="$GF_DATA_ROOT"
+drv="$GF_TEST_DRIVER"
+for node in vlan port; do
+    if [ -s "$drv/$node" ]; then
+        cmd=$(cat "$drv/$node"); : > "$drv/$node"
+        state=$(cat "$d/asic.state")
+        case "$state:$node:$cmd" in
+            'fenced:vlan:set 4094 3 1') state=wan-test;;
+            'wan-test:vlan:set 4094 1 1') state=fenced;;
+            'wan-test:port:pvid set 1 2 0') state=wan-test-pvid;;
+            'wan-test-pvid:vlan:set 2 65566 28') state=primary;;
+            'fenced:vlan:set 4094 65537 1') state=fallback;;
+            'fallback:vlan:set 4094 1 1') state=fenced;;
+            *) echo "invalid asic transition $state -> $node:$cmd" >&2; exit 1;;
+        esac
+        printf '%s\n' "$state" > "$d/asic.state"
     fi
-    reject gf_l3_promote_dhcp "$GF_CLOCK_FILE"
+done
+state=$(cat "$d/asic.state")
+case "$1" in classify) printf '%s\n' "$state";; *) [ "$state" = "$1" ];; esac
+MOCK
+    chmod +x "$GF_LIB_ROOT/rtl-readback"
+    printf '#!/bin/sh\n[ "$1" = assert-transition ] && exit 0\n' > "$GF_LIB_ROOT/rtl-ownership"
+    chmod +x "$GF_LIB_ROOT/rtl-ownership"
 
-    # At >= 360s strict gate allows promotion from dns-only -> full DNS+DHCP safely.
-    (
-        gf_dnsmasq() { return 0; }
-        gf_l3_dns_record() { printf '1111 1\n' > "$GF_RUN/dnsmasq.identity"; }
-        gf_l3_dns_running() { return 0; }
-        gf_gateway_announce() { return 0; }
-        gf_legacy_announce() { return 0; }
-        gf_l3_stop_dns() { rm -f "$GF_RUN/dnsmasq.pid" "$GF_RUN/dnsmasq.identity"; }
-        gf_l3_start_dns_only
-        gf_dns_config_matches dns-only || fail "dns-only conf mismatch"
-        reject gf_l3_promote_dhcp "$GF_CLOCK_FILE"
-        printf '360.00 100.00\n' > "$GF_CLOCK_FILE"
-        gf_l3_dhcp_pool_release_allowed "$GF_CLOCK_FILE" || fail "strict gate refused >= 360s"
-        gf_fallback_dhcp_wait_ready "$GF_CLOCK_FILE" || fail "default strict mode refused >= 360s"
-        gf_l3_promote_dhcp "$GF_CLOCK_FILE"
-        gf_dns_config_matches full || fail "promoted full conf mismatch"
-        printf '120.00 50.00\n' > "$GF_CLOCK_FILE"
-    )
+    cat >> "$GF_LIB_ROOT/board-qualification" <<'PATCH'
+firmware_matches() { return 0; }
+control_matches() { return 0; }
+native_off() { return 0; }
+offload_off() { return 0; }
+primary_forwarding() { return 0; }
+health() { cat "$GF_DATA_ROOT/mock.health"; }
+gf_dnsmasq() { "$tmp_dm" "$@"; }
+gf_probe_verify() { return 0; }
+gf_probe_available() { return 0; }
+gf_probe_partial_owned() { return 0; }
+gf_probe_remove() { return 0; }
+gf_probe_restore() { return 0; }
+gf_l3_off() { [ ! -f "$GF_RUN_ROOT/l3.claimed" ]; }
+gf_l3_addresses_services_off() { [ ! -f "$GF_RUN_ROOT/l3.claimed" ]; }
+gf_l3_prepare_firewall() { : > "$GF_RUN_ROOT/l3.fw"; }
+gf_firewall_verify() { [ -f "$GF_RUN_ROOT/l3.fw" ]; }
+gf_l3_claim() { : > "$GF_RUN_ROOT/l3.claimed"; : > "$GF_RUN_ROOT/l3.wan"; }
+gf_l3_start_routing() { : > "$GF_RUN_ROOT/l3.route"; }
+gf_l3_dns_record() {
+    local self_pid=$$
+    [ -r "$GF_RUN_ROOT/ax53-fallback/dnsmasq.pid" ] && [ -f "$GF_RUN_ROOT/ax53-fallback/dnsmasq.conf" ] || return 1
+    printf '%s\n' "$self_pid" > "$GF_RUN_ROOT/ax53-fallback/dnsmasq.pid"
+    gf_identity "$self_pid" > "$GF_RUN_ROOT/ax53-fallback/dnsmasq.identity"
+}
+gf_l3_dns_running() {
+    [ -r "$GF_RUN_ROOT/ax53-fallback/dnsmasq.pid" ] && [ -r "$GF_RUN_ROOT/ax53-fallback/dnsmasq.identity" ]
+}
+gf_l3_stop_dns() {
+    rm -f "$GF_RUN_ROOT/ax53-fallback/dnsmasq.pid" "$GF_RUN_ROOT/ax53-fallback/dnsmasq.identity"
+}
+gf_l3_stop_routing() { rm -f "$GF_RUN_ROOT/l3.route"; }
+gf_l3_release() { rm -f "$GF_RUN_ROOT/l3.claimed" "$GF_RUN_ROOT/l3.wan" "$GF_RUN_ROOT/l3.fw"; }
+gf_l3_routing_dns_off() { [ ! -e "$GF_RUN_ROOT/ax53-fallback/dnsmasq.pid" ] && [ ! -e "$GF_RUN_ROOT/l3.route" ]; }
+gf_l3_wan_active_load() {
+    [ -f "$GF_RUN_ROOT/l3.wan" ] || return 1
+    GF_WAN_IP=192.168.0.250; GF_WAN_PREFIX=24; GF_WAN_NET=192.168.0.0/24; GF_UPSTREAM=192.168.0.1
+}
+gf_l3_verify() {
+    local m="${1:-full}"
+    gf_l3_wan_active_load && [ -f "$GF_RUN_ROOT/l3.claimed" ] && [ -f "$GF_RUN_ROOT/l3.fw" ] &&
+        [ -f "$GF_RUN_ROOT/l3.route" ] && gf_dns_config_matches "$m" && gf_l3_dns_running
+}
+gf_l3_verify_lease_lost() {
+    local m="${1:-full}"
+    [ ! -f "$GF_RUN_ROOT/l3.wan" ] && [ -f "$GF_RUN_ROOT/l3.claimed" ] && [ -f "$GF_RUN_ROOT/l3.fw" ] &&
+        gf_dns_config_matches "$m" && gf_l3_dns_running
+}
+gf_l3_recover() { gf_l3_stop_dns && gf_l3_stop_routing && gf_l3_release; }
+gf_l3_wan_dhcp_stop() { return 0; }
+gf_gateway_announce() { return 0; }
+gf_legacy_announce() { return 0; }
+gf_route_via_wan() { return 0; }
+gf_commission_digest() { printf '%064d\n' 0; }
+gf_ip() { return 0; }
+PATCH
+    export tmp_dm="$tmp/cb-e2e-bin/dnsmasq"
+    cat >> "$GF_LIB_ROOT/qualified-platform" <<'PATCH2'
+gf_dnsmasq() { "$tmp_dm" "$@"; }
+gf_probe_verify() { return 0; }
+gf_probe_available() { return 0; }
+gf_probe_remove() { return 0; }
+gf_probe_restore() { return 0; }
+gf_l3_off() { [ ! -f "$GF_RUN_ROOT/l3.claimed" ]; }
+gf_l3_addresses_services_off() { [ ! -f "$GF_RUN_ROOT/l3.claimed" ]; }
+gf_l3_prepare_firewall() { : > "$GF_RUN_ROOT/l3.fw"; }
+gf_firewall_verify() { [ -f "$GF_RUN_ROOT/l3.fw" ]; }
+gf_l3_claim() { : > "$GF_RUN_ROOT/l3.claimed"; : > "$GF_RUN_ROOT/l3.wan"; }
+gf_l3_start_routing() { : > "$GF_RUN_ROOT/l3.route"; }
+gf_l3_dns_record() {
+    local self_pid=$$
+    [ -r "$GF_RUN_ROOT/ax53-fallback/dnsmasq.pid" ] && [ -f "$GF_RUN_ROOT/ax53-fallback/dnsmasq.conf" ] || return 1
+    printf '%s\n' "$self_pid" > "$GF_RUN_ROOT/ax53-fallback/dnsmasq.pid"
+    gf_identity "$self_pid" > "$GF_RUN_ROOT/ax53-fallback/dnsmasq.identity"
+}
+gf_l3_dns_running() {
+    [ -r "$GF_RUN_ROOT/ax53-fallback/dnsmasq.pid" ] && [ -r "$GF_RUN_ROOT/ax53-fallback/dnsmasq.identity" ]
+}
+gf_l3_stop_dns() {
+    rm -f "$GF_RUN_ROOT/ax53-fallback/dnsmasq.pid" "$GF_RUN_ROOT/ax53-fallback/dnsmasq.identity"
+}
+gf_l3_stop_routing() { rm -f "$GF_RUN_ROOT/l3.route"; }
+gf_l3_release() { rm -f "$GF_RUN_ROOT/l3.claimed" "$GF_RUN_ROOT/l3.wan" "$GF_RUN_ROOT/l3.fw"; }
+gf_l3_routing_dns_off() { [ ! -e "$GF_RUN_ROOT/ax53-fallback/dnsmasq.pid" ] && [ ! -e "$GF_RUN_ROOT/l3.route" ]; }
+gf_l3_wan_active_load() {
+    [ -f "$GF_RUN_ROOT/l3.wan" ] || return 1
+    GF_WAN_IP=192.168.0.250; GF_WAN_PREFIX=24; GF_WAN_NET=192.168.0.0/24; GF_UPSTREAM=192.168.0.1
+}
+gf_l3_verify() {
+    local m="${1:-full}"
+    gf_l3_wan_active_load && [ -f "$GF_RUN_ROOT/l3.claimed" ] && [ -f "$GF_RUN_ROOT/l3.fw" ] &&
+        [ -f "$GF_RUN_ROOT/l3.route" ] && gf_dns_config_matches "$m" && gf_l3_dns_running
+}
+gf_l3_verify_lease_lost() {
+    local m="${1:-full}"
+    [ ! -f "$GF_RUN_ROOT/l3.wan" ] && [ -f "$GF_RUN_ROOT/l3.claimed" ] && [ -f "$GF_RUN_ROOT/l3.fw" ] &&
+        gf_dns_config_matches "$m" && gf_l3_dns_running
+}
+gf_l3_recover() { gf_l3_stop_dns && gf_l3_stop_routing && gf_l3_release; }
+gf_l3_wan_dhcp_stop() { return 0; }
+gf_gateway_announce() { return 0; }
+gf_legacy_announce() { return 0; }
+gf_route_via_wan() { return 0; }
+gf_commission_digest() { printf '%064d\n' 0; }
+gf_ip() { return 0; }
+PATCH2
+
+    # Prepare prior-boot cold-boot FAILOVER snapshot
+    setup_cold_boot() {
+        printf 'pending:takeover\n' > "$GF_DATA_ROOT/gateway-failover/journal"
+        cp "$GF_DATA_ROOT/gateway-failover/platform.conf" "$GF_DATA_ROOT/gateway-failover/transaction.profile"
+        cp "$GF_DATA_ROOT/gateway-failover/board.conf" "$GF_DATA_ROOT/gateway-failover/transaction.board"
+        cp "$GF_DATA_ROOT/managed-switch/config" "$GF_DATA_ROOT/gateway-failover/transaction.managed"
+        printf '11111111-1111-1111-1111-111111111111\n' > "$GF_DATA_ROOT/gateway-failover/transaction.boot"
+        gf_txn_digest "$GF_DATA_ROOT/gateway-failover" > "$GF_DATA_ROOT/gateway-failover/transaction.seal"
+        chmod 0600 "$GF_DATA_ROOT/gateway-failover/transaction."*
+        printf 'fallback\n' > "$GF_DATA_ROOT/asic.state"
+        rm -f "$GF_RUN_ROOT/l3.claimed" "$GF_RUN_ROOT/l3.wan" "$GF_RUN_ROOT/l3.fw" "$GF_RUN_ROOT/l3.route" \
+              "$GF_RUN_ROOT/ax53-fallback/dnsmasq.conf" "$GF_RUN_ROOT/ax53-fallback/dnsmasq.pid" \
+              "$GF_RUN_ROOT/ax53-fallback/dnsmasq.identity" "$GF_DATA_ROOT/dm.fail_full"
+    }
+
+    # 5a. Cold boot at t=20s (<360s): L3 + NAT + routing + dns-only restored immediately, DHCP pool held!
+    setup_cold_boot
+    printf '20.00 10.00\n' > "$GF_CLOCK_FILE"
+    printf 'down\n' > "$GF_DATA_ROOT/mock.health"
+    PATH="$tmp/cb-e2e-bin:$PATH" sh "$CLI" boot-fallback-pending
+    rc=0
+    PATH="$tmp/cb-e2e-bin:$PATH" sh "$CLI" boot-fallback-l3 >/dev/null || rc=$?
+    [ "$rc" -eq 75 ] || fail "boot-fallback-l3 at 20s expected rc=75, got $rc"
+    [ "$(cat "$GF_DATA_ROOT/gateway-failover/journal")" = pending:takeover ] || fail "dns-only must keep pending:takeover"
+    [ "$(cat "$GF_DATA_ROOT/gateway-failover/transaction.boot")" = 11111111-1111-1111-1111-111111111111 ] || fail "prior boot UUID overwritten early"
+    [ -f "$GF_RUN_ROOT/l3.claimed" ] && [ -f "$GF_RUN_ROOT/l3.route" ] && [ -f "$GF_RUN_ROOT/l3.fw" ] || fail "L3/NAT/routing not active at 20s"
+    grep -q '^no-dhcp-interface=br-lan$' "$GF_RUN_ROOT/ax53-fallback/dnsmasq.conf" || fail "dnsmasq not started in dns-only mode"
+    if grep -Eq '^dhcp-(range|authoritative|leasefile)' "$GF_RUN_ROOT/ax53-fallback/dnsmasq.conf"; then fail "DHCP pool leaked before 360s"; fi
+    PATH="$tmp/cb-e2e-bin:$PATH" sh "$CLI" status | grep -q '^dhcp_state=held$' || fail "status dhcp_state!=held"
+    PATH="$tmp/cb-e2e-bin:$PATH" sh "$CLI" status | grep -q '^recovery_stage=failover-dns-only$' || fail "status recovery_stage!=failover-dns-only"
+    PATH="$tmp/cb-e2e-bin:$PATH" sh "$CLI" diagnostics | grep -q '^dns_mode=dns-only$' || fail "diagnostics dns_mode!=dns-only"
+    [ "$(PATH="$tmp/cb-e2e-bin:$PATH" sh "$CLI" wan-indicator)" = green ] || fail "wan-indicator during healthy dns-only != green"
+    PATH="$tmp/cb-e2e-bin:$PATH" sh "$CLI" process-dhcp-events || fail "process-dhcp-events during dns-only failed"
+
+    # 5a-2. Lease loss during dns-only: wan-indicator reports orange while dns-only & failback stay intact.
+    rm -f "$GF_RUN_ROOT/l3.wan"
+    [ "$(PATH="$tmp/cb-e2e-bin:$PATH" sh "$CLI" wan-indicator)" = orange ] || fail "wan-indicator on lease loss during dns-only != orange"
+    : > "$GF_RUN_ROOT/l3.wan"
+
+    # 5b. Failed WAN trial (RC=42) during failback from dns-only at t=60s restores dns-only (NEVER full DHCP)!
+    printf '60.00 20.00\n' > "$GF_CLOCK_FILE"
+    printf 'ready\n' > "$GF_DATA_ROOT/mock.health"
+    rc=0
+    PATH="$tmp/cb-e2e-bin:$PATH" sh "$CLI" manual-return --confirmed-local-lab >/dev/null || rc=$?
+    [ "$rc" -eq 42 ] || fail "failback trial failure from dns-only expected rc=42, got $rc"
+    [ "$(cat "$GF_DATA_ROOT/gateway-failover/journal")" = pending:takeover ] || fail "compensation committed stable:FAILOVER early"
+    grep -q '^no-dhcp-interface=br-lan$' "$GF_RUN_ROOT/ax53-fallback/dnsmasq.conf" || fail "compensation did not restore dns-only"
+    [ "$(cat "$GF_DATA_ROOT/asic.state")" = fallback ] || fail "compensation did not restore fallback ASIC"
+    [ "$(cat "$GF_DATA_ROOT/gateway-failover/transaction.step")" = "pending:takeover rebuild-fallback-l3-dns-only" ] || fail "5b RC=42 compensation left stale transaction.step"
+    # Simulate Boot N+1 after RC=42 compensation while <360s (vid1.owner=B1, transaction.boot=B0)
+    rm -f "$GF_DATA_ROOT/gateway-failover/vid1.pending"
+    gf_fallback_pending_state_valid "$GF_DATA_ROOT/gateway-failover" 22222222-2222-2222-2222-222222222222 pre-phy ||
+        fail "3-boot post-RC=42 pending:takeover failed gf_fallback_pending_state_valid"
+
+    # 5c. Direct failback from dns-only -> NORMAL at t=90s (<360s) without waiting 360s!
+    printf '90.00 30.00\n' > "$GF_CLOCK_FILE"
+    printf 'healthy\n' > "$GF_DATA_ROOT/mock.health"
+    PATH="$tmp/cb-e2e-bin:$PATH" sh "$CLI" manual-return --confirmed-local-lab >/dev/null
+    [ "$(cat "$GF_DATA_ROOT/gateway-failover/journal")" = stable:NORMAL ] || fail "direct failback from dns-only did not reach stable:NORMAL"
+    [ "$(cat "$GF_DATA_ROOT/asic.state")" = primary ] || fail "direct failback did not reconnect primary"
+    PATH="$tmp/cb-e2e-bin:$PATH" sh "$CLI" status | grep -q '^dhcp_state=off$' || fail "status dhcp_state!=off after failback"
+
+    # 5d. Re-enter cold-boot dns-only at t=100s -> rollback on failed full DHCP start -> auto promote at t=360s!
+    setup_cold_boot
+    printf '100.00 35.00\n' > "$GF_CLOCK_FILE"
+    printf 'down\n' > "$GF_DATA_ROOT/mock.health"
+    rc=0; PATH="$tmp/cb-e2e-bin:$PATH" sh "$CLI" boot-fallback-l3 >/dev/null || rc=$?
+    [ "$rc" -eq 75 ] || fail "second cold-boot dns-only setup failed ($rc)"
+
+    # Promotion failure rolls back safely to dns-only
     printf '360.00 100.00\n' > "$GF_CLOCK_FILE"
-    gf_l3_dhcp_pool_release_allowed "$GF_CLOCK_FILE" || fail "strict gate refused >= 360s"
-    gf_fallback_dhcp_wait_ready "$GF_CLOCK_FILE" || fail "default strict mode refused >= 360s"
+    : > "$GF_DATA_ROOT/dm.fail_full"
+    reject env PATH="$tmp/cb-e2e-bin:$PATH" sh "$CLI" boot-fallback-l3 >/dev/null 2>&1
+    grep -q '^no-dhcp-interface=br-lan$' "$GF_RUN_ROOT/ax53-fallback/dnsmasq.conf" || fail "promotion rollback did not preserve dns-only"
+    [ "$(cat "$GF_DATA_ROOT/gateway-failover/journal")" = pending:takeover ] || fail "failed promotion overwrote journal"
 
-    # Explicit opt-in arp-probe checks:
-    # Uptime < 15s waits.
-    printf '10.00 5.00\n' > "$GF_CLOCK_FILE"
-    PATH="$tmp/cb-bin:$PATH" reject gf_fallback_dhcp_wait_ready "$GF_CLOCK_FILE" arp-probe
+    # Resume promotion at t=363s -> full DNS+DHCP active, stable:FAILOVER committed, idempotent!
+    rm -f "$GF_DATA_ROOT/dm.fail_full"
+    printf '363.00 101.00\n' > "$GF_CLOCK_FILE"
+    PATH="$tmp/cb-e2e-bin:$PATH" sh "$CLI" boot-fallback-l3 >/dev/null
+    [ "$(cat "$GF_DATA_ROOT/gateway-failover/journal")" = stable:FAILOVER ] || fail "promoted cold boot did not commit stable:FAILOVER"
+    [ "$(cat "$GF_DATA_ROOT/gateway-failover/transaction.boot")" = "$cur_boot" ] || fail "transaction.boot not updated after promotion"
+    grep -q '^dhcp-range=172.24.0.60,172.24.0.89,' "$GF_RUN_ROOT/ax53-fallback/dnsmasq.conf" || fail "promoted dnsmasq missing dhcp-range"
+    if grep -q '^no-dhcp-interface=' "$GF_RUN_ROOT/ax53-fallback/dnsmasq.conf"; then fail "no-dhcp-interface remained after promotion"; fi
+    PATH="$tmp/cb-e2e-bin:$PATH" sh "$CLI" status | grep -q '^dhcp_state=active$' || fail "status dhcp_state!=active after promotion"
+    PATH="$tmp/cb-e2e-bin:$PATH" reject sh "$CLI" boot-fallback-pending
+    # Idempotent repeat at t=364s succeeds
+    PATH="$tmp/cb-e2e-bin:$PATH" sh "$CLI" boot-fallback-l3 >/dev/null
 
-    # Uptime >= 15s with arp-probe sweeps pool: parses live arping reply (.60 even absent from
-    # /proc/net/arp under arp_accept=0) AND merges complete 0x2 /proc/net/arp entries.
+    # Strict unit checks (never allow ARP-absence shortcut < 360s)
     printf '25.00 10.00\n' > "$GF_CLOCK_FILE"
-    : > "$GF_CB_ARP_LOG"
-    PATH="$tmp/cb-bin:$PATH" gf_fallback_dhcp_wait_ready "$GF_CLOCK_FILE" arp-probe
-    [ "$(wc -l < "$GF_CB_ARP_LOG")" -eq 6 ] || fail "expected 6 arping probes for .60-.65"
-    grep -q ' 00:11:22:33:44:60 172.24.0.60 \* \*$' "$GF_RUN/dhcp.leases" || fail "missing live arping reply lease .60"
-    grep -q ' aa:bb:cc:dd:ee:01 172.24.0.61 \* \*$' "$GF_RUN/dhcp.leases" || fail "missing seeded lease .61"
-    grep -q ' aa:bb:cc:dd:ee:05 172.24.0.65 \* \*$' "$GF_RUN/dhcp.leases" || fail "missing seeded lease .65"
-    if grep -q '172.24.0.64\|172.24.0.100' "$GF_RUN/dhcp.leases"; then fail "unexpected incomplete/out-of-pool lease seeded"; fi
-
-    # Second check in same boot reuses dhcp-pool.probed (zero extra arping probes).
-    : > "$GF_CB_ARP_LOG"
-    PATH="$tmp/cb-bin:$PATH" gf_fallback_dhcp_wait_ready "$GF_CLOCK_FILE" arp-probe
-    [ ! -s "$GF_CB_ARP_LOG" ] || fail "re-probed unnecessarily within same boot"
-
-    # Deleted dhcp.leases invalidates fast-path cache and forces re-sweep.
-    rm -f "$GF_RUN/dhcp.leases"
-    PATH="$tmp/cb-bin:$PATH" gf_fallback_dhcp_wait_ready "$GF_CLOCK_FILE" arp-probe
-    [ "$(wc -l < "$GF_CB_ARP_LOG")" -eq 6 ] || fail "deleted dhcp.leases did not invalidate probe cache"
-
-    # Different boot UUID invalidates probe cache and re-sweeps.
-    : > "$GF_CB_ARP_LOG"
-    printf '00000000-0000-0000-0000-000000000099 172.24.0.60-172.24.0.65 2\n' > "$GF_RUN/dhcp-pool.probed"
-    PATH="$tmp/cb-bin:$PATH" gf_fallback_dhcp_wait_ready "$GF_CLOCK_FILE" arp-probe
-    [ "$(wc -l < "$GF_CB_ARP_LOG")" -eq 6 ] || fail "stale boot probe cache not refreshed"
-
-    # Non-numeric count in dhcp-pool.probed invalidates fast-path cache.
-    : > "$GF_CB_ARP_LOG"
-    sed 's/ [0-9]*$/ bad/' "$GF_RUN/dhcp-pool.probed" > "$GF_RUN/dhcp-pool.probed.tmp" &&
-        mv "$GF_RUN/dhcp-pool.probed.tmp" "$GF_RUN/dhcp-pool.probed"
-    PATH="$tmp/cb-bin:$PATH" gf_fallback_dhcp_wait_ready "$GF_CLOCK_FILE" arp-probe
-    [ "$(wc -l < "$GF_CB_ARP_LOG")" -eq 6 ] || fail "malformed probe count accepted"
-
-    # Missing sysfs carrier fails closed (< 360s).
-    rm -f "$GF_RUN/dhcp-pool.probed" "$tmp/cb-sys/br-lan/carrier"
-    printf '120.00 50.00\n' > "$GF_CLOCK_FILE"
-    PATH="$tmp/cb-bin:$PATH" reject gf_fallback_dhcp_wait_ready "$GF_CLOCK_FILE" arp-probe
-    printf '1\n' > "$tmp/cb-sys/br-lan/carrier"
-
-    # Fatal arping error (stderr + missing Received) fails closed (< 360s).
-    cat > "$tmp/cb-bin/arping" <<'ARP'
-#!/bin/sh
-echo "arping: no IP address configured" >&2
-exit 1
-ARP
-    chmod +x "$tmp/cb-bin/arping"
-    PATH="$tmp/cb-bin:$PATH" reject gf_fallback_dhcp_wait_ready "$GF_CLOCK_FILE" arp-probe
-
-    # Carrier down fails closed (< 360s) and falls back to 360s window.
-    rm -f "$GF_RUN/dhcp-pool.probed"
-    printf '0\n' > "$tmp/cb-sys/br-lan/carrier"
-    printf '120.00 50.00\n' > "$GF_CLOCK_FILE"
-    PATH="$tmp/cb-bin:$PATH" reject gf_fallback_dhcp_wait_ready "$GF_CLOCK_FILE" arp-probe
+    reject gf_fallback_dhcp_wait_ready "$GF_CLOCK_FILE"
     printf '360.00 100.00\n' > "$GF_CLOCK_FILE"
-    PATH="$tmp/cb-bin:$PATH" gf_fallback_dhcp_wait_ready "$GF_CLOCK_FILE" arp-probe
+    gf_fallback_dhcp_wait_ready "$GF_CLOCK_FILE"
+
+    # 5e. HIGH #1: Promotion succeeds even when WAN lease dropped during dns-only (<360s -> >=360s)!
+    setup_cold_boot
+    printf '30.00 10.00\n' > "$GF_CLOCK_FILE"
+    printf 'down\n' > "$GF_DATA_ROOT/mock.health"
+    rc=0; PATH="$tmp/cb-e2e-bin:$PATH" sh "$CLI" boot-fallback-l3 >/dev/null || rc=$?
+    [ "$rc" -eq 75 ] || fail "5e setup expected rc=75, got $rc"
+    rm -f "$GF_RUN_ROOT/l3.wan"
+    printf '365.00 100.00\n' > "$GF_CLOCK_FILE"
+    PATH="$tmp/cb-e2e-bin:$PATH" sh "$CLI" boot-fallback-l3 >/dev/null
+    [ "$(cat "$GF_DATA_ROOT/gateway-failover/journal")" = stable:FAILOVER ] || fail "5e lost-lease promotion did not commit stable:FAILOVER"
+    grep -q '^dhcp-range=172.24.0.60,172.24.0.89,' "$GF_RUN_ROOT/ax53-fallback/dnsmasq.conf" || fail "5e promotion missing dhcp-range"
+
+    # 5f. HIGH #2: Crossing uptime=360s mid-compensation does NOT trigger TOCTOU ERROR trap!
+    setup_cold_boot
+    printf '359.50 100.00\n' > "$GF_CLOCK_FILE"
+    printf 'down\n' > "$GF_DATA_ROOT/mock.health"
+    rc=0; PATH="$tmp/cb-e2e-bin:$PATH" sh "$CLI" boot-fallback-l3 >/dev/null || rc=$?
+    [ "$rc" -eq 75 ] || fail "5f setup expected rc=75, got $rc"
+    printf '359.50 100.00\n' > "$GF_CLOCK_FILE"
+    printf 'ready\n' > "$GF_DATA_ROOT/mock.health"
+    : > "$GF_DATA_ROOT/clock.bump_on_dns_only"
+    rc=0; PATH="$tmp/cb-e2e-bin:$PATH" sh "$CLI" manual-return --confirmed-local-lab >/dev/null || rc=$?
+    [ "$rc" -eq 42 ] || fail "5f TOCTOU crossing 360s expected rc=42, got $rc"
+    [ "$(cat "$GF_DATA_ROOT/gateway-failover/journal")" = pending:takeover ] || fail "5f lost pending:takeover journal"
+    grep -q '^no-dhcp-interface=br-lan$' "$GF_RUN_ROOT/ax53-fallback/dnsmasq.conf" || fail "5f did not retain dns-only after compensation"
+    PATH="$tmp/cb-e2e-bin:$PATH" sh "$CLI" status | grep -q '^phase=FAILOVER$' || fail "5f entered non-FAILOVER phase on TOCTOU boundary"
+    # Very next poll promotes cleanly to stable:FAILOVER!
+    PATH="$tmp/cb-e2e-bin:$PATH" sh "$CLI" boot-fallback-l3 >/dev/null
+    [ "$(cat "$GF_DATA_ROOT/gateway-failover/journal")" = stable:FAILOVER ] || fail "5f follow-up promotion failed"
+
+    # 5g. HIGH #3: recover-normal RC=42 during <360s dns-only preserves pending:takeover + dns-only!
+    setup_cold_boot
+    printf '50.00 10.00\n' > "$GF_CLOCK_FILE"
+    printf 'down\n' > "$GF_DATA_ROOT/mock.health"
+    rc=0; PATH="$tmp/cb-e2e-bin:$PATH" sh "$CLI" boot-fallback-l3 >/dev/null || rc=$?
+    [ "$rc" -eq 75 ] || fail "5g setup expected rc=75, got $rc"
+    printf 'pending:return\n' > "$GF_DATA_ROOT/gateway-failover/journal"
+    printf 'ready\n' > "$GF_DATA_ROOT/mock.health"
+    rc=0; PATH="$tmp/cb-e2e-bin:$PATH" sh "$CLI" recover-normal --confirmed-local-lab >/dev/null || rc=$?
+    [ "$rc" -eq 42 ] || fail "5g recover-normal expected rc=42, got $rc"
+    [ "$(cat "$GF_DATA_ROOT/gateway-failover/journal")" = pending:takeover ] || fail "5g recover-normal overwrote journal"
+    [ "$(cat "$GF_DATA_ROOT/gateway-failover/transaction.step")" = "pending:takeover rebuild-fallback-l3-dns-only" ] || fail "5g recover-normal left stale transaction.step"
+    grep -q '^no-dhcp-interface=br-lan$' "$GF_RUN_ROOT/ax53-fallback/dnsmasq.conf" || fail "5g recover-normal lost dns-only"
+    PATH="$tmp/cb-e2e-bin:$PATH" sh "$CLI" status | grep -q '^phase=FAILOVER$' || fail "5g recover-normal phase!=FAILOVER"
+    # Verify stable:FAILOVER RC=42 compensation across >=360s updates transaction.boot!
+    printf '365.00 105.00\n' > "$GF_CLOCK_FILE"
+    rc=0; PATH="$tmp/cb-e2e-bin:$PATH" sh "$CLI" manual-return --confirmed-local-lab >/dev/null || rc=$?
+    [ "$rc" -eq 42 ] || fail "5g >=360s RC=42 compensation expected rc=42, got $rc"
+    [ "$(cat "$GF_DATA_ROOT/gateway-failover/journal")" = stable:FAILOVER ] || fail "5g >=360s compensation did not commit stable:FAILOVER"
+    [ "$(cat "$GF_DATA_ROOT/gateway-failover/transaction.boot")" = "$cur_boot" ] || fail "5g >=360s compensation did not update transaction.boot"
+    rm -f "$GF_DATA_ROOT/gateway-failover/vid1.pending"
+    gf_fallback_pending_state_valid "$GF_DATA_ROOT/gateway-failover" 22222222-2222-2222-2222-222222222222 pre-phy ||
+        fail "post-RC=42 stable:FAILOVER failed gf_fallback_pending_state_valid"
+
+    # 5h. MEDIUM #5 & #6: mode=auto cold-boot dns-only (boot-check, tick-auto, LED ledcli pending:takeover, manual-return)!
+    local_cli="$tmp/cb-e2e-ax53-failover"
+    awk '
+        /^requested_command=/ {
+            print "auto_allowed() { return 0; }"
+            print "auto_reset_allowed() { return 0; }"
+        }
+        { print }
+    ' "$CLI" > "$local_cli"
+    chmod +x "$local_cli"
+    printf 'mode=auto\ninterval=5\nfail_samples=6\nrecovery_samples=2\nauto_return=0\n' > "$GF_DATA_ROOT/gateway-failover/config"
+    printf 'enabled\n' > "$GF_DATA_ROOT/gateway-failover/wan-led.conf"
+    setup_cold_boot
+    printf '70.00 15.00\n' > "$GF_CLOCK_FILE"
+    printf 'down\n' > "$GF_DATA_ROOT/mock.health"
+    PATH="$tmp/cb-e2e-bin:$PATH" sh "$local_cli" request-fallback-boot-monitor
+    [ "$(cat "$GF_RUN_ROOT/gateway-failover.monitor-request")" = auto ] || fail "5h monitor-request != auto"
+    rc=0; PATH="$tmp/cb-e2e-bin:$PATH" sh "$local_cli" boot-fallback-l3 supervised >/dev/null || rc=$?
+    [ "$rc" -eq 75 ] || fail "5h auto boot-fallback-l3 expected rc=75, got $rc"
+    PATH="$tmp/cb-e2e-bin:$PATH" sh "$local_cli" boot-check supervised || fail "5h boot-check supervised failed in dns-only"
+    PATH="$tmp/cb-e2e-bin:$PATH" sh "$local_cli" tick-auto supervised || fail "5h tick-auto supervised failed in dns-only"
+    [ "$(cat "$GF_DATA_ROOT/gateway-failover/journal")" = pending:takeover ] || fail "5h tick-auto altered pending:takeover while primary down"
+    # Verify real ledcli renders pending:takeover WAN LED observation cleanly!
+    cat > "$tmp/cb-e2e-bin/real-ledcli" <<'RL'
+#!/bin/sh
+printf '%s\n' "$1" >> "$GF_DATA_ROOT/ledcli.calls"
+exit 0
+RL
+    chmod +x "$tmp/cb-e2e-bin/real-ledcli"
+    : > "$GF_DATA_ROOT/ledcli.calls"
+    (
+        . "$GF_LIB_ROOT/wan-led-bridge.sh"
+        gf_led_publish "$GF_RUN_ROOT/ax53-wan-led.state" "$cur_boot" pending:takeover 70 green
+        [ "$(gf_led_observation "$GF_RUN_ROOT/ax53-wan-led.state" pending:takeover "$cur_boot" 72)" = green ]
+    ) || fail "5h wan-led-bridge pending:takeover publish/read failed"
+    GF_REAL_LEDCLI="$tmp/cb-e2e-bin/real-ledcli" PATH="$tmp/cb-e2e-bin:$PATH" \
+        sh "$GF_LIB_ROOT/led-shim/ledcli" --refresh || fail "5h ledcli pending:takeover refresh failed"
+    grep -qx 'WAN1_ON' "$GF_DATA_ROOT/ledcli.calls" || fail "5h ledcli did not render WAN1_ON"
+    # Advance healthy ticks in mode=auto dns-only (auto_return=0) before manual-return (no --confirmed-local-lab)!
+    printf 'healthy\n' > "$GF_DATA_ROOT/mock.health"
+    for ts in 75.00 80.00 85.00; do
+        printf '%s 16.00\n' "$ts" > "$GF_CLOCK_FILE"
+        PATH="$tmp/cb-e2e-bin:$PATH" sh "$local_cli" tick-auto supervised >/dev/null || fail "5h healthy tick-auto at $ts failed"
+    done
+    [ "$(cat "$GF_DATA_ROOT/gateway-failover/journal")" = pending:takeover ] || fail "5h auto_return=0 unexpectedly transitioned"
+    PATH="$tmp/cb-e2e-bin:$PATH" sh "$local_cli" manual-return >/dev/null
+    [ "$(cat "$GF_DATA_ROOT/gateway-failover/journal")" = stable:NORMAL ] || fail "5h auto manual-return from dns-only failed"
+    rm -f "$GF_RUN_ROOT/gateway-failover.monitor-request"
 )
-echo "OK: Checklist 06 strict cold-boot default, L3/DNS separation, and opt-in arp-probe fallback"
+echo "OK: End-to-end cold-boot L3+dns-only, WAN trial RC=42 compensation, direct failback, rollback, and auto DHCP promotion"
 
 ###############################################################################
 # 6. Point 2: Monotonic polling deadlines under fallback integer sleep 1
@@ -838,11 +1160,23 @@ SLP
 echo "OK: Monotonic poll deadlines cap sleep 1 fallback at 5s/15s instead of 100s/150s"
 
 ###############################################################################
-# 7. Point 4: Static stock rootfs BusyBox applet presence (not runtime proof!)
+# 7. Static stock ARM rootfs verification (not ARMv7/UBIFS runtime proof!)
 ###############################################################################
 if [ -x "$ROOT/rootfs/bin/busybox" ]; then
     [ -L "$ROOT/rootfs/bin/fsync" ] || fail "stock rootfs missing /bin/fsync symlink"
     [ -L "$ROOT/rootfs/bin/usleep" ] || fail "stock rootfs missing /bin/usleep symlink"
     [ -L "$ROOT/rootfs/bin/sleep" ] || fail "stock rootfs missing /bin/sleep symlink"
-    echo "OK: Stock rootfs exposes fsync/usleep/sleep applets (static presence only; ARM/UBIFS runtime remains A13)"
+    [ -L "$ROOT/rootfs/usr/bin/arping" ] || fail "stock rootfs missing /usr/bin/arping symlink"
+    [ -x "$ROOT/rootfs/usr/sbin/dnsmasq" ] && [ -x "$ROOT/rootfs/usr/sbin/ip" ] &&
+        [ -x "$ROOT/rootfs/usr/sbin/iptables" ] && [ -x "$ROOT/rootfs/usr/bin/flock" ] ||
+        fail "stock rootfs missing required networking binary"
+    if command -v strings >/dev/null 2>&1; then
+        strings "$ROOT/rootfs/usr/sbin/dnsmasq" | grep -q '^no-dhcp-interface$' ||
+            fail "stock dnsmasq missing no-dhcp-interface option"
+        strings "$ROOT/rootfs/usr/sbin/dnsmasq" | grep -q '^edns-packet-max$' ||
+            fail "stock dnsmasq missing edns-packet-max option"
+        strings "$ROOT/rootfs/usr/sbin/dnsmasq" | grep -q '^cache-size$' ||
+            fail "stock dnsmasq missing cache-size option"
+    fi
+    echo "OK: Stock ARM rootfs exposes fsync/usleep/sleep, ip, iptables, flock, arping, and dnsmasq flags (static only; ARM/UBIFS runtime remains A13)"
 fi

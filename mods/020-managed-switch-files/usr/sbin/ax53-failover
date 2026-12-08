@@ -305,6 +305,35 @@ probe_primary() {
         case "$rc" in 1) echo local-unreachable;; *) echo unknown;; esac
     fi
 }
+finalize_return_compensation() {
+    local comp_journal="$1"
+    gf_journal_write "$JOURNAL" "$comp_journal" || die "cannot persist journal"
+    case "$comp_journal" in
+        pending:takeover)
+            . "$LIB/transaction-profile.sh"
+            gf_transaction_step_record "$DATA/gateway-failover" rebuild-fallback-l3-dns-only ||
+                die "cannot persist transaction step";;
+        stable:FAILOVER)
+            if [ -e "$DATA/gateway-failover/transaction.boot" ] &&
+                gf_boot_id_changed "$DATA/gateway-failover/transaction.boot" 2>/dev/null; then
+                gf_boot_id_record "$DATA/gateway-failover/transaction.boot" ||
+                    die "cannot finalize transaction boot identity"
+            fi;;
+    esac
+}
+verify_return_compensation() {
+    if bounded_adapter 25 verify-takeover >/dev/null 2>&1; then
+        printf '%s\n' stable:FAILOVER
+        return 0
+    fi
+    if [ -r "$DATA/gateway-failover/transaction.boot" ] &&
+        gf_boot_id_changed "$DATA/gateway-failover/transaction.boot" 2>/dev/null &&
+        bounded_adapter 25 verify-takeover-dns-only >/dev/null 2>&1; then
+        printf '%s\n' pending:takeover
+        return 0
+    fi
+    return 1
+}
 transition() {
     direction=$1
     local t_start="" t_prep="" t_exec0="" t_exec1="" t_post0="" t_end=""
@@ -337,26 +366,31 @@ transition() {
         bounded_adapter 180 "$direction" || result=$?
     fi
     if command -v gf_mono_now_safe >/dev/null 2>&1; then t_exec1=$(gf_mono_now_safe); fi
-    if [ "$result" -eq 42 ] && [ "$direction" = return ] && bounded_adapter 25 verify-takeover; then
-        if command -v gf_mono_now_safe >/dev/null 2>&1; then
-            t_post0=$(gf_mono_now_safe)
-            outer_verify_ms=$(gf_mono_diff_ms "$t_exec1" "$t_post0")
+    if [ "$result" -eq 42 ] && [ "$direction" = return ]; then
+        local comp_journal="" comp_extra="compensated=1"
+        comp_journal=$(verify_return_compensation) || comp_journal=""
+        [ "$comp_journal" != pending:takeover ] || comp_extra="compensated=1 dns_only=1"
+        if [ -n "$comp_journal" ]; then
+            if command -v gf_mono_now_safe >/dev/null 2>&1; then
+                t_post0=$(gf_mono_now_safe)
+                outer_verify_ms=$(gf_mono_diff_ms "$t_exec1" "$t_post0")
+            fi
+            [ -z "$diag_tmp" ] || rm -f "$diag_tmp"
+            finalize_return_compensation "$comp_journal"
+            phase=FAILOVER; reset_samples; save_state
+            if command -v gf_telemetry_summary >/dev/null 2>&1; then
+                t_end=$(gf_mono_now_safe)
+                total_ms=$(gf_mono_diff_ms "$t_start" "$t_end")
+                gf_telemetry_phases_load || :
+                prep_ms=$((outer_prep_ms + GF_TM_PREP_MS))
+                internal_outage_est_ms=$((GF_TM_FENCE_MS + GF_TM_CUTOVER_MS))
+                verify_ms=$((GF_TM_VERIFY_MS + outer_verify_ms))
+                comp_ms=$GF_TM_COMP_MS
+                gf_telemetry_summary "$direction" 42 "$total_ms" "$prep_ms" "$internal_outage_est_ms" "$verify_ms" "$comp_ms" "$comp_extra"
+            fi
+            say "primary WAN trial failed; verified AX53 contingency restored"
+            return 42
         fi
-        [ -z "$diag_tmp" ] || rm -f "$diag_tmp"
-        gf_journal_write "$JOURNAL" stable:FAILOVER || die "cannot persist journal"
-        phase=FAILOVER; reset_samples; save_state
-        if command -v gf_telemetry_summary >/dev/null 2>&1; then
-            t_end=$(gf_mono_now_safe)
-            total_ms=$(gf_mono_diff_ms "$t_start" "$t_end")
-            gf_telemetry_phases_load || :
-            prep_ms=$((outer_prep_ms + GF_TM_PREP_MS))
-            internal_outage_est_ms=$((GF_TM_FENCE_MS + GF_TM_CUTOVER_MS))
-            verify_ms=$((GF_TM_VERIFY_MS + outer_verify_ms))
-            comp_ms=$GF_TM_COMP_MS
-            gf_telemetry_summary "$direction" 42 "$total_ms" "$prep_ms" "$internal_outage_est_ms" "$verify_ms" "$comp_ms" "compensated=1"
-        fi
-        say "primary WAN trial failed; verified AX53 contingency restored"
-        return 42
     fi
     verify_rc=0
     if [ "$result" -eq 0 ] && [ "$self_pf" -eq 0 ]; then
@@ -423,10 +457,25 @@ transition() {
         return 1
     fi
 }
+cold_boot_dns_only_active() {
+    local d="$DATA/gateway-failover"
+    [ -r "$d/transaction.boot" ] || return 1
+    . "$LIB/transaction-profile.sh"
+    gf_journal_is "$JOURNAL" pending:takeover &&
+        gf_transaction_matches "$d" &&
+        gf_boot_id_changed "$d/transaction.boot" &&
+        bounded_adapter 25 verify-takeover-dns-only >/dev/null 2>&1
+}
 reconcile() {
     [ "$phase" != ERROR ] || die "manual reconciliation required"
     journal=$(gf_journal_read "$JOURNAL") || block "invalid durable journal"
     case "$journal" in
+        pending:takeover)
+            if adapter_self_preflights && cold_boot_dns_only_active; then
+                physical=FAILOVER; verify=""
+            else
+                block "interrupted transition: $journal"
+            fi;;
         pending:*) block "interrupted transition: $journal";;
         stable:FAILOVER) physical=FAILOVER; verify=verify-takeover;;
         stable:NORMAL) physical=NORMAL; verify=verify-return;;
@@ -443,7 +492,7 @@ reconcile() {
         fi
         # Verify layout, NOT reachability of the failed gateway. Adapter
         # verification must be defined to succeed for a fenced/down primary.
-        bounded_adapter 25 "$verify" || block "physical layout not reconciled"
+        [ -z "$verify" ] || bounded_adapter 25 "$verify" || block "physical layout not reconciled"
     elif [ "$physical" = FAILOVER ]; then
         die "fallback journal requires qualified auto reconciliation"
     fi
@@ -476,6 +525,12 @@ publish_supervised_led_sample() {
             # entire cycle. Budget 10s to cover measured 2.2s ASIC readbacks
             # plus bounded WAN pings without blocking the control loop.
             [ "$mode" = auto ] && [ "$interval" -ge 5 ] || return 0
+            color=$(timeout -k 1 10 "$ADAPTER" wan-indicator 2>/dev/null) || return 0
+            stamp=$(monotonic_now) || return 1;;
+        pending:takeover)
+            [ "$mode" = auto ] && [ "$interval" -ge 5 ] &&
+                [ -f "$RUN/ax53-fallback/dnsmasq.conf" ] &&
+                grep -q '^no-dhcp-interface=' "$RUN/ax53-fallback/dnsmasq.conf" 2>/dev/null || return 0
             color=$(timeout -k 1 10 "$ADAPTER" wan-indicator 2>/dev/null) || return 0
             stamp=$(monotonic_now) || return 1;;
         *) return 0;;
@@ -525,8 +580,9 @@ tick() {
         rm -f "$RUN/ax53-wan-led.state" || :
     fi
     # Drain any queued WAN DHCP lease events first while in active FAILOVER
-    # so lease renewals/deconfig/re-acquisitions are applied serially.
-    if gf_journal_is "$JOURNAL" stable:FAILOVER; then
+    # (both full and cold-boot dns-only) so renewals/deconfig are serialized.
+    if gf_journal_is "$JOURNAL" stable:FAILOVER ||
+        { gf_journal_is "$JOURNAL" pending:takeover && [ -f "$RUN/ax53-fallback/dnsmasq.conf" ]; }; then
         bounded_adapter 25 process-dhcp-events >/dev/null 2>&1 || :
     fi
     reconcile
@@ -557,6 +613,7 @@ tick() {
         takeover) [ $((now-since)) -ge $((interval*fail_samples)) ] || action=none;;
         return) [ $((now-since)) -ge $((interval*recovery_samples)) ] || action=none;;
     esac
+    case "$journal:$action" in pending:takeover:takeover) action=none;; esac
     save_state
     case "$mode" in
         observe)
@@ -713,7 +770,8 @@ controller_pause() {
         now=$(monotonic_now)
         if [ "$now" -lt "$dhcp_last_service" ] || [ $((now-dhcp_last_service)) -ge 5 ]; then
             dhcp_last_service=$now
-            if gf_journal_is "$JOURNAL" stable:FAILOVER; then
+            if gf_journal_is "$JOURNAL" stable:FAILOVER ||
+                { gf_journal_is "$JOURNAL" pending:takeover && [ -f "$RUN/ax53-fallback/dnsmasq.conf" ]; }; then
                 "$0" process-dhcp-events supervised >/dev/null 2>&1 || :
             fi
         fi
@@ -819,6 +877,10 @@ supervise() {
                 rc=0
                 "$0" boot-fallback-l3 supervised || rc=$?
                 if [ "$rc" -eq 75 ]; then
+                    if [ -f "$RUN/ax53-fallback/dnsmasq.conf" ] &&
+                        [ -f "$DATA/gateway-failover/wan-led.conf" ]; then
+                        controller_led_refresh
+                    fi
                     controller_pause 3; continue
                 elif [ "$rc" -eq 0 ]; then
                     "$0" clear-lab-recover-request supervised >/dev/null 2>&1 || :
@@ -843,26 +905,45 @@ supervise() {
         # active auto runner. Never steal a stale network lock or retry
         # a pending journal after a kill. Observe is non-mutating.
         if [ "$selected" != "$requested" ]; then
-            rm -f "$MONITOR_ACTIVE"
+            if [ "$selected" != "${requested}-dns-only" ]; then
+                rm -f "$MONITOR_ACTIVE"
+            fi
             pending_rc=1
             if [ "$requested" = auto ]; then
                 pending_rc=0
                 "$0" boot-fallback-pending supervised >/dev/null 2>&1 || pending_rc=$?
             fi
             if [ "$pending_rc" -eq 75 ]; then
-                controller_pause 2; continue
+                rm -f "$MONITOR_ACTIVE"; selected=none; controller_pause 2; continue
             elif [ "$pending_rc" -eq 0 ]; then
                 rc=0
                 "$0" boot-fallback-l3 supervised || rc=$?
                 if [ "$rc" -eq 75 ]; then
-                    controller_pause 3; continue
+                    if [ -f "$RUN/ax53-fallback/dnsmasq.conf" ] &&
+                        grep -q '^no-dhcp-interface=' "$RUN/ax53-fallback/dnsmasq.conf" 2>/dev/null; then
+                        if [ "$selected" != auto-dns-only ]; then
+                            if ! "$0" boot-check supervised; then
+                                rm -f "$MONITOR_ACTIVE"; selected=none; controller_pause 15; continue
+                            fi
+                            identity=$(gf_identity "$$") || exit 1
+                            atomic "$MONITOR_ACTIVE" "$identity $requested"
+                            selected=auto-dns-only
+                        fi
+                        if [ -f "$DATA/gateway-failover/wan-led.conf" ]; then
+                            controller_led_refresh
+                        fi
+                        "$0" tick-auto supervised >/dev/null 2>&1 || :
+                        controller_pause "$delay"; continue
+                    fi
+                    rm -f "$MONITOR_ACTIVE"; selected=none; controller_pause 3; continue
                 elif [ "$rc" -ne 0 ]; then
+                    rm -f "$MONITOR_ACTIVE"; selected=none
                     logger -t ax53-failover "supervised fallback boot L3 blocked (rc=$rc)" 2>/dev/null || :
                     controller_pause 15; continue
                 fi
             fi
             if [ "$requested" = auto ] && ! "$0" boot-check supervised; then
-                controller_pause 15; continue
+                rm -f "$MONITOR_ACTIVE"; selected=none; controller_pause 15; continue
             fi
             identity=$(gf_identity "$$") || exit 1
             atomic "$MONITOR_ACTIVE" "$identity $requested"
@@ -944,6 +1025,20 @@ status_snapshot() {
         fi
         journal=$(gf_journal_read "$JOURNAL") || die "invalid durable journal"
         printf 'journal=%s\n' "$journal"
+        local _dhcp_state=off _rec_stage=pending-recovery _dmconf="$RUN/ax53-fallback/dnsmasq.conf"
+        case "$journal" in
+            none|stable:NORMAL)
+                _rec_stage=normal;;
+            stable:FAILOVER)
+                _rec_stage=failover-full
+                [ -f "$_dmconf" ] && grep -q '^dhcp-range=' "$_dmconf" 2>/dev/null && _dhcp_state=active;;
+            pending:takeover)
+                if [ -f "$_dmconf" ] && grep -q '^no-dhcp-interface=' "$_dmconf" 2>/dev/null; then
+                    _dhcp_state=held
+                    _rec_stage=failover-dns-only
+                fi;;
+        esac
+        printf 'dhcp_state=%s\nrecovery_stage=%s\n' "$_dhcp_state" "$_rec_stage"
         for record in vid1.pending vid1.owner; do
             if [ -e "$DATA/gateway-failover/$record" ] || [ -L "$DATA/gateway-failover/$record" ]; then
                 printf '%s=present\n' "$record"
@@ -1020,7 +1115,11 @@ case "${1:-}" in
             [ "$(cat "$MONITOR_REQUEST" 2>/dev/null)" = "$mode" ] || exit 0
         fi
         if [ "$mode" = auto ] || [ "$mode" = lab ]; then
-            gf_journal_stable "$JOURNAL" && [ -x "$ADAPTER" ] && gf_led_daemon_uses_shim || exit 0
+            { gf_journal_stable "$JOURNAL" || {
+                gf_journal_is "$JOURNAL" pending:takeover &&
+                [ -f "$RUN/ax53-fallback/dnsmasq.conf" ] &&
+                grep -q '^no-dhcp-interface=' "$RUN/ax53-fallback/dnsmasq.conf" 2>/dev/null
+            }; } && [ -x "$ADAPTER" ] && gf_led_daemon_uses_shim || exit 0
         else
             gf_journal_normal_or_absent "$JOURNAL" && [ -x "$ADAPTER" ] && gf_led_daemon_uses_shim || exit 0
         fi
@@ -1298,17 +1397,57 @@ case "${1:-}" in
         fi
         gf_journal_is "$JOURNAL" pending:takeover || die "pending:takeover journal required"
         gf_boot_id_changed "$d/transaction.boot" || die "prior-boot transaction required"
-        # Distinguish already-applied L3 (interrupted before journal commit)
-        # from clean-off or partial owned L3 that must pass DHCP safety checks.
+        # Distinguish already-applied full L3 from cold-boot dns-only vs clean-off
+        # or partial L3. Before 360s, restore L3 + DNS-only immediately (keeping
+        # DHCP pool held and journal pending:takeover -> exit 75 so supervisor
+        # promotes atomically once monotonic uptime reaches 360s).
         if ! bounded_adapter 25 verify-takeover >/dev/null 2>&1; then
             GF_CONTROL_IP=""
             if [ -f "$d/board.conf" ] && [ ! -L "$d/board.conf" ]; then
                 gf_control_load "$d/board.conf" >/dev/null 2>&1 || :
             fi
             gf_l3_load "$d/platform.conf" || die "invalid platform profile"
-            gf_fallback_dhcp_wait_ready "$CLOCK" || exit 75
-            bounded_adapter 180 rebuild-fallback-l3 && bounded_adapter 25 verify-takeover ||
-                die "automatic fallback L3 rebuild failed; pending journal retained"
+            _fb_t0=""; _fb_t1=""; _fb_ms=0
+            if command -v gf_mono_now_safe >/dev/null 2>&1; then _fb_t0=$(gf_mono_now_safe); fi
+            if ! gf_fallback_dhcp_wait_ready "$CLOCK"; then
+                if ! adapter_self_preflights; then
+                    exit 75
+                fi
+                if ! bounded_adapter 25 verify-takeover-dns-only >/dev/null 2>&1; then
+                    bounded_adapter 180 rebuild-fallback-l3-dns-only &&
+                        bounded_adapter 25 verify-takeover-dns-only ||
+                        die "automatic fallback L3 DNS-only rebuild failed; pending journal retained"
+                    if command -v gf_telemetry_summary >/dev/null 2>&1; then
+                        _fb_t1=$(gf_mono_now_safe)
+                        _fb_ms=$(gf_mono_diff_ms "$_fb_t0" "$_fb_t1")
+                        gf_telemetry_summary boot-fallback-l3-dns-only 75 "$_fb_ms" 0 "$_fb_ms" 0 0 "dhcp=held"
+                    fi
+                    policy="$mode:$interval:$fail_samples:$recovery_samples:$auto_return"
+                    phase=FAILOVER; reset_samples; save_state
+                    say "fallback L3 and DNS-only restored; DHCP pool held until 360s safety window"
+                elif [ ! -f "$STATE" ]; then
+                    policy="$mode:$interval:$fail_samples:$recovery_samples:$auto_return"
+                    phase=FAILOVER; reset_samples; save_state
+                fi
+                exit 75
+            fi
+            if adapter_self_preflights && bounded_adapter 25 verify-takeover-dns-only >/dev/null 2>&1; then
+                bounded_adapter 90 promote-fallback-dhcp && bounded_adapter 25 verify-takeover ||
+                    die "automatic fallback DHCP promotion failed; pending journal retained"
+                if command -v gf_telemetry_summary >/dev/null 2>&1; then
+                    _fb_t1=$(gf_mono_now_safe)
+                    _fb_ms=$(gf_mono_diff_ms "$_fb_t0" "$_fb_t1")
+                    gf_telemetry_summary boot-promote-dhcp 0 "$_fb_ms" 0 0 "$_fb_ms" 0 "dhcp=active"
+                fi
+            else
+                bounded_adapter 180 rebuild-fallback-l3 && bounded_adapter 25 verify-takeover ||
+                    die "automatic fallback L3 rebuild failed; pending journal retained"
+                if command -v gf_telemetry_summary >/dev/null 2>&1; then
+                    _fb_t1=$(gf_mono_now_safe)
+                    _fb_ms=$(gf_mono_diff_ms "$_fb_t0" "$_fb_t1")
+                    gf_telemetry_summary boot-fallback-l3 0 "$_fb_ms" 0 "$_fb_ms" 0 0 "dhcp=active"
+                fi
+            fi
         fi
         gf_journal_write "$JOURNAL" stable:FAILOVER || die "cannot persist verified fallback"
         gf_boot_id_record "$d/transaction.boot" || die "cannot finalize transaction boot identity"
@@ -1788,24 +1927,29 @@ case "${1:-}" in
             gf_journal_write "$JOURNAL" "pending:return" || die "cannot persist journal"
             result=0
             bounded_adapter 180 recover-primary || result=$?
-            if [ "$result" -eq 42 ] && bounded_adapter 25 verify-takeover; then
-                gf_journal_write "$JOURNAL" stable:FAILOVER || die "cannot persist journal"
-                policy="$mode:$interval:$fail_samples:$recovery_samples:$auto_return"
-                phase=FAILOVER; reset_samples; save_state
-                if command -v gf_telemetry_summary >/dev/null 2>&1; then
-                    rec_t1=$(gf_mono_now_safe)
-                    rec_ms=$(gf_mono_diff_ms "$rec_t0" "$rec_t1")
-                    gf_telemetry_phases_load || :
-                    gf_telemetry_summary "$1" 42 "$rec_ms" \
-                        "$((base_prep + GF_TM_PREP_MS))" \
-                        "$((base_fence + base_cutover + GF_TM_FENCE_MS + GF_TM_CUTOVER_MS))" \
-                        "$((base_verify + GF_TM_VERIFY_MS))" \
-                        "$((base_comp + GF_TM_COMP_MS))" \
-                        "restore_ms=$((base_restore + GF_TM_RESTORE_MS)) compensated=1"
+            if [ "$result" -eq 42 ]; then
+                comp_journal=$(verify_return_compensation) || comp_journal=""
+                if [ -n "$comp_journal" ]; then
+                    comp_extra="compensated=1"
+                    [ "$comp_journal" != pending:takeover ] || comp_extra="compensated=1 dns_only=1"
+                    finalize_return_compensation "$comp_journal"
+                    policy="$mode:$interval:$fail_samples:$recovery_samples:$auto_return"
+                    phase=FAILOVER; reset_samples; save_state
+                    if command -v gf_telemetry_summary >/dev/null 2>&1; then
+                        rec_t1=$(gf_mono_now_safe)
+                        rec_ms=$(gf_mono_diff_ms "$rec_t0" "$rec_t1")
+                        gf_telemetry_phases_load || :
+                        gf_telemetry_summary "$1" 42 "$rec_ms" \
+                            "$((base_prep + GF_TM_PREP_MS))" \
+                            "$((base_fence + base_cutover + GF_TM_FENCE_MS + GF_TM_CUTOVER_MS))" \
+                            "$((base_verify + GF_TM_VERIFY_MS))" \
+                            "$((base_comp + GF_TM_COMP_MS))" \
+                            "restore_ms=$((base_restore + GF_TM_RESTORE_MS)) $comp_extra"
+                    fi
+                    say "primary recovery failed; verified AX53 contingency restored"
+                    [ "$1" != recover-normal ] || exit 42
+                    exit 0
                 fi
-                say "primary recovery failed; verified AX53 contingency restored"
-                [ "$1" != recover-normal ] || exit 42
-                exit 0
             fi
             if [ "$result" -eq 0 ] && { adapter_self_preflights || bounded_adapter 25 verify-return; }; then :
             else
@@ -1894,7 +2038,7 @@ case "${1:-}" in
         if [ "$mode" = observe ]; then
             gf_journal_normal_or_absent "$JOURNAL" && [ -x "$ADAPTER" ] || { echo unknown; exit 0; }
         else
-            gf_journal_stable "$JOURNAL" && [ -x "$ADAPTER" ] || { echo unknown; exit 0; }
+            { gf_journal_stable "$JOURNAL" || gf_journal_is "$JOURNAL" pending:takeover; } && [ -x "$ADAPTER" ] || { echo unknown; exit 0; }
         fi
         result=$(bounded_adapter 12 wan-indicator 2>/dev/null) || result=unknown
         case "$result" in green|orange|unknown) echo "$result";; *) echo unknown;; esac
@@ -2005,7 +2149,7 @@ case "${1:-}" in
         if [ "$mode" = lab ]; then
             [ "$#" -eq 2 ] && [ "$2" = --confirmed-local-lab ] || die "local lab access required"
             load_state; reconcile
-            gf_journal_is "$JOURNAL" stable:FAILOVER || die "fallback not verified"
+            gf_journal_is "$JOURNAL" stable:FAILOVER || cold_boot_dns_only_active || die "fallback not verified"
             [ "$(probe_primary)" = ready ] || die "primary not ready for isolated WAN trial"
             transition return
             exit $?
@@ -2013,7 +2157,7 @@ case "${1:-}" in
         [ "$mode" = auto ] || die "manual return requires owned mode"
         load_state; reconcile
         [ "$phase" = RECOVERY ] && [ "$count" -ge "$recovery_samples" ] || die "primary recovery not stable"
-        gf_journal_is "$JOURNAL" stable:FAILOVER || die "fallback journal not stable"
+        gf_journal_is "$JOURNAL" stable:FAILOVER || cold_boot_dns_only_active || die "fallback journal not stable"
         now=$(monotonic_now)
         [ "$now" -ge "$last" ] && [ $((now-last)) -le $((interval*3)) ] && [ $((now-since)) -ge $((interval*recovery_samples)) ] || die "recovery samples stale or insufficient"
         if [ "$(probe_primary)" != ready ]; then

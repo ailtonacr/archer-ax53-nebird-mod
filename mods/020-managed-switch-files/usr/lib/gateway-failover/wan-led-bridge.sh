@@ -20,7 +20,7 @@ gf_led_observation() {
     [ -f "$file" ] && [ ! -L "$file" ] || return 1
     IFS=' ' read -r id phase stamp color extra < "$file" || return 1
     [ -z "$extra" ] && [ "$id" = "$boot" ] && [ "$phase" = "$journal" ] || return 1
-    case "$phase" in none|stable:NORMAL|stable:FAILOVER) ;; *) return 1;; esac
+    case "$phase" in none|stable:NORMAL|stable:FAILOVER|pending:takeover) ;; *) return 1;; esac
     case "$color" in green|orange) ;; *) return 1;; esac
     for number in "$stamp" "$now"; do
         case "$number" in ''|0[0-9]*|*[!0-9]*) return 1;; esac
@@ -37,7 +37,10 @@ gf_led_publish() (
     local f="$1" boot="$2" phase="$3" stamp="$4" color="$5"
     tmp=""
     [ ! -L "$f" ] && { [ ! -e "$f" ] || [ -f "$f" ]; } || return 1
-    case "$phase:$color" in none:green|none:orange|stable:NORMAL:green|stable:NORMAL:orange|stable:FAILOVER:green|stable:FAILOVER:orange) ;; *) return 1;; esac
+    case "$phase:$color" in
+        none:green|none:orange|stable:NORMAL:green|stable:NORMAL:orange|stable:FAILOVER:green|stable:FAILOVER:orange|pending:takeover:green|pending:takeover:orange) ;;
+        *) return 1;;
+    esac
     tmp=$(mktemp "$f.tmp.XXXXXX") || return 1
     trap 'rm -f "${tmp:-}"' EXIT
     trap 'exit 1' HUP INT TERM

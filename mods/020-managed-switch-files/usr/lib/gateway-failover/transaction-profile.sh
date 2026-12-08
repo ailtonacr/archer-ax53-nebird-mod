@@ -184,8 +184,13 @@ gf_fallback_pending_state_valid() {
             'pending:takeover:pending:takeover reset-enable-local-wan'|\
             'pending:takeover:pending:takeover reset-direct-fallback'|\
             'pending:takeover:pending:takeover reset-close-wan-test'|\
+            'pending:takeover:pending:takeover rebuild-fallback-l3-dns-only'|\
+            'pending:takeover:pending:takeover promote-fallback-dhcp'|\
             'pending:takeover:pending:takeover rebuild-fallback-l3') ;;
-            'stable:FAILOVER:pending:takeover rebuild-fallback-l3')
+            'stable:FAILOVER:pending:takeover rebuild-fallback-l3'|\
+            'stable:FAILOVER:pending:takeover promote-fallback-dhcp'|\
+            'pending:takeover:pending:return restore-dns-dhcp'|\
+            'stable:FAILOVER:pending:return restore-dns-dhcp')
                 [ "$(gf_vid1_intent_read "$d/vid1.pending")" = none ] || return 1;;
             *) return 1;;
         esac

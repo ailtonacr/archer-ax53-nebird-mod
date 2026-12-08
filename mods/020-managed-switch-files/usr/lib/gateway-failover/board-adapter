@@ -7,7 +7,6 @@ LIB="${GF_LIB_ROOT:-/usr/lib/gateway-failover}"
 # without board-specific qualification of readback, ingress, control, and
 # native service ownership. No blanket success or marker-only qualification.
 PLATFORM="$LIB/qualified-platform"
-. "$LIB/transition.sh"
 . "$LIB/layout.sh"
 platform() {
     "$PLATFORM" "$@"
@@ -62,18 +61,6 @@ esac
 # These entrypoints already run the platform's own complete qualification
 # checks once at entry. Do not repeat the same ASIC scan on every sub-step.
 case "${1:-}" in
-    preflight-local|preflight|probe-primary|health-detailed|wan-indicator|process-dhcp-events|commission-token|verify-return|verify-takeover|takeover|return|recover-isolated|recover-primary|verify-isolated) platform "$1"; exit $?;;
-esac
-# Mutating transition orchestration retains the original outer gate.
-platform preflight || exit 1
-case "${1:-}" in
-    takeover) gf_takeover;;
-    verify-takeover) gf_verify_takeover;;
-    verify-fallback-boot|rebuild-fallback-l3) platform "$1";;
-    return) gf_return;;
-    verify-return) gf_verify_return;;
-    recover-isolated) gf_recover_isolated;;
-    verify-isolated) gf_verify_isolated;;
-    recover-primary) gf_recover_primary;;
+    preflight-local|preflight|probe-primary|health-detailed|wan-indicator|process-dhcp-events|commission-token|verify-return|verify-takeover|verify-takeover-dns-only|verify-fallback-boot|rebuild-fallback-l3|rebuild-fallback-l3-dns-only|promote-fallback-dhcp|takeover|return|recover-isolated|recover-primary|verify-isolated) platform "$1"; exit $?;;
     *) exit 2;;
 esac

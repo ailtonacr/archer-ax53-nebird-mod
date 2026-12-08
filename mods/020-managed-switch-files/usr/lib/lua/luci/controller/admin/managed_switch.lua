@@ -177,6 +177,7 @@ local function gateway_status()
     local data, allowed = {}, {
         mode=true, phase=true, consecutive=true, probe=true, action=true,
         last_sample=true, first_sample=true, adapter=true, journal=true, freshness=true, running=true, commissioned=true, auto_return=true,
+        dhcp_state=true, recovery_stage=true,
     }
     for line in output:gmatch("[^\r\n]+") do
         local key, value = line:match("^([%w_]+)=(.*)$")
@@ -201,6 +202,11 @@ local function gateway_status()
         or not journals[data.journal] or (data.running ~= "yes" and data.running ~= "no")
         or (data.commissioned ~= "yes" and data.commissioned ~= "no" and data.commissioned ~= "unknown")
         or (data.auto_return ~= "0" and data.auto_return ~= "1") then
+        return nil, "invalid gateway status fields" end
+    local dhcp_states = {active=true, held=true, off=true}
+    local recovery_stages = {normal=true, ["failover-full"]=true, ["failover-dns-only"]=true, ["pending-recovery"]=true}
+    if (data.dhcp_state ~= nil and not dhcp_states[data.dhcp_state])
+        or (data.recovery_stage ~= nil and not recovery_stages[data.recovery_stage]) then
         return nil, "invalid gateway status fields" end
     for _, key in ipairs({"consecutive", "first_sample", "last_sample"}) do
         local value = data[key]
