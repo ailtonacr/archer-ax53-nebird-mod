@@ -7,6 +7,7 @@ gf_owrt_health_handle() (
     local KEY="$1" proto="" nonce="" mac="" peer_id="" context="" expected="" state="" info="-" sig=""
     umask 077
     deny() { printf 'Status: 403 Forbidden\r\nContent-Type: text/plain\r\n\r\n'; exit 0; }
+    unavailable() { printf 'Status: 503 Service Unavailable\r\nContent-Type: text/plain\r\nCache-Control: no-store\r\n\r\n'; exit 0; }
     [ "${REQUEST_METHOD:-}" = GET ] && [ "${REMOTE_ADDR:-}" = "$GF_CONTROL_IP" ] || deny
     case "${QUERY_STRING:-}" in
         proto=GF3\&nonce=*\&mac=*)
@@ -37,14 +38,14 @@ gf_owrt_health_handle() (
         expected=$(gf_hmac "$KEY" "GF2 request $nonce $context") || deny
         gf_hex_eq "$mac" "$expected" || deny
     fi
-    gf_owrt_control_ready || deny
-    state=$(gf_owrt_primary_state) || exit 1
-    case "$state" in ready|healthy|upstream-down|not-ready) ;; *) exit 1;; esac
+    gf_owrt_control_ready || unavailable
+    state=$(gf_owrt_primary_state) || unavailable
+    case "$state" in ready|healthy|upstream-down|not-ready) ;; *) unavailable;; esac
     if [ "$proto" = GF3 ]; then
         info=$(gf_owrt_operational_info 2>/dev/null) || info="-"
         gf_health_info_valid "$info" || info="-"
     fi
-    gf_owrt_control_ready || deny
+    gf_owrt_control_ready || unavailable
     if [ "$proto" = GF3 ]; then
         sig=$(gf_hmac "$KEY" "GF3 response $nonce $peer_id $state $info") || exit 1
         printf 'Content-Type: text/plain\r\nCache-Control: no-store\r\n\r\nGF3 %s %s %s %s\n' "$nonce" "$state" "$info" "$sig"
