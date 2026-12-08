@@ -284,9 +284,10 @@ transition() {
     if [ "$result" -eq 42 ] && [ "$direction" = return ] && bounded_adapter 25 verify-takeover; then
         [ -z "$diag_tmp" ] || rm -f "$diag_tmp"
         gf_journal_write "$JOURNAL" stable:FAILOVER || die "cannot persist journal"
+        sync || die "cannot sync compensated transition"
         phase=FAILOVER; reset_samples; save_state
         say "primary WAN trial failed; verified AX53 contingency restored"
-        return 0
+        return 42
     fi
     verify_rc=0
     if [ "$result" -eq 0 ]; then
@@ -587,16 +588,20 @@ controller_dispatch_one() {
     return 1
 }
 controller_pause() {
-    local remaining="$1" elapsed=1
+    local remaining="$1" now
     while [ "$remaining" -gt 0 ]; do
         controller_has_requests && return 0
-        # A long monitoring interval must not delay DHCP renewals. The
-        # platform cheaply checks for work before touching hardware.
-        if [ "$((elapsed % 5))" -eq 0 ] && gf_journal_is "$JOURNAL" stable:FAILOVER; then
-            "$0" process-dhcp-events supervised >/dev/null 2>&1 || :
+        # Use a supervisor-lifetime clock, not a counter reset on each pause.
+        # Repeated one-second pauses must still service the WAN.
+        now=$(monotonic_now)
+        if [ "$now" -lt "$dhcp_last_service" ] || [ $((now-dhcp_last_service)) -ge 5 ]; then
+            dhcp_last_service=$now
+            if gf_journal_is "$JOURNAL" stable:FAILOVER; then
+                "$0" process-dhcp-events supervised >/dev/null 2>&1 || :
+            fi
         fi
         sleep 1
-        remaining=$((remaining-1)); elapsed=$((elapsed+1))
+        remaining=$((remaining-1))
     done
 }
 controller_admit() {
@@ -639,6 +644,7 @@ supervise() {
     trap 'exit 0' HUP INT TERM
     selected=none
     led_worker="" led_identity=""
+    dhcp_last_service=0
     while :; do
         if controller_dispatch_one "$controller_epoch"; then continue; fi
         if gf_admin_waiting_present "$RUN"; then
