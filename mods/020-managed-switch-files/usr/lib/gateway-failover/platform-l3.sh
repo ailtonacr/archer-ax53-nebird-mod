@@ -329,7 +329,7 @@ gf_wan_applied_load() {
 gf_wan_lease_save() { gf_wan_applied_save "$@"; }
 gf_wan_lease_load() { gf_wan_applied_load; }
 gf_wan_lease_clear() {
-    rm -f "$GF_RUN/wan.applied" "$GF_RUN/wan.lease" "$GF_RUN/wan.received" "$GF_RUN/wan.reconcile"
+    rm -f "$GF_RUN/wan.applied" "$GF_RUN/wan.lease" "$GF_RUN/wan.received" "$GF_RUN/wan.reconcile" || return 1
     if [ "$GF_WAN_MODE" = dhcp ]; then
         GF_WAN_IP="" GF_WAN_PREFIX="" GF_WAN_NET="" GF_UPSTREAM="" GF_WAN_LEASE_DNS=""
     fi
@@ -522,7 +522,7 @@ gf_wan_deconfig_apply() {
         gf_ip -4 route add "$GF_NET" dev "$GF_LAN" scope link table "$GF_TABLE" || return 1
     fi
     gf_wan_addrs_clear_owned || return 1
-    rm -f "$GF_RUN/wan.applied" "$GF_RUN/wan.lease" "$GF_RUN/wan.received"
+    rm -f "$GF_RUN/wan.applied" "$GF_RUN/wan.lease" "$GF_RUN/wan.received" || return 1
     GF_WAN_IP="" GF_WAN_PREFIX="" GF_WAN_NET="" GF_UPSTREAM="" GF_WAN_LEASE_DNS=""
     gf_wan_reconcile_clear
 }
@@ -610,7 +610,6 @@ gf_wan_lease_apply() {
         fi
     fi
     gf_wan_reconcile_clear
-    return 0
 }
 
 # Drain serialized WAN DHCP events published by wan-dhcp.script.
@@ -694,6 +693,9 @@ gf_wan_process_events() {
                 [ "$rc" -eq 0 ] || last_rc="$rc"
                 ;;
         esac
+        # A failed mutation with a surviving reconcile marker must be
+        # repaired before another lease event can replace its evidence.
+        [ ! -e "$GF_RUN/wan.reconcile" ] && [ ! -L "$GF_RUN/wan.reconcile" ] || return 1
         rm -f "$evf" || return 1
     done
     return "$last_rc"
