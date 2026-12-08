@@ -468,8 +468,11 @@ gf_l3_wan_dhcp_start() {
     # Publish the child's identity before exec: an immediate DHCP offer or
     # deconfig callback must never precede the controller's ownership record.
     (
+        IFS= read -r self_stat < /proc/self/stat || exit 1
+        self_pid=${self_stat%% *}
+        self_id=$(gf_identity "$self_pid") || exit 1
         wait_identity=0
-        until [ -f "$GF_RUN/udhcpc.identity" ]; do
+        until [ "$(cat "$GF_RUN/udhcpc.identity" 2>/dev/null || :)" = "$self_id" ]; do
             [ "$wait_identity" -lt 5 ] || exit 1
             wait_identity=$((wait_identity+1)); sleep 1
         done
