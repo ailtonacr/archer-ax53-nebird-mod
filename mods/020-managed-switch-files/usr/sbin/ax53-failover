@@ -872,7 +872,7 @@ case "${1:-}" in
         # VLANs, routes, or failover policy!
         case "$#:${2:-}" in 1:|2:supervised) ;; *) die "unexpected arguments";; esac
         if [ "${2:-}" = supervised ] && { gf_admin_waiting_present "$RUN" || [ "$(gf_lock_state "$LOCK")" = live ]; }; then exit 0; fi
-        read_conf
+        read_conf read-only
         gf_led_bridge_enabled "$DATA/gateway-failover/wan-led.conf" || exit 0
         case "$mode" in observe|auto|lab) ;; *) exit 0;; esac
         if [ "$mode" != lab ]; then
