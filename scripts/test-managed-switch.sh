@@ -25,9 +25,9 @@ for f in etc/inittab etc/init.d/boot etc/init.d/switch_led etc/init.d/switch etc
     etc/hotplug.d/iface/08-switch_lut etc/hotplug.d/iface/25-dnsproxy etc/hotplug.d/iface/99-set_vlanid \
     lib/netifd/proto/dhcp.sh lib/netifd/dhcp.script usr/share/udhcpc/default.script \
     lib/netifd/proto/dhcp6c.sh lib/netifd/dhcp6c.script \
-    etc/hotplug.d/iface/20-firewall etc/hotplug.d/iface/20-nat \
+    etc/hotplug.d/iface/20-firewall etc/hotplug.d/iface/20-nat etc/hotplug.d/iface/65-iptv \
     etc/hotplug.d/iface/01-ipv6 etc/hotplug.d/iface/03-lanv6 \
-    sbin/giga_lite sbin/jumbo_frame sbin/switch_link_up sbin/switch_link_down sbin/portset \
+    sbin/giga_lite sbin/jumbo_frame sbin/switch_link_up sbin/switch_link_down sbin/portset sbin/portspeed \
     usr/sbin/port_flow_control usr/sbin/monit lib/wifi/tplink.sh lib/wifi/qcawificfg80211.sh; do
     cp "rootfs/$f" "$fake_root/$f"
 done
@@ -109,7 +109,7 @@ grep -Fq AX53_WAN_LED_BRIDGE "$fake_root/etc/init.d/switch_led" || fail "private
 [ -x "$fake_root/usr/lib/gateway-failover/led-shim/ledcli" ] || fail "LED shim not staged"
 sh -n "$fake_root/usr/lib/gateway-failover/led-shim/ledcli"
 grep -Fq AX53_SYNC_MANAGED_WIFI "$fake_root/etc/hotplug.d/iface/99-set_vlanid" || fail "managed wifi lease missing"
-for f in sbin/giga_lite sbin/jumbo_frame sbin/switch_link_up sbin/switch_link_down sbin/portset usr/sbin/port_flow_control; do
+for f in sbin/giga_lite sbin/jumbo_frame sbin/switch_link_up sbin/switch_link_down sbin/portset sbin/portspeed usr/sbin/port_flow_control etc/hotplug.d/iface/65-iptv lib/switch/core_phy.sh; do
     grep -Fq AX53_GATEWAY_VENDOR_GUARD_V1 "$fake_root/$f" || fail "direct RTL8367S helper guard missing: $f"
     sh -n "$fake_root/$f" || fail "direct RTL8367S helper syntax changed: $f"
 done

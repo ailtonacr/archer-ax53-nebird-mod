@@ -360,14 +360,17 @@ FLOCK
     # Let's make rtl-readback apply the pending driver command from $DRIVER/{vlan,port} if non-empty,
     # OR let's override rtl_write ONLY via a 3-line hook at the end of rtl_write? No — better:
     # make $tmp/qp-driver/vlan and port FIFOs? No, regular files! Check their contents in rtl-readback!
+    export GF_TEST_DRIVER="$tmp/qp-driver"
+    sed -i 's|printf .*%s\\n.* "\$cmd" > "\$DRIVER/\$node"|printf "%s:%s\\n" "$node" "$cmd" >> "'"$GF_TEST_DRIVER"'/batch.log"|g' "$GF_LIB_ROOT/qualified-platform"
+    sed -i 's|printf .*%s\\n.* "\$\*" > "\$DRIVER/\$node"|printf "%s:%s\\n" "$node" "$*" >> "'"$GF_TEST_DRIVER"'/batch.log"|g' "$GF_LIB_ROOT/qualified-platform"
     cat > "$GF_LIB_ROOT/rtl-readback" <<'MOCK'
 #!/bin/sh
 d="$GF_DATA_ROOT"
 drv="$GF_TEST_DRIVER"
-for node in vlan port; do
-    if [ -s "$drv/$node" ]; then
-        cmd=$(cat "$drv/$node")
-        : > "$drv/$node"
+if [ -s "$drv/batch.log" ]; then
+    while IFS= read -r line; do
+        node=${line%%:*}
+        cmd=${line#*:}
         printf 'write %s: %s\n' "$node" "$cmd" >> "$d/events.log"
         state=$(cat "$d/asic.state")
         case "$state:$node:$cmd" in
@@ -383,8 +386,9 @@ for node in vlan port; do
             *) echo "invalid asic transition $state -> $node:$cmd" >&2; exit 1;;
         esac
         printf '%s\n' "$state" > "$d/asic.state"
-    fi
-done
+    done < "$drv/batch.log"
+    : > "$drv/batch.log"
+fi
 printf 'readback %s %s\n' "$1" "$2" >> "$d/events.log"
 n=$(cat "$d/readback.count" 2>/dev/null || echo 0)
 echo $((n + 1)) > "$d/readback.count"
@@ -397,7 +401,7 @@ MOCK
     chmod +x "$GF_LIB_ROOT/rtl-readback"
     export GF_TEST_DRIVER="$tmp/qp-driver"
 
-    # Run real takeover under network lock and count readbacks!
+    # Run real takeover under network lock and count readbacks (Build16: <= 5 reads)!
     gf_lock_acquire "$GF_RUN_ROOT/ax53-network.lock" "$GF_RUN_ROOT/maint"
     printf 'primary\n' > "$GF_DATA_ROOT/asic.state"
     printf 'pending:takeover\n' > "$GF_DATA_ROOT/gateway-failover/journal"
@@ -405,11 +409,11 @@ MOCK
     : > "$GF_DATA_ROOT/events.log"
     PATH="$tmp/qp-bin:$PATH" "$GF_LIB_ROOT/qualified-platform" takeover
     takeover_reads=$(cat "$GF_DATA_ROOT/readback.count")
-    [ "$takeover_reads" -le 8 ] || fail "takeover used $takeover_reads ASIC readbacks (expected <= 8)"
+    [ "$takeover_reads" -le 5 ] || fail "takeover used $takeover_reads ASIC readbacks (expected <= 5)"
     [ "$(cat "$GF_DATA_ROOT/asic.state")" = fallback ] || fail "takeover final state not fallback"
-    # Verify every write was followed immediately by a readback!
+    # Verify every write or grouped batch was followed by a full readback!
     awk '
-        /^write / { if (pending) exit 1; pending=1; next }
+        /^write / { pending=1; next }
         /^readback / { pending=0; next }
         END { if (pending) exit 1 }
     ' "$GF_DATA_ROOT/events.log" || fail "missing post-setter readback in takeover"
@@ -419,16 +423,16 @@ MOCK
     PATH="$tmp/qp-bin:$PATH" "$GF_LIB_ROOT/qualified-platform" verify-fenced
     [ "$(cat "$GF_DATA_ROOT/readback.count")" -eq 1 ] || fail "verify-fenced took != 1 readback"
 
-    # Run real return under network lock and count readbacks!
+    # Run real return under network lock and count readbacks (Build16: <= 5 reads)!
     printf 'pending:return\n' > "$GF_DATA_ROOT/gateway-failover/journal"
     echo 0 > "$GF_DATA_ROOT/readback.count"
     : > "$GF_DATA_ROOT/events.log"
     PATH="$tmp/qp-bin:$PATH" "$GF_LIB_ROOT/qualified-platform" return
     return_reads=$(cat "$GF_DATA_ROOT/readback.count")
-    [ "$return_reads" -le 8 ] || fail "return used $return_reads ASIC readbacks (expected <= 8)"
+    [ "$return_reads" -le 5 ] || fail "return used $return_reads ASIC readbacks (expected <= 5)"
     [ "$(cat "$GF_DATA_ROOT/asic.state")" = primary ] || fail "return final state not primary"
     awk '
-        /^write / { if (pending) exit 1; pending=1; next }
+        /^write / { pending=1; next }
         /^readback / { pending=0; next }
         END { if (pending) exit 1 }
     ' "$GF_DATA_ROOT/events.log" || fail "missing post-setter readback in return"
@@ -469,7 +473,7 @@ MOCK
         if wan_trial_evidence_fresh "$control"; then echo "stale trial (>3000ms) accepted" >&2; exit 1; fi
         echo 0 > "$GF_DATA_ROOT/readback.count"
         dispatch_step reconnect-primary
-        [ "$(cat "$GF_DATA_ROOT/readback.count")" -eq 3 ] || { echo "expected 3 readbacks on stale reconnect-primary" >&2; exit 1; }
+        [ "$(cat "$GF_DATA_ROOT/readback.count")" -eq 2 ] || { echo "expected 2 readbacks on stale reconnect-primary" >&2; exit 1; }
         [ "$(cat "$GF_DATA_ROOT/asic.state")" = primary ] || exit 1
     '
 
@@ -482,7 +486,7 @@ MOCK
     DRIFT_ON_CLAIM=fenced PATH="$tmp/qp-bin:$PATH" reject "$GF_LIB_ROOT/qualified-platform" takeover
     [ "$(cat "$GF_DATA_ROOT/asic.state")" = fenced ] || fail "drift not observed"
 
-    # Single-capture rtl_normalize_fence from wan-fenced (1 classify + 2 post-write verify = 3 reads).
+    # Grouped rtl_normalize_fence from wan-fenced (1 classify + 1 post-batch verify = 2 reads).
     (
         . "$GF_LIB_ROOT/layout.sh"
         . "$GF_LIB_ROOT/rtl8367s.sh"
@@ -511,7 +515,7 @@ MOCK
         printf 'wan-fenced\n' > "$GF_DATA_ROOT/asic.state"
         rtl_normalize_fence 99
         reads=$(cat "$GF_DATA_ROOT/norm.reads")
-        [ "$reads" -eq 3 ] || fail "rtl_normalize_fence took $reads reads (expected 3)"
+        [ "$reads" -eq 2 ] || fail "rtl_normalize_fence took $reads reads (expected 2)"
     )
 
     gf_lock_release "$GF_RUN_ROOT/ax53-network.lock"
@@ -751,15 +755,23 @@ exit 0
 DM
     chmod +x "$tmp/cb-e2e-bin/dnsmasq"
 
+    # Clear controller/batch log in Section 5 if any
+    export GF_TEST_DRIVER="$tmp/qp-driver"
+    sed -i 's|printf .*%s\\n.* "\$cmd" > "\$DRIVER/\$node"|printf "%s:%s\\n" "$node" "$cmd" >> "'"$GF_TEST_DRIVER"'/batch.log"|g' "$GF_LIB_ROOT/qualified-platform"
+    sed -i 's|printf .*%s\\n.* "\$\*" > "\$DRIVER/\$node"|printf "%s:%s\\n" "$node" "$*" >> "'"$GF_TEST_DRIVER"'/batch.log"|g' "$GF_LIB_ROOT/qualified-platform"
     cat > "$GF_LIB_ROOT/rtl-readback" <<'MOCK'
 #!/bin/sh
 d="$GF_DATA_ROOT"
 drv="$GF_TEST_DRIVER"
-for node in vlan port; do
-    if [ -s "$drv/$node" ]; then
-        cmd=$(cat "$drv/$node"); : > "$drv/$node"
+if [ -s "$drv/batch.log" ]; then
+    while IFS= read -r line; do
+        node=${line%%:*}
+        cmd=${line#*:}
         state=$(cat "$d/asic.state")
         case "$state:$node:$cmd" in
+            'primary:vlan:set 4094 1 1') state=wan-fenced;;
+            'wan-fenced:vlan:set 2 65564 28') state=lan-fenced;;
+            'lan-fenced:port:pvid set 1 99 0') state=fenced;;
             'fenced:vlan:set 4094 3 1') state=wan-test;;
             'wan-test:vlan:set 4094 1 1') state=fenced;;
             'wan-test:port:pvid set 1 2 0') state=wan-test-pvid;;
@@ -769,8 +781,9 @@ for node in vlan port; do
             *) echo "invalid asic transition $state -> $node:$cmd" >&2; exit 1;;
         esac
         printf '%s\n' "$state" > "$d/asic.state"
-    fi
-done
+    done < "$drv/batch.log"
+    : > "$drv/batch.log"
+fi
 state=$(cat "$d/asic.state")
 case "$1" in classify) printf '%s\n' "$state";; *) [ "$state" = "$1" ];; esac
 MOCK

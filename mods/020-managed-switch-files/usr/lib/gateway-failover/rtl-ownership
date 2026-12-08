@@ -1,59 +1,64 @@
 #!/bin/sh
+# AX53-OWNERSHIP-SOURCEABLE-V1
 # Live admission/quiescence checks for scoped ASIC reads and setters.
 # Composes the controller network lock, durable journal, managed profile,
 # stock writer guards/leases, boot identity, and native switch-set.lock.
-set -eu
-export LC_ALL=C
-export PATH=/usr/sbin:/usr/bin:/sbin:/bin
-umask 077
 
-LIB="${GF_LIB_ROOT:-/usr/lib/gateway-failover}"
-DATA="${GF_DATA_ROOT:-/tp_data}/gateway-failover"
-RUN="${GF_RUN_ROOT:-/var/run}"
-COLLECTOR="$LIB/rtl-full-diagnostic"
-VLAN_PARSER="$LIB/rtl-vlan-batch.awk"
-PORT_PARSER=/usr/lib/managed-switch/rtl-log.awk
-SNAPSHOT_PARSER="$LIB/rtl-snapshot.awk"
-NATIVE_LOCK="$RUN/switch-set.lock"
-ARM="$RUN/gateway-failover.arm.pending"
-NET_LOCK="$RUN/ax53-network.lock"
+_gfo_init_paths() {
+    _GFO_LIB="${GF_LIB_ROOT:-/usr/lib/gateway-failover}"
+    _GFO_DATA="${GF_DATA_ROOT:-/tp_data}/gateway-failover"
+    _GFO_RUN="${GF_RUN_ROOT:-/var/run}"
+    _GFO_COLLECTOR="$_GFO_LIB/rtl-full-diagnostic"
+    _GFO_VLAN_PARSER="$_GFO_LIB/rtl-vlan-batch.awk"
+    _GFO_PORT_PARSER=/usr/lib/managed-switch/rtl-log.awk
+    _GFO_SNAPSHOT_PARSER="$_GFO_LIB/rtl-snapshot.awk"
+    _GFO_NATIVE_LOCK="$_GFO_RUN/switch-set.lock"
+    _GFO_ARM="$_GFO_RUN/gateway-failover.arm.pending"
+    _GFO_NET_LOCK="$_GFO_RUN/ax53-network.lock"
+}
 
-. "$LIB/process-lock.sh"
-. "$LIB/vendor-guard.sh"
-. "$LIB/control-profile.sh"
-. "$LIB/managed-profile.sh"
-. "$LIB/transaction-profile.sh"
-. "$LIB/vid1-transition.sh"
+_gfo_load_deps() {
+    command -v gf_lock_owned_by_ancestor >/dev/null 2>&1 || . "$_GFO_LIB/process-lock.sh"
+    command -v ax53_vendor_quiescent >/dev/null 2>&1 || . "$_GFO_LIB/vendor-guard.sh"
+    command -v gf_control_load >/dev/null 2>&1 || . "$_GFO_LIB/control-profile.sh"
+    command -v gf_managed_profile_matches >/dev/null 2>&1 || . "$_GFO_LIB/managed-profile.sh"
+    command -v gf_transaction_matches >/dev/null 2>&1 || . "$_GFO_LIB/transaction-profile.sh"
+}
 
-fail() { echo "rtl-ownership: $*" >&2; exit 1; }
-reject() { echo "rtl-ownership: $*" >&2; return 1; }
+_gfo_fail() { echo "rtl-ownership: $*" >&2; exit 1; }
+_gfo_reject() { echo "rtl-ownership: $*" >&2; return 1; }
 
-valid_vid() {
+_gfo_valid_vid() {
     case "$1" in ''|0*|*[!0-9]*) return 1;; esac
     [ "${#1}" -le 4 ] && [ "$1" -ge 6 ] && [ "$1" -le 4093 ]
 }
 
-profile_fingerprint() {
-    local board managed platform
-    board=$(gf_txn_hash "$DATA/board.conf") || return 1
-    managed=$(gf_txn_hash "${GF_DATA_ROOT:-/tp_data}/managed-switch/config") || return 1
-    platform=$(gf_txn_hash "$DATA/platform.conf") || return 1
-    printf '%s\n%s\n%s\n' "$board" "$managed" "$platform"
+_gfo_profile_fingerprint() {
+    local f m="${GF_DATA_ROOT:-/tp_data}/managed-switch/config"
+    for f in "$_GFO_DATA/board.conf" "$m" "$_GFO_DATA/platform.conf" "$_GFO_DATA/config"; do
+        [ -f "$f" ] && [ ! -L "$f" ] || return 1
+    done
+    if [ -e "$_GFO_DATA/journal" ] || [ -L "$_GFO_DATA/journal" ]; then
+        [ -f "$_GFO_DATA/journal" ] && [ ! -L "$_GFO_DATA/journal" ] || return 1
+        sha256sum "$_GFO_DATA/board.conf" "$m" "$_GFO_DATA/platform.conf" "$_GFO_DATA/config" "$_GFO_DATA/journal"
+    else
+        sha256sum "$_GFO_DATA/board.conf" "$m" "$_GFO_DATA/platform.conf" "$_GFO_DATA/config" && printf 'journal=none\n'
+    fi
 }
 
-freeze_valid() {
+_gfo_freeze_valid() {
     local lock_owner arm_owner
-    [ -f "$ARM" ] && [ ! -L "$ARM" ] || return 1
-    [ "$(gf_owner_state "$ARM")" = live ] || return 1
-    lock_owner=$(cat "$NET_LOCK/owner") || return 1
-    arm_owner=$(cat "$ARM") || return 1
+    [ -f "$_GFO_ARM" ] && [ ! -L "$_GFO_ARM" ] || return 1
+    [ "$(gf_owner_state "$_GFO_ARM")" = live ] || return 1
+    IFS= read -r lock_owner < "$_GFO_NET_LOCK/owner" 2>/dev/null || return 1
+    IFS= read -r arm_owner < "$_GFO_ARM" 2>/dev/null || return 1
     [ "$arm_owner" = "$lock_owner" ] &&
         [ "$(gf_proc_start "${arm_owner%% *}")" = "${arm_owner#* }" ]
 }
 
-mode_read() {
+_gfo_mode_read() {
     local value
-    [ -f "$DATA/config" ] && [ ! -L "$DATA/config" ] || return 1
+    [ -f "$_GFO_DATA/config" ] && [ ! -L "$_GFO_DATA/config" ] || return 1
     value=$(awk -F= '
         /^#/ || /^$/ {next}
         NF!=2 || $1 !~ /^(mode|interval|fail_samples|recovery_samples|auto_return)$/ || seen[$1]++ {bad=1;next}
@@ -64,161 +69,190 @@ mode_read() {
                 v["recovery_samples"] !~ /^[1-9][0-9]*$/ || v["auto_return"] !~ /^[01]$/)exit 1
             print v["mode"]
         }
-    ' "$DATA/config") || return 1
+    ' "$_GFO_DATA/config") || return 1
     printf '%s\n' "$value"
 }
 
-context_valid() {
-    local control="$1" mode journal freeze=absent owner
-    gf_lock_owned_by_ancestor "$NET_LOCK" || { reject "ax53-network.lock not held by ancestor"; return 1; }
-    [ -f "$NATIVE_LOCK" ] && [ ! -L "$NATIVE_LOCK" ] || { reject "native switch-set.lock missing"; return 1; }
-    gf_control_load "$DATA/board.conf" || { reject "invalid board.conf"; return 1; }
-    [ "$GF_CONTROL_VID" = "$control" ] || { reject "control VID mismatch ($GF_CONTROL_VID != $control)"; return 1; }
-    gf_managed_profile_matches "${GF_DATA_ROOT:-/tp_data}/managed-switch/config" || { reject "managed-switch profile inactive or unsupported"; return 1; }
-    mode=$(mode_read) || { reject "invalid gateway-failover/config"; return 1; }
-    journal=$(gf_journal_read "$DATA/journal") || { reject "invalid failover journal"; return 1; }
-    if [ -e "$ARM" ] || [ -L "$ARM" ]; then
-        freeze_valid || { reject "invalid or stale arm.pending freeze"; return 1; }
-        freeze=$(cat "$ARM") || { reject "cannot read arm.pending"; return 1; }
+_gfo_context_valid() {
+    local control="$1" capture="${2:-}" freeze=absent owner
+    gf_lock_owned_by_ancestor "$_GFO_NET_LOCK" || { _gfo_reject "ax53-network.lock not held by ancestor"; return 1; }
+    [ -f "$_GFO_NATIVE_LOCK" ] && [ ! -L "$_GFO_NATIVE_LOCK" ] || { _gfo_reject "native switch-set.lock missing"; return 1; }
+    gf_control_load "$_GFO_DATA/board.conf" || { _gfo_reject "invalid board.conf"; return 1; }
+    [ "$GF_CONTROL_VID" = "$control" ] || { _gfo_reject "control VID mismatch ($GF_CONTROL_VID != $control)"; return 1; }
+    gf_managed_profile_matches "${GF_DATA_ROOT:-/tp_data}/managed-switch/config" || { _gfo_reject "managed-switch profile inactive or unsupported"; return 1; }
+    _GFO_MODE=$(_gfo_mode_read) || { _gfo_reject "invalid gateway-failover/config"; return 1; }
+    _GFO_JOURNAL=$(gf_journal_read "$_GFO_DATA/journal") || { _gfo_reject "invalid failover journal"; return 1; }
+    if [ -e "$_GFO_ARM" ] || [ -L "$_GFO_ARM" ]; then
+        _gfo_freeze_valid || { _gfo_reject "invalid or stale arm.pending freeze"; return 1; }
+        IFS= read -r freeze < "$_GFO_ARM" 2>/dev/null || { _gfo_reject "cannot read arm.pending"; return 1; }
     fi
-    case "$mode:$journal" in
+    case "$_GFO_MODE:$_GFO_JOURNAL" in
         lab:stable:NORMAL|lab:stable:FAILOVER|lab:pending:takeover|lab:pending:return|\
         auto:stable:NORMAL|auto:stable:FAILOVER|auto:pending:takeover|auto:pending:return)
             ;;
         disabled:none|disabled:stable:NORMAL|observe:none|observe:stable:NORMAL|\
         disabled:pending:*|observe:pending:*)
-            freeze_valid || { reject "maintenance freeze required for $mode:$journal"; return 1; };;
-        *) { reject "unsupported mode/journal state: $mode:$journal"; return 1; };;
+            _gfo_freeze_valid || { _gfo_reject "maintenance freeze required for $_GFO_MODE:$_GFO_JOURNAL"; return 1; };;
+        *) { _gfo_reject "unsupported mode/journal state: $_GFO_MODE:$_GFO_JOURNAL"; return 1; };;
     esac
-    ax53_vendor_quiescent || { reject "active stock writer lease present"; return 1; }
-    if [ "${2:-}" = capture ]; then
-        owner=$(cat "$NET_LOCK/owner") || { reject "cannot read network lock owner"; return 1; }
-        printf '%s\n%s\n%s\n%s\n' "$mode" "$journal" "$owner" "$freeze"
+    ax53_vendor_quiescent || { _gfo_reject "active stock writer lease present"; return 1; }
+    if [ "$capture" = capture ]; then
+        IFS= read -r owner < "$_GFO_NET_LOCK/owner" 2>/dev/null || { _gfo_reject "cannot read network lock owner"; return 1; }
+        _GFO_CTX="$_GFO_MODE
+$_GFO_JOURNAL
+$owner
+$freeze"
     fi
 }
 
-run_scoped_read() {
-    local control="$1" collector="$2" before_boot after_boot before_profile after_profile before_context after_context rc
-    shift 2
-    valid_vid "$control" || { reject "invalid control VID"; return 1; }
-    [ "$collector" = "$COLLECTOR" ] || { reject "unexpected collector path"; return 1; }
-    [ "$#" -eq 7 ] || { reject "unexpected collector argument count"; return 1; }
-    [ "$1" = --scoped-observation ] &&
-        [ "$2" = "$VLAN_PARSER" ] &&
-        [ "$3" = --operational-layout ] &&
-        [ "$4" = "$PORT_PARSER" ] &&
-        [ "$5" = "$SNAPSHOT_PARSER" ] &&
-        [ "$6" = 7 ] && [ "$7" = "$control" ] || { reject "unexpected collector arguments"; return 1; }
-    [ -x "$COLLECTOR" ] && [ -f "$VLAN_PARSER" ] &&
-        [ -f "$SNAPSHOT_PARSER" ] || { reject "collector scripts missing"; return 1; }
-
-    before_context=$(context_valid "$control" capture) || return 1
-    before_boot=$(gf_boot_id_current) || { reject "boot_id unavailable"; return 1; }
-    before_profile=$(profile_fingerprint) || { reject "profile fingerprint unavailable"; return 1; }
-    tmp=$(mktemp /tmp/ax53-rtl-owned.XXXXXX) || { reject "cannot create temp capture file"; return 1; }
-    trap 'rm -f "${tmp:-}"' EXIT
-    trap 'exit 1' HUP INT TERM
-    rc=0
-    "$collector" "$@" > "$tmp" || rc=$?
-    [ "$rc" -eq 0 ] || { reject "scoped collector exited with rc=$rc"; return 1; }
-    after_context=$(context_valid "$control" capture) || return 1
-    after_boot=$(gf_boot_id_current) || { reject "boot_id unavailable after read"; return 1; }
-    after_profile=$(profile_fingerprint) || { reject "profile fingerprint unavailable after read"; return 1; }
-    [ "$before_boot" = "$after_boot" ] || { reject "boot_id changed during capture"; return 1; }
-    [ "$before_profile" = "$after_profile" ] || { reject "profile changed during capture"; return 1; }
-    [ "$before_context" = "$after_context" ] || { reject "ownership context drifted during capture"; return 1; }
-    cat "$tmp"
+_gfo_after_dynamic_valid() {
+    local owner freeze=absent after_ctx
+    gf_lock_owned_by_ancestor "$_GFO_NET_LOCK" || { _gfo_reject "ax53-network.lock lost during capture"; return 1; }
+    [ -f "$_GFO_NATIVE_LOCK" ] && [ ! -L "$_GFO_NATIVE_LOCK" ] || { _gfo_reject "native switch-set.lock missing"; return 1; }
+    if [ -e "$_GFO_ARM" ] || [ -L "$_GFO_ARM" ]; then
+        _gfo_freeze_valid || { _gfo_reject "arm.pending freeze drifted during capture"; return 1; }
+        IFS= read -r freeze < "$_GFO_ARM" 2>/dev/null || { _gfo_reject "cannot read arm.pending"; return 1; }
+    fi
+    ax53_vendor_quiescent || { _gfo_reject "stock writer lease appeared during capture"; return 1; }
+    IFS= read -r owner < "$_GFO_NET_LOCK/owner" 2>/dev/null || { _gfo_reject "cannot read network lock owner"; return 1; }
+    after_ctx="$_GFO_MODE
+$_GFO_JOURNAL
+$owner
+$freeze"
+    [ "$_GFO_CTX" = "$after_ctx" ] || { _gfo_reject "ownership context drifted during capture"; return 1; }
 }
 
-case "${1:-}" in
-    assert-transition)
-        [ "$#" -eq 2 ] || fail "control VID required"
-        control=$2
-        valid_vid "$control" || fail "invalid control VID"
-        context_valid "$control" || fail "writer ownership context unavailable"
-        mode=$(mode_read) || fail "gateway policy unavailable"
-        journal=$(gf_journal_read "$DATA/journal") || fail "transition journal invalid"
-        if [ "$journal" = pending:takeover ] || [ "$journal" = pending:return ]; then
-            case "$mode" in
-                auto)
-                    gf_transaction_matches "$DATA" || fail "sealed transition profile changed" ;;
-                lab)
-                    # In lab mode, allow explicit recovery even if transaction.seal
-                    # was never written (interrupted early or Build12 journal),
-                    # while normal active transitions with an existing seal still
-                    # enforce seal integrity unless GF_RECOVERY_ACTIVE=1.
-                    if [ "${GF_RECOVERY_ACTIVE:-0}" = 1 ]; then
-                        gf_recovery_profiles_valid "$DATA" || fail "recovery profiles invalid"
-                    else
-                        gf_transaction_matches "$DATA" || fail "sealed transition profile changed"
-                    fi ;;
-                disabled|observe)
-                    [ "${GF_RECOVERY_ACTIVE:-0}" = 1 ] && freeze_valid &&
-                        gf_recovery_profiles_valid "$DATA" || fail "owned transition mode required" ;;
-                *) fail "owned transition mode required";;
-            esac
-        else
-            case "$mode:$journal" in
-                disabled:none|disabled:stable:NORMAL|observe:none|observe:stable:NORMAL|\
-                lab:stable:NORMAL|auto:stable:NORMAL) ;;
-                *) fail "unjournaled ASIC mutation refused";;
-            esac
-            intent=$(gf_vid1_intent_read "$DATA/vid1.pending") || fail "VID1 intent invalid"
-            [ "$intent" != none ] || fail "durable VID1 intent required"
-            set -- $intent
-            [ "$#" -eq 5 ] && [ "$1" = "$control" ] || fail "VID1 intent/control mismatch"
-            digest=$(gf_vid1_profile_digest "$DATA") || fail "VID1 profile unavailable"
-            [ "$4" = "$digest" ] || fail "VID1 profile changed"
-            boot=$(gf_boot_id_current) || fail "boot identity unavailable"
-            [ "$5" = "$boot" ] || fail "VID1 intent belongs to another boot"
-        fi
-        gf_boot_id_current >/dev/null || fail "boot identity unavailable"
-        ax53_vendor_quiescent || fail "stock writer lease appeared"
-        ;;
-    with-readback)
-        [ "$#" -ge 2 ] || fail "control VID and fixed collector invocation required"
-        control=$2
-        shift 2
-        run_scoped_read "$control" "$@" || fail "exclusive scoped acquisition rejected"
-        ;;
-    audit-reset-state)
-        [ "$#" -eq 2 ] || fail "control VID required"
-        control=$2
-        valid_vid "$control" || fail "invalid control VID"
-        before_context=$(context_valid "$control" capture) || fail "live ownership context unavailable"
-        gf_transaction_matches "$DATA" &&
-            gf_boot_id_changed "$DATA/transaction.boot" || fail "no sealed prior-boot fallback"
-        [ -x "$COLLECTOR" ] && [ -f "$VLAN_PARSER" ] &&
-            [ -f "$SNAPSHOT_PARSER" ] || fail "full audit inputs unavailable"
-        before_transaction_boot=$(gf_boot_id_read "$DATA/transaction.boot") || fail "prior boot unavailable"
-        before_boot=$(gf_boot_id_current) || fail "boot identity unavailable"
-        before_profile=$(profile_fingerprint) || fail "profile fingerprint unavailable"
-        tmp=$(mktemp /tmp/ax53-rtl-audit.XXXXXX) || fail "cannot stage audit"
-        trap 'rm -f "${tmp:-}"' EXIT
-        trap 'exit 1' HUP INT TERM
-        "$COLLECTOR" --confirmed-local-lab "$VLAN_PARSER" --full-layout \
-            "$PORT_PARSER" "$SNAPSHOT_PARSER" 300 > "$tmp" ||
-            fail "complete reset-state audit failed"
-        state=$(awk -v classify=1 -v control="$control" -f "$SNAPSHOT_PARSER" "$tmp") ||
-            fail "full audit is incomplete or unrecognized"
-        case "$state" in
-            reset|stock|vid1-cleared|vid1-tagged|primary|wan-fenced|lan-fenced|fenced|fallback|wan-test|wan-test-pvid)
-                ;;
-            *) fail "audit classified a state outside the reset-recovery plan: $state";;
+gf_ownership_run_scoped_read() {
+    local control="$1" collector="$2" before_profile after_profile rc
+    _gfo_init_paths
+    _gfo_load_deps
+    shift 2
+    _gfo_valid_vid "$control" || { _gfo_reject "invalid control VID"; return 1; }
+    [ "$collector" = "$_GFO_COLLECTOR" ] || { _gfo_reject "unexpected collector path"; return 1; }
+    [ "$#" -eq 7 ] || { _gfo_reject "unexpected collector argument count"; return 1; }
+    [ "$1" = --scoped-observation ] &&
+        [ "$2" = "$_GFO_VLAN_PARSER" ] &&
+        [ "$3" = --operational-layout ] &&
+        [ "$4" = "$_GFO_PORT_PARSER" ] &&
+        [ "$5" = "$_GFO_SNAPSHOT_PARSER" ] &&
+        [ "$6" = 7 ] && [ "$7" = "$control" ] || { _gfo_reject "unexpected collector arguments"; return 1; }
+    [ -x "$_GFO_COLLECTOR" ] && [ -f "$_GFO_VLAN_PARSER" ] &&
+        [ -f "$_GFO_SNAPSHOT_PARSER" ] || { _gfo_reject "collector scripts missing"; return 1; }
+
+    _gfo_context_valid "$control" capture || return 1
+    before_profile=$(_gfo_profile_fingerprint) || { _gfo_reject "profile fingerprint unavailable"; return 1; }
+    _GFO_TMP=$(mktemp /tmp/ax53-rtl-owned.XXXXXX) || { _gfo_reject "cannot create temp capture file"; return 1; }
+    rc=0
+    "$collector" "$@" > "$_GFO_TMP" || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        rm -f "$_GFO_TMP" 2>/dev/null || :; _GFO_TMP=""
+        _gfo_reject "scoped collector exited with rc=$rc"; return 1
+    fi
+    after_profile=$(_gfo_profile_fingerprint) || { rm -f "$_GFO_TMP" 2>/dev/null || :; _GFO_TMP=""; _gfo_reject "profile fingerprint unavailable after read"; return 1; }
+    if [ "$before_profile" != "$after_profile" ]; then
+        rm -f "$_GFO_TMP" 2>/dev/null || :; _GFO_TMP=""
+        _gfo_reject "profile changed during capture"; return 1
+    fi
+    _gfo_after_dynamic_valid || { rm -f "$_GFO_TMP" 2>/dev/null || :; _GFO_TMP=""; return 1; }
+    cat "$_GFO_TMP"
+    rm -f "$_GFO_TMP" 2>/dev/null || :; _GFO_TMP=""
+}
+
+gf_ownership_assert_transition() {
+    local control="$1" intent digest boot
+    _gfo_init_paths
+    _gfo_load_deps
+    _gfo_valid_vid "$control" || { _gfo_reject "invalid control VID"; return 1; }
+    _gfo_context_valid "$control" || { _gfo_reject "writer ownership context unavailable"; return 1; }
+    if [ "$_GFO_JOURNAL" = pending:takeover ] || [ "$_GFO_JOURNAL" = pending:return ]; then
+        case "$_GFO_MODE" in
+            auto)
+                gf_transaction_matches "$_GFO_DATA" || { _gfo_reject "sealed transition profile changed"; return 1; } ;;
+            lab)
+                if [ "${GF_RECOVERY_ACTIVE:-0}" = 1 ]; then
+                    gf_recovery_profiles_valid "$_GFO_DATA" || { _gfo_reject "recovery profiles invalid"; return 1; }
+                else
+                    gf_transaction_matches "$_GFO_DATA" || { _gfo_reject "sealed transition profile changed"; return 1; }
+                fi ;;
+            disabled|observe)
+                [ "${GF_RECOVERY_ACTIVE:-0}" = 1 ] && _gfo_freeze_valid &&
+                    gf_recovery_profiles_valid "$_GFO_DATA" || { _gfo_reject "owned transition mode required"; return 1; } ;;
+            *) _gfo_reject "owned transition mode required"; return 1;;
         esac
-        after_context=$(context_valid "$control" capture) || fail "ownership changed during full audit"
-        after_boot=$(gf_boot_id_current) || fail "boot identity unavailable after audit"
-        after_profile=$(profile_fingerprint) || fail "profile fingerprint unavailable after audit"
-        [ "$before_boot" = "$after_boot" ] &&
-            [ "$before_profile" = "$after_profile" ] &&
-            [ "$before_context" = "$after_context" ] || fail "boot/profile/ownership context changed during audit"
-        gf_transaction_matches "$DATA" &&
-            gf_boot_id_changed "$DATA/transaction.boot" || fail "prior-boot snapshot changed during audit"
-        after_transaction_boot=$(gf_boot_id_read "$DATA/transaction.boot") || fail "prior boot unavailable after audit"
-        [ "$before_transaction_boot" = "$after_transaction_boot" ] || fail "prior boot changed during audit"
-        printf '%s\n' "$state"
-        ;;
-    *)
-        fail "usage: rtl-ownership assert-transition CONTROL_VID | with-readback CONTROL_VID FIXED_SCOPED_COLLECTOR_ARGS | audit-reset-state CONTROL_VID"
-        ;;
-esac
+    else
+        case "$_GFO_MODE:$_GFO_JOURNAL" in
+            disabled:none|disabled:stable:NORMAL|observe:none|observe:stable:NORMAL|\
+            lab:stable:NORMAL|auto:stable:NORMAL) ;;
+            *) _gfo_reject "unjournaled ASIC mutation refused"; return 1;;
+        esac
+        command -v gf_vid1_intent_read >/dev/null 2>&1 || . "$_GFO_LIB/vid1-transition.sh"
+        intent=$(gf_vid1_intent_read "$_GFO_DATA/vid1.pending") || { _gfo_reject "VID1 intent invalid"; return 1; }
+        [ "$intent" != none ] || { _gfo_reject "durable VID1 intent required"; return 1; }
+        set -- $intent
+        [ "$#" -eq 5 ] && [ "$1" = "$control" ] || { _gfo_reject "VID1 intent/control mismatch"; return 1; }
+        digest=$(gf_vid1_profile_digest "$_GFO_DATA") || { _gfo_reject "VID1 profile unavailable"; return 1; }
+        [ "$4" = "$digest" ] || { _gfo_reject "VID1 profile changed"; return 1; }
+        boot=$(gf_boot_id_current) || { _gfo_reject "boot identity unavailable"; return 1; }
+        [ "$5" = "$boot" ] || { _gfo_reject "VID1 intent belongs to another boot"; return 1; }
+    fi
+}
+
+if [ "${GF_RTL_OWNERSHIP_SOURCE:-0}" != 1 ]; then
+    set -eu
+    export LC_ALL=C
+    export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+    umask 077
+    _GFO_TMP=""
+    trap 'if [ -n "${_GFO_TMP:-}" ]; then rm -f "$_GFO_TMP"; fi' EXIT
+    trap 'exit 1' HUP INT TERM
+    case "${1:-}" in
+        assert-transition)
+            [ "$#" -eq 2 ] || _gfo_fail "control VID required"
+            gf_ownership_assert_transition "$2" || exit 1
+            ;;
+        with-readback)
+            [ "$#" -ge 2 ] || _gfo_fail "control VID and fixed collector invocation required"
+            control=$2
+            shift 2
+            gf_ownership_run_scoped_read "$control" "$@" || _gfo_fail "exclusive scoped acquisition rejected"
+            ;;
+        audit-reset-state)
+            [ "$#" -eq 2 ] || _gfo_fail "control VID required"
+            _gfo_init_paths
+            _gfo_load_deps
+            control=$2
+            _gfo_valid_vid "$control" || _gfo_fail "invalid control VID"
+            _gfo_context_valid "$control" capture || _gfo_fail "live ownership context unavailable"
+            before_ctx=$_GFO_CTX
+            gf_transaction_matches "$_GFO_DATA" &&
+                gf_boot_id_changed "$_GFO_DATA/transaction.boot" || _gfo_fail "no sealed prior-boot fallback"
+            [ -x "$_GFO_COLLECTOR" ] && [ -f "$_GFO_VLAN_PARSER" ] &&
+                [ -f "$_GFO_SNAPSHOT_PARSER" ] || _gfo_fail "full audit inputs unavailable"
+            before_transaction_boot=$(gf_boot_id_read "$_GFO_DATA/transaction.boot") || _gfo_fail "prior boot unavailable"
+            before_profile=$(_gfo_profile_fingerprint) || _gfo_fail "profile fingerprint unavailable"
+            _GFO_TMP=$(mktemp /tmp/ax53-rtl-audit.XXXXXX) || _gfo_fail "cannot stage audit"
+            "$_GFO_COLLECTOR" --confirmed-local-lab "$_GFO_VLAN_PARSER" --full-layout \
+                "$_GFO_PORT_PARSER" "$_GFO_SNAPSHOT_PARSER" 300 > "$_GFO_TMP" ||
+                _gfo_fail "complete reset-state audit failed"
+            state=$(awk -v classify=1 -v control="$control" -f "$_GFO_SNAPSHOT_PARSER" "$_GFO_TMP") ||
+                _gfo_fail "full audit is incomplete or unrecognized"
+            case "$state" in
+                reset|stock|vid1-cleared|vid1-tagged|primary|wan-fenced|lan-fenced|fenced|fallback|wan-test|wan-test-pvid)
+                    ;;
+                *) _gfo_fail "audit classified a state outside the reset-recovery plan: $state";;
+            esac
+            after_profile=$(_gfo_profile_fingerprint) || _gfo_fail "profile fingerprint unavailable after audit"
+            [ "$before_profile" = "$after_profile" ] || _gfo_fail "profile changed during audit"
+            _GFO_CTX=$before_ctx
+            _gfo_after_dynamic_valid || _gfo_fail "ownership changed during full audit"
+            gf_transaction_matches "$_GFO_DATA" &&
+                gf_boot_id_changed "$_GFO_DATA/transaction.boot" || _gfo_fail "prior-boot snapshot changed during audit"
+            after_transaction_boot=$(gf_boot_id_read "$_GFO_DATA/transaction.boot") || _gfo_fail "prior boot unavailable after audit"
+            [ "$before_transaction_boot" = "$after_transaction_boot" ] || _gfo_fail "prior boot changed during audit"
+            printf '%s\n' "$state"
+            ;;
+        *)
+            _gfo_fail "usage: rtl-ownership assert-transition CONTROL_VID | with-readback CONTROL_VID FIXED_SCOPED_COLLECTOR_ARGS | audit-reset-state CONTROL_VID"
+            ;;
+    esac
+fi

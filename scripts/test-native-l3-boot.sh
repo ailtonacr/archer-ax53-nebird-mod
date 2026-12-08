@@ -142,6 +142,7 @@ for stock_file in \
     etc/rc.d/S90nf-shortcut \
     etc/hotplug.d/iface/20-firewall \
     etc/hotplug.d/iface/20-nat \
+    etc/hotplug.d/iface/65-iptv \
     etc/hotplug.d/iface/08-switch_lut \
     etc/hotplug.d/iface/25-dnsproxy \
     etc/hotplug.d/iface/99-set_vlanid \
@@ -150,7 +151,7 @@ for stock_file in \
     usr/share/udhcpc/default.script \
     lib/netifd/proto/dhcp6c.sh \
     lib/netifd/dhcp6c.script \
-    sbin/giga_lite sbin/jumbo_frame sbin/switch_link_up sbin/switch_link_down sbin/portset usr/sbin/port_flow_control \
+    sbin/giga_lite sbin/jumbo_frame sbin/switch_link_up sbin/switch_link_down sbin/portset sbin/portspeed usr/sbin/port_flow_control \
     lib/wifi/tplink.sh lib/wifi/qcawificfg80211.sh \
     etc/init.d/switch_led \
     etc/init.d/dnsmasq etc/init.d/radvd etc/init.d/dhcp6s \

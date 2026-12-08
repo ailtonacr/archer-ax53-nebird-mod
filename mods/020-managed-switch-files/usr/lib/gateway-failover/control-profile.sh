@@ -1,6 +1,13 @@
 # Data-only board control profile. A dedicated /30 must be reserved independently.
 # Accepts optional firmware_sha256 or board_abi keys for backwards compatibility,
 # without binding control authentication to a specific firmware hash.
+GF_CONTROL_VID=""
+GF_CONTROL_IF=""
+GF_CONTROL_IP=""
+GF_PEER_IP=""
+GF_FIRMWARE_HASH=""
+GF_BOARD_ABI=""
+
 gf_control_load() {
     local row
     [ -f "$1" ] && [ ! -L "$1" ] || return 1

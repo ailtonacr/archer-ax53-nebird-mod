@@ -24,8 +24,11 @@ def patch(path, edits):
 
 # This hook is called directly by IPTV as well as via hotplug-call.
 # Do not run custom apply from here: it would nest the vendor lock.
+# Block unguarded stock switch callers fast BEFORE blocking on switch-set.lock,
+# while preserving the post-lock check for disabled/observe race safety.
+pre_lock_vlan_guard = marker + "\n" + source + '\nax53_vendor_vlan_allowed || { logger -t ax53-switch "vendor VLAN writer blocked pre-lock"; exit 1; }\n'
 patch("etc/hotplug.d/switch/65-iptv", [
-    ("lock /var/run/switch-set.lock\n", "lock /var/run/switch-set.lock\n" + marker + "\n" + source + "\n" + exitguard + "\n"),
+    ("lock /var/run/switch-set.lock\n", pre_lock_vlan_guard + "lock /var/run/switch-set.lock\n" + marker + "\n" + source + "\n" + exitguard + "\n"),
     ("lock -u /var/run/switch-set.lock\t\n", "lock -u /var/run/switch-set.lock\t\n# AX53_REAPPLY_AFTER_VENDOR_UNLOCK\n/etc/hotplug.d/switch/99-managed-switch vendor-reapply || logger -t ax53-switch 'managed reapply requires attention'\n"),
 ])
 vlan_guard = guard.replace("ax53_vendor_allowed", "ax53_vendor_vlan_allowed")
@@ -149,7 +152,21 @@ patch("etc/init.d/phyport", [
 ])
 # The stock helper previously logged success even after a failed write.
 # Propagate the three mandatory PHY/CPU setup errors to the boot controller.
+core_phy_owned_boot_or_vlan = (
+    "\t" + marker + "\n\t" + source + "\n"
+    "\tif ! ax53_vendor_vlan_allowed; then\n"
+    "\t\t. /usr/lib/gateway-failover/process-lock.sh || return 1\n"
+    "\t\tgf_lock_owned_by_ancestor /var/run/ax53-network.lock || return 1\n"
+    "\t\t[ -f /var/run/gateway-failover.arm.pending ] && [ ! -L /var/run/gateway-failover.arm.pending ] || return 1\n"
+    "\t\t[ \"$(cat /var/run/gateway-failover.arm.pending)\" = \"$(cat /var/run/ax53-network.lock/owner)\" ] || return 1\n"
+    "\tfi\n"
+)
+core_phy_vlan_guard = "\t" + marker + "\n\t" + source + "\n\t" + vlan_guard + "\n"
 patch("lib/switch/core_phy.sh", [
+    ("link_down_all_ports () {\n", "link_down_all_ports () {\n" + core_phy_vlan_guard),
+    ("link_up_all_ports () {\n", "link_up_all_ports () {\n" + core_phy_owned_boot_or_vlan),
+    ("set_port_duplex () {\t#\t<port> <rate> <duplex> <auto>\n",
+     "set_port_duplex () {\t#\t<port> <rate> <duplex> <auto>\n" + core_phy_vlan_guard),
     ("echo 1 > /proc/driver/rtl8367s/sgmii\n",
      "echo 1 > /proc/driver/rtl8367s/sgmii || return 1\n"),
     ("echo ptype set $CPU_PORTS 1 > /proc/driver/rtl8367s/port\n",
@@ -185,8 +202,8 @@ patch("etc/init.d/sysctl", [
 iface_guard = 'ax53_vendor_allowed || { logger -t ax53-switch "vendor L3 callback blocked"; exit 1; }'
 for hook in ("20-firewall", "20-nat", "01-ipv6", "03-lanv6", "08-switch_lut", "25-dnsproxy", "99-set_vlanid"):
     path = "etc/hotplug.d/iface/" + hook
-    # A Wi-Fi VLAN reconfiguration may also change the physical table.
-    selected_guard = iface_guard.replace("ax53_vendor_allowed", "ax53_vendor_vlan_allowed") if hook == "99-set_vlanid" else iface_guard
+    # A Wi-Fi VLAN reconfiguration or LUT rewrite may alter switch state.
+    selected_guard = iface_guard.replace("ax53_vendor_allowed", "ax53_vendor_vlan_allowed") if hook in ("08-switch_lut", "99-set_vlanid") else iface_guard
     ipv6_l3_guard = ('if ! { ' + native_l3_gate + '; }; then exit 0; fi ' + native_l3_marker + '\n') if hook in ("01-ipv6", "03-lanv6", "25-dnsproxy") else ''
     patch(path, [("#!/bin/sh\n", "#!/bin/sh\n" + marker + "\n" + source + "\n" + selected_guard + "\n" + ipv6_l3_guard)])
 # Preserve factory asynchronous behavior; in a managed profile retain the
@@ -211,6 +228,16 @@ for path in (
         ("#!/bin/sh\n", "#!/bin/sh\n" + marker + "\n" + source +
          '\nax53_vendor_vlan_allowed || { logger -t ax53-switch "direct RTL8367S helper blocked"; exit 1; }\n')
     ])
+patch("sbin/portspeed", [
+    ("\n. /lib/switch/core_phy.sh\n",
+     "\n" + marker + "\n" + source +
+     '\nax53_vendor_vlan_allowed || { logger -t ax53-switch "direct RTL8367S portspeed blocked"; exit 1; }\n\n. /lib/switch/core_phy.sh\n')
+])
+patch("etc/hotplug.d/iface/65-iptv", [
+    ("#!/bin/sh\n\n[ \"$DEVICE\" == \"lo\" ] && exit 0\n",
+     "#!/bin/sh\n" + marker + "\n" + source +
+     '\nax53_vendor_vlan_allowed || { logger -t ax53-switch "vendor iface IPTV blocked"; exit 1; }\n\n[ "$DEVICE" == "lo" ] && exit 0\n')
+])
 for path, anchor in (
     ("etc/hotplug.d/iface/20-firewall", 'fw_configure_interface "$INTERFACE" add "$DEVICE" &'),
     ("etc/hotplug.d/iface/20-nat", 'nat_event network "$INTERFACE" ifup "$DEVICE" &'),

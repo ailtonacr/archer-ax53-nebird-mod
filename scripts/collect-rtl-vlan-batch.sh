@@ -42,9 +42,14 @@ node=/proc/driver/rtl8367s/vlan
 lock=/var/run/switch-set.lock
 expected=f7f8c2968a11fdf3ec8e85ea59e8e476315f84a0a0f773541a5a27a5401fb428
 abi_cache="${GF_RUN_ROOT:-/var/run}/ax53-abi.verified"
-boot_now=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || echo "")
-if [ -n "$boot_now" ] && [ -f "$abi_cache" ] && [ ! -L "$abi_cache" ] &&
-    [ "$(cat "$abi_cache" 2>/dev/null || echo "")" = "$boot_now" ]; then
+boot_now="" abi_val=""
+if [ -r /proc/sys/kernel/random/boot_id ]; then
+    IFS= read -r boot_now < /proc/sys/kernel/random/boot_id 2>/dev/null || boot_now=""
+fi
+if [ -f "$abi_cache" ] && [ ! -L "$abi_cache" ]; then
+    IFS= read -r abi_val < "$abi_cache" 2>/dev/null || abi_val=""
+fi
+if [ -n "$boot_now" ] && [ "$abi_val" = "$boot_now" ]; then
     :
 else
     actual=$(sha256sum "$module") || exit 1
@@ -61,12 +66,58 @@ fi
 tmp=$(mktemp -d /tmp/ax53-batch-read.XXXXXX) || exit 1
 trap 'rm -f "$tmp/before" "$tmp/after" "$tmp/first" "$tmp/second" "$tmp/layout"; rmdir "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
-uptime_seconds() { awk 'NR==1 && $1~/^[0-9]+\.[0-9]+$/{print $1;ok=1}END{exit !ok}' /proc/uptime; }
+read_uptime_scs() {
+    local tok s f
+    IFS=' ' read -r tok _ < "${GF_CLOCK_FILE:-/proc/uptime}" || return 1
+    case "$tok" in
+        *.*.*) return 1;;
+        *.*) s=${tok%%.*}; f=${tok#*.};;
+        *) s=$tok; f=00;;
+    esac
+    case "$s" in ''|*[!0-9]*) return 1;; esac
+    case "$f" in *[!0-9]*) return 1;; esac
+    while [ "${#f}" -lt 2 ]; do f="${f}0"; done
+    case "$f" in ???*) f=${f%${f#??}};; esac
+    while case "$s" in 0[0-9]*) s=${s#0};; *) false;; esac; do :; done
+    case "$f" in 0[0-9]) f=${f#0};; esac
+    UP_S=$s
+    UP_CS=$f
+}
+delta_cs() {
+    local ds dcs
+    [ "$3" -ge "$1" ] || return 1
+    ds=$(($3 - $1))
+    dcs=$(($4 - $2))
+    if [ "$dcs" -lt 0 ]; then
+        ds=$((ds - 1))
+        dcs=$((dcs + 100))
+    fi
+    [ "$ds" -ge 0 ] || return 1
+    printf '%s\n' $((ds * 100 + dcs))
+}
 within_budget() {
+    local dt
     [ "$full" = 1 ] || return 0
-    awk -v start="$start" -v limit="$deadline" '
-        NR==1 && $1~/^[0-9]+\.[0-9]+$/ { ok=($1>=start && ($1-start)<limit); exit !ok }
-        END { if (NR<1) exit 1 }' /proc/uptime
+    read_uptime_scs || return 1
+    dt=$(delta_cs "$start_s" "$start_cs" "$UP_S" "$UP_CS") || return 1
+    [ "$dt" -lt $((deadline * 100)) ]
+}
+# Single-batch operational scan: all 23 read-only queries emit 72 ordered
+# printk lines under held switch-set.lock, eliminating 72 dmesg + 36 awk forks.
+scan_operational() {
+    local id port
+    within_budget && dmesg > "$tmp/before" || return 1
+    for id in 1 2 3 4 5 "$control" 4094; do
+        printf 'get %s' "$id" > "$node" || return 1
+    done
+    for port in 0 1 2 3 4 16 17; do
+        printf 'pvid get %s' "$port" > /proc/driver/rtl8367s/port || return 1
+        printf 'ptype get %s' "$port" > /proc/driver/rtl8367s/port || return 1
+    done
+    printf 'get reg 0x07a9' > /proc/driver/rtl8367s/reg || return 1
+    printf 'get reg 0x07aa' > /proc/driver/rtl8367s/reg || return 1
+    dmesg > "$tmp/after" || return 1
+    awk -v op_control="$control" -f "$parser" "$tmp/before" "$tmp/after" && within_budget
 }
 # Only the already documented read-only getter grammar is permitted.
 # One correlated response per port/register, no guessed or derived register writes.
@@ -124,17 +175,29 @@ scan() {
 }
 exec 9<>"$lock"
 flock -n -x 9 || exit 1
-start=$(uptime_seconds) || exit 1
-scan > "$tmp/first" || { echo 'first batch scan rejected' >&2; exit 1; }
-middle=$(uptime_seconds) || exit 1
-scan > "$tmp/second" || { echo 'second batch scan rejected' >&2; exit 1; }
-end=$(uptime_seconds) || exit 1
+read_uptime_scs || exit 1
+start_s=$UP_S start_cs=$UP_CS
+if [ "$scope" = operational ]; then
+    scan_operational > "$tmp/first" || { echo 'first batch scan rejected' >&2; exit 1; }
+    read_uptime_scs || exit 1
+    mid_s=$UP_S mid_cs=$UP_CS
+    scan_operational > "$tmp/second" || { echo 'second batch scan rejected' >&2; exit 1; }
+else
+    scan > "$tmp/first" || { echo 'first batch scan rejected' >&2; exit 1; }
+    read_uptime_scs || exit 1
+    mid_s=$UP_S mid_cs=$UP_CS
+    scan > "$tmp/second" || { echo 'second batch scan rejected' >&2; exit 1; }
+fi
+read_uptime_scs || exit 1
+end_s=$UP_S end_cs=$UP_CS
 cmp -s "$tmp/first" "$tmp/second" || { echo 'inventory changed between scans' >&2; exit 1; }
 if [ "$full" = 1 ]; then
     within_budget || exit 1
     if [ "$scope" = operational ]; then
         [ "$(wc -l < "$tmp/second")" -eq 17 ] || exit 1
-        awk -v scope=operational -v classify=1 -v control="$control" -f "$snapshot_parser" "$tmp/second" > "$tmp/layout" || exit 1
+        if [ "$1" = --confirmed-local-lab ]; then
+            awk -v scope=operational -v classify=1 -v control="$control" -f "$snapshot_parser" "$tmp/second" > "$tmp/layout" || exit 1
+        fi
     else
         [ "$(wc -l < "$tmp/second")" -eq 4104 ] || exit 1
         awk -f "$snapshot_parser" "$tmp/second" > "$tmp/layout" || exit 1
@@ -143,9 +206,17 @@ if [ "$full" = 1 ]; then
 else
     [ "$(wc -l < "$tmp/second")" -eq 4095 ] || exit 1
 fi
-awk -v start="$start" -v middle="$middle" -v end="$end" 'BEGIN{if(middle<start||end<middle)exit 1;printf "scan1_seconds=%.2f\nscan2_seconds=%.2f\ntotal_seconds=%.2f\nqualification=INCOMPLETE\n",middle-start,end-middle,end-start}' >&2 || exit 1
+s1_cs=$(delta_cs "$start_s" "$start_cs" "$mid_s" "$mid_cs") || exit 1
+s2_cs=$(delta_cs "$mid_s" "$mid_cs" "$end_s" "$end_cs") || exit 1
+tot_cs=$(delta_cs "$start_s" "$start_cs" "$end_s" "$end_cs") || exit 1
+if [ "$1" != --scoped-observation ] || [ "${GF_COLLECTOR_EMIT_TIMING:-0}" = 1 ]; then
+    printf 'scan1_seconds=%d.%02d\nscan2_seconds=%d.%02d\ntotal_seconds=%d.%02d\nqualification=INCOMPLETE\n' \
+        $((s1_cs / 100)) $((s1_cs % 100)) $((s2_cs / 100)) $((s2_cs % 100)) $((tot_cs / 100)) $((tot_cs % 100)) >&2
+fi
 if [ "$full" = 1 ]; then
-    printf '%s\n' "scope=$scope" 'layout_mapping=SDK_CANDIDATE' 'writer_exclusivity=UNPROVEN' >&2
+    if [ "$1" != --scoped-observation ]; then
+        printf '%s\n' "scope=$scope" 'layout_mapping=SDK_CANDIDATE' 'writer_exclusivity=UNPROVEN' >&2
+    fi
     # Preserve all raw observations including priority and register words.
     # The validated canonical layout can be regenerated offline.
     cat "$tmp/second"

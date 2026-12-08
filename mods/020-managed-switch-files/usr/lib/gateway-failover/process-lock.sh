@@ -55,31 +55,95 @@ gf_sleep_ms() {
 }
 
 gf_poll_now() {
-    LC_ALL=C awk 'NR==1 && $1~/^[0-9]+([.][0-9]+)?$/ {print $1; ok=1; exit} END{if(!ok) exit 1}' "${GF_CLOCK_FILE:-/proc/uptime}" 2>/dev/null
+    if command -v gf_mono_now >/dev/null 2>&1; then
+        gf_mono_now
+        return $?
+    fi
+    local tok s frac
+    IFS=' ' read -r tok _ < "${GF_CLOCK_FILE:-/proc/uptime}" 2>/dev/null || return 1
+    case "$tok" in
+        *.*.*) return 1;;
+        *.*)
+            s=${tok%%.*}; frac=${tok#*.}
+            case "$s" in ''|*[!0-9]*) return 1;; esac
+            case "$frac" in ''|*[!0-9]*) return 1;; esac;;
+        *)
+            case "$tok" in ''|*[!0-9]*) return 1;; esac;;
+    esac
+    printf '%s\n' "$tok"
+}
+
+_gf_poll_elapsed_ms() {
+    local start="${1:-}" now s0 f0 s1 f1 ds dms elapsed
+    [ -n "$start" ] || return 1
+    now=$(gf_poll_now 2>/dev/null) || return 1
+    case "$start:$now" in *.*.*:*|*:*.*.*) return 1;; esac
+    case "$start" in *.*) s0=${start%%.*}; f0=${start#*.};; *) s0=$start; f0='';; esac
+    case "$now" in *.*) s1=${now%%.*}; f1=${now#*.};; *) s1=$now; f1='';; esac
+    case "$s0:$s1" in *[!0-9:]*|:*) return 1;; esac
+    [ -n "$s0" ] && [ -n "$s1" ] || return 1
+    case "$f0:$f1" in *[!0-9:]*) return 1;; esac
+    if [ "${#f0}" -le 3 ] && [ "${#f1}" -le 3 ] && [ "${#s0}" -le 9 ] && [ "${#s1}" -le 9 ]; then
+        while [ "${#f0}" -lt 3 ]; do f0="${f0}0"; done
+        while [ "${#f1}" -lt 3 ]; do f1="${f1}0"; done
+        while case "$s0" in 0[0-9]*) s0=${s0#0};; *) false;; esac; do :; done
+        while case "$s1" in 0[0-9]*) s1=${s1#0};; *) false;; esac; do :; done
+        case "$f0" in 00[0-9]) f0=${f0#00};; 0[0-9][0-9]) f0=${f0#0};; esac
+        case "$f1" in 00[0-9]) f1=${f1#00};; 0[0-9][0-9]) f1=${f1#0};; esac
+        if [ "$s1" -lt "$s0" ] || { [ "$s1" -eq "$s0" ] && [ "$f1" -lt "$f0" ]; }; then
+            return 2
+        fi
+        ds=$((s1 - s0))
+        if [ "$ds" -le 2000000 ]; then
+            dms=$((f1 - f0))
+            if [ "$dms" -lt 0 ]; then
+                ds=$((ds - 1))
+                dms=$((dms + 1000))
+            fi
+            printf '%s\n' "$((ds * 1000 + dms))"
+            return 0
+        fi
+    fi
+    elapsed=$(LC_ALL=C awk -v t0="$start" -v t1="$now" 'BEGIN {
+        if (t0 !~ /^[0-9]+([.][0-9]+)?$/ || t1 !~ /^[0-9]+([.][0-9]+)?$/) exit 1
+        if (t1 + 0 < t0 + 0) exit 2
+        printf "%.0f\n", ((t1 - t0) * 1000)
+    }' </dev/null 2>/dev/null) || return $?
+    case "$elapsed" in ''|*[!0-9]*) return 1;; esac
+    printf '%s\n' "$elapsed"
 }
 
 gf_poll_expired() {
-    local start="${1:-}" budget_ms="${2:-0}" now
-    [ -n "$start" ] || return 1
-    now=$(gf_poll_now 2>/dev/null) || return 1
-    LC_ALL=C awk -v t0="$start" -v t1="$now" -v limit="$budget_ms" 'BEGIN {
-        if (t0 !~ /^[0-9]+([.][0-9]+)?$/ || t1 !~ /^[0-9]+([.][0-9]+)?$/ || limit !~ /^[0-9]+$/) exit 1
-        if (t1 + 0 < t0 + 0) exit 0
-        exit (int(((t1 - t0) * 1000) + 0.5) >= (limit + 0) ? 0 : 1)
-    }' </dev/null 2>/dev/null
+    local start="${1:-}" budget_ms="${2:-0}" elapsed rc=0
+    case "$budget_ms" in ''|*[!0-9]*) return 1;; esac
+    elapsed=$(_gf_poll_elapsed_ms "$start") || rc=$?
+    case "$rc" in
+        2) return 0;;
+        0) [ "$elapsed" -ge "$budget_ms" ]; return $?;;
+        *) return 1;;
+    esac
+}
+
+gf_poll_fresh() {
+    local start="${1:-}" max_age_ms="${2:-0}" elapsed rc=0
+    case "$max_age_ms" in ''|*[!0-9]*) return 1;; esac
+    elapsed=$(_gf_poll_elapsed_ms "$start") || rc=$?
+    [ "$rc" -eq 0 ] && [ "$elapsed" -lt "$max_age_ms" ]
 }
 
 gf_proc_start() {
-    local pid="$1" line start
+    local pid="$1" line
     case "$pid" in ''|*[!0-9]*) return 1;; esac
     [ "$pid" -gt 1 ] || return 1
     [ -r "/proc/$pid/stat" ] || return 1
     IFS= read -r line 2>/dev/null < "/proc/$pid/stat" || return 1
     # Strip PID and the parenthesized comm, which can itself contain spaces/).
     line=${line##*) }
-    start=$(printf '%s\n' "$line" | awk '{print $20}') || return 1
-    case "$start" in ''|*[!0-9]*) return 1;; esac
-    printf '%s\n' "$start"
+    set -- $line
+    [ "$#" -ge 20 ] || return 1
+    shift 19
+    case "$1" in ''|*[!0-9]*) return 1;; esac
+    printf '%s\n' "$1"
 }
 gf_identity() {
     local start
@@ -89,17 +153,19 @@ gf_identity() {
 # The same exact owner record is used for directory locks and arming freeze.
 # Never open a symlink, FIFO, device or unbounded malformed record.
 gf_owner_state() {
-    local file="$1" pid start extra current bytes canonical
+    local file="$1" raw pid start extra current bytes canonical
     [ -e "$file" ] || [ -L "$file" ] || { echo absent; return; }
     [ -f "$file" ] && [ ! -L "$file" ] || { echo unknown; return; }
     bytes=$(wc -c 2>/dev/null < "$file") || { echo unknown; return; }
     [ "$bytes" -le 32 ] || { echo unknown; return; }
-    read -r pid start extra 2>/dev/null < "$file" || { echo unknown; return; }
+    IFS= read -r raw 2>/dev/null < "$file" || { echo unknown; return; }
+    set -- $raw
+    pid=${1:-} start=${2:-} extra=${3:-}
     case "$pid" in ''|0*|*[!0-9]*) echo unknown; return;; esac
     case "$start" in ''|0*|*[!0-9]*) echo unknown; return;; esac
     [ -z "$extra" ] && [ "${#pid}" -le 10 ] && [ "$pid" -gt 1 ] && [ "$pid" -le 2147483647 ] && [ "${#start}" -le 20 ] || { echo unknown; return; }
-    canonical=$(printf '%s %s\n' "$pid" "$start" | wc -c) || { echo unknown; return; }
-    [ "$bytes" -eq "$canonical" ] && [ "$(cat "$file" 2>/dev/null)" = "$pid $start" ] || { echo unknown; return; }
+    canonical=$((${#pid} + ${#start} + 2))
+    [ "$bytes" -eq "$canonical" ] && [ "$raw" = "$pid $start" ] || { echo unknown; return; }
     if current=$(gf_proc_start "$pid"); then
         if [ "$current" = "$start" ]; then echo live; else echo stale; fi
     elif [ ! -d "/proc/$pid" ]; then echo stale
@@ -175,14 +241,14 @@ gf_observer_pid() {
 }
 
 gf_proc_parent() {
-    local pid="$1" line parent
+    local pid="$1" line
     case "$pid" in ''|*[!0-9]*) return 1;; esac
     [ -r "/proc/$pid/stat" ] || return 1
     IFS= read -r line 2>/dev/null < "/proc/$pid/stat" || return 1
     line=${line##*) }
-    parent=$(printf '%s\n' "$line" | awk '{print $2}') || return 1
-    case "$parent" in ''|*[!0-9]*) return 1;; esac
-    printf '%s\n' "$parent"
+    set -- $line
+    case "${2:-}" in ''|*[!0-9]*) return 1;; esac
+    printf '%s\n' "$2"
 }
 gf_lock_owned_by_ancestor() {
     local dir="$1" pid start extra current="$$" depth=0 parent
@@ -259,16 +325,14 @@ gf_journal_write() {
 
 # Boot identity: verify exact canonical kernel UUID, not an uptime guess.
 gf_boot_id_read() {
-    local file="$1" value bytes
+    local file="$1" value bytes h='[0-9a-f]' h4 h8 h12
     [ -f "$file" ] && [ ! -L "$file" ] || return 1
     IFS= read -r value < "$file" || return 1
     # procfs boot_id has zero stat size; read a bounded textual record.
     bytes=$(wc -c < "$file") || return 1
-    [ "$bytes" -eq 37 ] || return 1
-    printf '%s\n' "$value" | LC_ALL=C awk '
-        length($0)==36 && $0~/^[0-9a-f]+-[0-9a-f]+-[0-9a-f]+-[0-9a-f]+-[0-9a-f]+$/ {
-            split($0,a,"-");if(length(a[1])==8&&length(a[2])==4&&length(a[3])==4&&length(a[4])==4&&length(a[5])==12){print;ok=1}
-        } END{exit !ok}'
+    [ "$bytes" -eq 37 ] && [ "${#value}" -eq 36 ] || return 1
+    h4=$h$h$h$h h8=$h$h$h$h$h$h$h$h h12=$h8$h4
+    case "$value" in $h8-$h4-$h4-$h4-$h12) printf '%s\n' "$value";; *) return 1;; esac
 }
 gf_boot_id_current() { gf_boot_id_read /proc/sys/kernel/random/boot_id; }
 gf_boot_id_changed() {
@@ -307,8 +371,63 @@ gf_boot_mark() {
     if [ -f "$log" ] && [ "$(wc -l < "$log" 2>/dev/null || echo 0)" -ge 64 ]; then
         return 0
     fi
-    up=$(awk 'NR==1&&$1~/^[0-9]+([.][0-9]+)?$/{print $1;exit}' "${GF_CLOCK_FILE:-/proc/uptime}" 2>/dev/null) || up=0
+    up=$(gf_poll_now 2>/dev/null) || up=0
     printf '%s %s\n' "${up:-0}" "$phase" >> "$log" 2>/dev/null || :
+}
+
+# Ephemeral lock-bound handoff (volatile RAM only, unlinked immediately on consume).
+# Never valid across lock owners, boot IDs, profile hashes, journals, or >3000ms.
+gf_txn_ctx_digest() {
+    local d="$1" sum f
+    for f in "$d/gateway-failover/board.conf" "$d/gateway-failover/platform.conf" "$d/managed-switch/config"; do
+        [ -f "$f" ] && [ ! -L "$f" ] || return 1
+    done
+    sum=$(sha256sum "$d/gateway-failover/board.conf" "$d/gateway-failover/platform.conf" "$d/managed-switch/config" 2>/dev/null) || return 1
+    sum=$(printf '%s\n' "$sum" | sha256sum 2>/dev/null) || return 1
+    sum=${sum%% *}
+    [ "${#sum}" -eq 64 ] || return 1
+    printf '%s\n' "$sum"
+}
+
+gf_txn_ctx_write() {
+    local file="$1" lock="$2" data="$3" journal="$4" state="$5"
+    local dir owner_pid owner_start extra boot digest ts tmp
+    dir=${file%/*}
+    [ -n "$dir" ] && [ -d "$dir" ] && [ ! -L "$dir" ] || return 1
+    [ ! -L "$file" ] || return 1
+    gf_lock_owned_by_ancestor "$lock" || return 1
+    IFS=' ' read -r owner_pid owner_start extra < "$lock/owner" 2>/dev/null || return 1
+    [ -z "$extra" ] || return 1
+    boot=$(gf_boot_id_current) || return 1
+    digest=$(gf_txn_ctx_digest "$data") || return 1
+    ts=$(gf_poll_now) || return 1
+    tmp=$(mktemp "$file.tmp.XXXXXX" 2>/dev/null) || return 1
+    if chmod 0600 "$tmp" 2>/dev/null &&
+        printf '%s %s %s %s %s %s %s\n' "$owner_pid" "$owner_start" "$boot" "$digest" "$journal" "$state" "$ts" > "$tmp" 2>/dev/null &&
+        mv "$tmp" "$file" 2>/dev/null; then
+        return 0
+    fi
+    rm -f "$tmp" 2>/dev/null || :
+    return 1
+}
+
+gf_txn_ctx_consume() {
+    local file="$1" lock="$2" data="$3" expected_journal="$4" expected_asic="$5" max_age_ms="${6:-3000}"
+    local opid ostart cboot cdigest cjournal casic cts extra live_owner live_boot live_digest live_journal
+    [ -f "$file" ] && [ ! -L "$file" ] || { rm -f "$file" 2>/dev/null || :; return 1; }
+    IFS=' ' read -r opid ostart cboot cdigest cjournal casic cts extra < "$file" 2>/dev/null || { rm -f "$file" 2>/dev/null || :; return 1; }
+    rm -f "$file" 2>/dev/null || :
+    [ -z "${extra:-}" ] && [ -n "$opid" ] && [ -n "$ostart" ] && [ -n "$cboot" ] && [ -n "$cdigest" ] && [ "$cjournal" = "$expected_journal" ] && [ "$casic" = "$expected_asic" ] && [ -n "$cts" ] || return 1
+    gf_lock_owned_by_ancestor "$lock" || return 1
+    IFS= read -r live_owner < "$lock/owner" 2>/dev/null || return 1
+    [ "$live_owner" = "$opid $ostart" ] || return 1
+    live_boot=$(gf_boot_id_current) || return 1
+    [ "$cboot" = "$live_boot" ] || return 1
+    live_journal=$(gf_journal_read "$data/gateway-failover/journal") || return 1
+    [ "$live_journal" = "$expected_journal" ] || return 1
+    live_digest=$(gf_txn_ctx_digest "$data") || return 1
+    [ "$cdigest" = "$live_digest" ] || return 1
+    gf_poll_fresh "$cts" "$max_age_ms"
 }
 
 # Check whether a live administrative CLI is waiting for ax53-network.lock so

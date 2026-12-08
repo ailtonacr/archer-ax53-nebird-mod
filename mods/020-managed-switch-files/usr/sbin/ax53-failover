@@ -129,7 +129,11 @@ acquire() {
             exit "$rc"
         done
     if [ -n "$admin_wait" ]; then rm -f "$admin_wait"; admin_wait=""; fi
-    trap 'gf_lock_release "$LOCK" || :' EXIT
+    _GF_AUTO_ALLOWED_OWNER=""
+    _GF_VERIFIED_PHYSICAL=""
+    _GF_WORKER_T0="${t1:-${t0:-}}"
+    rm -f "$RUN/gateway-failover.txn-ctx" 2>/dev/null || :
+    trap 'rm -f "$RUN/gateway-failover.txn-ctx" 2>/dev/null || :; gf_lock_release "$LOCK" || :' EXIT
     trap 'exit 1' HUP INT TERM PIPE
     if command -v gf_telemetry_emit >/dev/null 2>&1; then
         t1=$(gf_mono_now_safe)
@@ -188,11 +192,17 @@ commission_token() {
     printf '%s\n' "$token"
 }
 auto_allowed() {
-    local token
+    local token cur_owner=""
     [ ! -e "$DATA/gateway-failover/control-boot.intent" ] && [ ! -L "$DATA/gateway-failover/control-boot.intent" ] || return 1
     [ -r "$RECEIPT" ] || return 1
+    if gf_lock_owned_by_ancestor "$LOCK" 2>/dev/null &&
+        IFS= read -r cur_owner 2>/dev/null < "$LOCK/owner" &&
+        [ -n "$cur_owner" ] && [ "$cur_owner" = "${_GF_AUTO_ALLOWED_OWNER:-}" ]; then
+        return 0
+    fi
     token=$(commission_token) || return 1
-    [ "$(gf_commission_receipt_read "$RECEIPT")" = "$token" ]
+    [ "$(gf_commission_receipt_read "$RECEIPT")" = "$token" ] || return 1
+    [ -z "$cur_owner" ] || _GF_AUTO_ALLOWED_OWNER=$cur_owner
 }
 auto_reset_allowed() {
     # The normal board-adapter preflight intentionally rejects a lost ASIC
@@ -205,6 +215,7 @@ auto_reset_allowed() {
         [ "$(gf_commission_receipt_read "$LAB_RECEIPT")" = "$token" ]
 }
 save_policy() {
+    _GF_AUTO_ALLOWED_OWNER=""
     durable_atomic "$CONF" "$(printf 'mode=%s\ninterval=%s\nfail_samples=%s\nrecovery_samples=%s\nauto_return=%s' "$mode" "$interval" "$fail_samples" "$recovery_samples" "$auto_return")" || die "cannot persist policy"
     rm -f "$STATE" "$RUN/ax53-wan-led.state"
     case "$mode" in disabled|lab) rm -f "$MONITOR_REQUEST";; esac
@@ -223,7 +234,7 @@ freeze_writers() {
     identity=$(gf_identity "$$") || die "cannot identify freeze owner"
     # Exclusive create; never replace an unknown ownership record.
     (set -C; printf '%s\n' "$identity" > "$ARM") || die "cannot acquire arming freeze"
-    trap 'if [ -f "$ARM" ] && [ ! -L "$ARM" ] && [ "$(cat "$ARM")" = "$identity" ]; then rm -f "$ARM"; fi; gf_lock_release "$LOCK" || :' EXIT
+    trap 'if [ -f "$ARM" ] && [ ! -L "$ARM" ] && [ "$(cat "$ARM")" = "$identity" ]; then rm -f "$ARM"; fi; rm -f "$RUN/gateway-failover.txn-ctx" 2>/dev/null || :; gf_lock_release "$LOCK" || :' EXIT
     trap 'exit 1' HUP INT TERM PIPE
     n=0
     if command -v gf_poll_now >/dev/null 2>&1; then freeze_t0=$(gf_poll_now 2>/dev/null || :); fi
@@ -337,8 +348,11 @@ verify_return_compensation() {
 transition() {
     direction=$1
     local t_start="" t_prep="" t_exec0="" t_exec1="" t_post0="" t_end=""
-    local outer_prep_ms=0 outer_verify_ms=0 total_ms=0 prep_ms=0 internal_outage_est_ms=0 verify_ms=0 comp_ms=0 self_pf=0
-    if command -v gf_mono_now_safe >/dev/null 2>&1; then t_start=$(gf_mono_now_safe); fi
+    local outer_prep_ms=0 outer_verify_ms=0 total_ms=0 prep_ms=0 internal_outage_est_ms=0 verify_ms=0 comp_ms=0 pre_txn_ms=0 self_pf=0
+    if command -v gf_mono_now_safe >/dev/null 2>&1; then
+        t_start=$(gf_mono_now_safe)
+        [ -z "${_GF_WORKER_T0:-}" ] || pre_txn_ms=$(gf_mono_diff_ms "$_GF_WORKER_T0" "$t_start")
+    fi
     adapter_self_preflights && self_pf=1 || self_pf=0
     case "$mode" in
         auto) auto_allowed || die "board commissioning invalid";;
@@ -352,6 +366,17 @@ transition() {
     # Durable intent precedes any hardware mutation. Interrupted transitions
     # require explicit reconciliation; boot must never blindly retry.
     gf_journal_write "$JOURNAL" "pending:$direction" || die "cannot persist journal"
+    if [ "$self_pf" -eq 1 ] && [ -n "${_GF_VERIFIED_PHYSICAL:-}" ]; then
+        local _expected_state=""
+        case "$direction:$_GF_VERIFIED_PHYSICAL" in
+            takeover:NORMAL) _expected_state=primary;;
+            return:FAILOVER) _expected_state=fallback;;
+        esac
+        if [ -n "$_expected_state" ]; then
+            gf_txn_ctx_write "$RUN/gateway-failover.txn-ctx" "$LOCK" "$DATA" "pending:$direction" "$_expected_state" >/dev/null 2>&1 || :
+        fi
+        _GF_VERIFIED_PHYSICAL=""
+    fi
     t0=$(monotonic_now)
     if command -v gf_mono_now_safe >/dev/null 2>&1; then
         t_prep=$(gf_mono_now_safe)
@@ -386,7 +411,7 @@ transition() {
                 internal_outage_est_ms=$((GF_TM_FENCE_MS + GF_TM_CUTOVER_MS))
                 verify_ms=$((GF_TM_VERIFY_MS + outer_verify_ms))
                 comp_ms=$GF_TM_COMP_MS
-                gf_telemetry_summary "$direction" 42 "$total_ms" "$prep_ms" "$internal_outage_est_ms" "$verify_ms" "$comp_ms" "$comp_extra"
+                gf_telemetry_summary "$direction" 42 "$total_ms" "$prep_ms" "$internal_outage_est_ms" "$verify_ms" "$comp_ms" "$comp_extra pre_txn_ms=$pre_txn_ms"
             fi
             say "primary WAN trial failed; verified AX53 contingency restored"
             return 42
@@ -427,7 +452,7 @@ transition() {
                 verify_ms=$outer_verify_ms
                 comp_ms=0
             fi
-            gf_telemetry_summary "$direction" 0 "$total_ms" "$prep_ms" "$internal_outage_est_ms" "$verify_ms" "$comp_ms" "next=$next"
+            gf_telemetry_summary "$direction" 0 "$total_ms" "$prep_ms" "$internal_outage_est_ms" "$verify_ms" "$comp_ms" "next=$next pre_txn_ms=$pre_txn_ms"
         fi
         say "transition verified: $next"
     else
@@ -451,7 +476,7 @@ transition() {
             internal_outage_est_ms=$((GF_TM_FENCE_MS + GF_TM_CUTOVER_MS))
             verify_ms=$((GF_TM_VERIFY_MS + outer_verify_ms))
             comp_ms=$GF_TM_COMP_MS
-            gf_telemetry_summary "$direction" 1 "$total_ms" "$prep_ms" "$internal_outage_est_ms" "$verify_ms" "$comp_ms" "rc=$result verify_rc=$verify_rc"
+            gf_telemetry_summary "$direction" 1 "$total_ms" "$prep_ms" "$internal_outage_est_ms" "$verify_ms" "$comp_ms" "rc=$result verify_rc=$verify_rc pre_txn_ms=$pre_txn_ms"
         fi
         say "transition failed ($summary); pending journal retained, manual reconciliation required"
         return 1
@@ -493,6 +518,14 @@ reconcile() {
         # Verify layout, NOT reachability of the failed gateway. Adapter
         # verification must be defined to succeed for a fenced/down primary.
         [ -z "$verify" ] || bounded_adapter 25 "$verify" || block "physical layout not reconciled"
+        _GF_VERIFIED_PHYSICAL=$physical
+        if adapter_self_preflights; then
+            local _ctx_state=""
+            case "$physical" in NORMAL) _ctx_state=primary;; FAILOVER) _ctx_state=fallback;; esac
+            if [ -n "$_ctx_state" ]; then
+                gf_txn_ctx_write "$RUN/gateway-failover.txn-ctx" "$LOCK" "$DATA" "$journal" "$_ctx_state" >/dev/null 2>&1 || :
+            fi
+        fi
     elif [ "$physical" = FAILOVER ]; then
         die "fallback journal requires qualified auto reconciliation"
     fi
@@ -694,13 +727,23 @@ controller_submit() {
     mv "$stage" "$job" || { rm -rf "$stage"; return 1; }
     # A running job is never retried after a controller restart. A lost
     # response is explicitly indeterminate; the durable journal is authority.
+    local _poll_i=0 _ctrl_pid="${epoch%% *}" _live_ctrl=""
     while [ ! -f "$job/result" ]; do
-        if [ "$(controller_identity 2>/dev/null || :)" != "$epoch" ]; then
-            echo "controller restarted; inspect status/journal before retrying" >&2
-            return 75
+        if [ ! -d "/proc/$_ctrl_pid" ] ||
+            { [ -r "$RUN/gateway-failover.controller" ] &&
+              IFS= read -r _live_ctrl 2>/dev/null < "$RUN/gateway-failover.controller" &&
+              [ "$_live_ctrl" != "$epoch" ]; } ||
+            [ $((_poll_i % 10)) -eq 0 ]; then
+            if [ "$(controller_identity 2>/dev/null || :)" != "$epoch" ]; then
+                echo "controller restarted; inspect status/journal before retrying" >&2
+                return 75
+            fi
         fi
+        _poll_i=$((_poll_i + 1))
         gf_sleep_ms 100
     done
+    local _t_started="" _dt_q=0 _dt_w=0
+    if [ -r "$job/started" ]; then IFS= read -r _t_started 2>/dev/null < "$job/started" || _t_started=""; fi
     rc=$(cat "$job/result") || return 1
     case "$rc" in ''|*[!0-9]*) return 1;; esac
     cat "$job/stdout" || return 1
@@ -709,7 +752,14 @@ controller_submit() {
     if command -v gf_telemetry_emit >/dev/null 2>&1; then
         t1=$(gf_mono_now_safe)
         dt_ms=$(gf_mono_diff_ms "$t0" "$t1")
-        gf_telemetry_emit queue submit "queue-wait:${1:-cmd}" "$rc" "$dt_ms"
+        if [ -n "$_t_started" ] && [ "$_t_started" != 0 ]; then
+            _dt_q=$(gf_mono_diff_ms "$t0" "$_t_started")
+            _dt_w=$(gf_mono_diff_ms "$_t_started" "$t1")
+            gf_telemetry_emit queue dispatch "queue-delay:${1:-cmd}" "$rc" "$_dt_q"
+            gf_telemetry_emit queue submit "client-total:${1:-cmd}" "$rc" "$dt_ms" "worker_ms=$_dt_w"
+        else
+            gf_telemetry_emit queue submit "client-total:${1:-cmd}" "$rc" "$dt_ms"
+        fi
     fi
     return "$rc"
 }
@@ -744,7 +794,9 @@ controller_dispatch_one() {
         rc=0
         # If storage can no longer record a job, retire this generation
         # instead of leaving a live caller waiting for an impossible result.
-        : > "$job/started" || die "cannot record controller dispatch"
+        local _job_start=0
+        if command -v gf_mono_now_safe >/dev/null 2>&1; then _job_start=$(gf_mono_now_safe); fi
+        printf '%s\n' "$_job_start" > "$job/started" || die "cannot record controller dispatch"
         if [ "$#" -gt 0 ] && controller_command "$1"; then
             "$0" "$@" > "$job/stdout" 2> "$job/stderr" || rc=$?
         else

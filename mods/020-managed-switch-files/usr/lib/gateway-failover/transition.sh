@@ -57,9 +57,9 @@ gf_takeover() {
     gf_step takeover primary-layout || { gf_txn_end_telemetry 1; return 1; }
     gf_step takeover local-services-off || { gf_txn_end_telemetry 1; return 1; }
     gf_step takeover snapshot-profile || { gf_txn_end_telemetry 1; return 1; }
+    gf_step takeover prepare-firewall || { gf_txn_end_telemetry 1; return 1; }
     gf_step takeover fence-primary || { gf_txn_end_telemetry 1; return 1; }
     gf_step takeover verify-fenced || { gf_txn_end_telemetry 1; return 1; }
-    gf_step takeover prepare-firewall || { gf_txn_end_telemetry 1; return 1; }
     gf_step takeover enable-local-wan || { gf_txn_end_telemetry 1; return 1; }
     gf_step takeover verify-fenced || { gf_txn_end_telemetry 1; return 1; }
     gf_step takeover claim-gateway || { gf_txn_end_telemetry 1; return 1; }

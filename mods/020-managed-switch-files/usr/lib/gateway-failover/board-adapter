@@ -44,7 +44,10 @@ case "${1:-}" in
         # The separate reader verifies the driver hash, obtains the native
         # lock and compares two finite samples. This is diagnostics only.
         printf '%s\n' '--- sampled ASIC readback (not qualification) ---'
-        if [ -x /usr/lib/managed-switch/rtl-readback ]; then
+        . "$LIB/process-lock.sh" 2>/dev/null || :
+        if [ "$(gf_lock_state "${GF_RUN_ROOT:-/var/run}/ax53-network.lock" 2>/dev/null || echo absent)" != absent ]; then
+            printf '%s\n' 'asic_sample=busy'
+        elif [ -x /usr/lib/managed-switch/rtl-readback ]; then
             /usr/lib/managed-switch/rtl-readback 2 4094 || printf '%s\n' 'asic_sample=unavailable'
         else
             printf '%s\n' 'asic_sample=unavailable'

@@ -18,9 +18,9 @@ expect() {
 takeover='primary-layout
 local-services-off
 snapshot-profile
+prepare-firewall
 fence-primary
 verify-fenced
-prepare-firewall
 enable-local-wan
 verify-fenced
 claim-gateway
@@ -138,9 +138,7 @@ rtl_verify() { printf 'verify %s %s\n' "$@" >> "$tmp/log"; }
 : > "$tmp/log"; rtl_fence 99
 expect 'verify primary 99
 vlan set 4094 1 1
-verify wan-fenced 99
 vlan set 2 65564 28
-verify lan-fenced 99
 port pvid set 1 99 0
 verify fenced 99'
 : > "$tmp/log"; rtl_enable_local_wan 99
@@ -154,7 +152,6 @@ verify fenced 99'
 : > "$tmp/log"; rtl_reconnect 99
 expect 'verify wan-test 99
 port pvid set 1 2 0
-verify wan-test-pvid 99
 vlan set 2 65566 28
 verify primary 99'
 : > "$tmp/log"; rtl_open_wan_test 99

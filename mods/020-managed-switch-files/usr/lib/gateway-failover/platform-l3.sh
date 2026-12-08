@@ -497,7 +497,7 @@ gf_wan_client_stop() {
 }
 
 gf_l3_wan_dhcp_stop() {
-    local pid id f name
+    local pid id f name found_other=0
     # Stop the recorded client first, then check for orphaned clients. Keep
     # ownership and queue records if any verified client cannot be stopped.
     if pid=$(gf_l3_wan_dhcp_pid 2>/dev/null); then
@@ -511,19 +511,22 @@ gf_l3_wan_dhcp_stop() {
         pid=${f#/proc/}; pid=${pid%/comm}
         id=$(gf_identity "$pid" 2>/dev/null) || continue
         if gf_wan_client_matches "$pid" "$id"; then
+            found_other=1
             gf_wan_client_stop "$pid" "$id" || return 1
         fi
     done
-    for f in /proc/[0-9]*/comm; do
-        [ -r "$f" ] || continue
-        IFS= read -r name 2>/dev/null < "$f" || continue
-        [ "$name" = udhcpc ] || continue
-        pid=${f#/proc/}; pid=${pid%/comm}
-        id=$(gf_identity "$pid" 2>/dev/null) || continue
-        if gf_wan_client_matches "$pid" "$id"; then
-            return 1
-        fi
-    done
+    if [ "$found_other" -eq 1 ]; then
+        for f in /proc/[0-9]*/comm; do
+            [ -r "$f" ] || continue
+            IFS= read -r name 2>/dev/null < "$f" || continue
+            [ "$name" = udhcpc ] || continue
+            pid=${f#/proc/}; pid=${pid%/comm}
+            id=$(gf_identity "$pid" 2>/dev/null) || continue
+            if gf_wan_client_matches "$pid" "$id"; then
+                return 1
+            fi
+        done
+    fi
     rm -f "$GF_RUN/udhcpc.pid" "$GF_RUN/udhcpc.identity" &&
         gf_wan_queue_reset
 }
@@ -1126,8 +1129,23 @@ gf_l3_dns_mode_active() {
     return 1
 }
 
+gf_l3_prepare_dns_stage() {
+    local dhcp_mode="${1:-full}" tmp_conf=""
+    mkdir -p "$GF_RUN" || return 1
+    umask 077
+    tmp_conf=$(mktemp "$GF_RUN/dnsmasq.conf.staged.XXXXXX" 2>/dev/null) || return 1
+    if chmod 0600 "$tmp_conf" 2>/dev/null &&
+        gf_dns_config "$dhcp_mode" > "$tmp_conf" 2>/dev/null &&
+        gf_dnsmasq --test -C "$tmp_conf" >/dev/null 2>&1 &&
+        mv "$tmp_conf" "$GF_RUN/dnsmasq.conf.staged" 2>/dev/null; then
+        return 0
+    fi
+    rm -f "$tmp_conf" "$GF_RUN/dnsmasq.conf.staged" 2>/dev/null || :
+    return 1
+}
+
 gf_l3_start_dns_mode() {
-    local dhcp_mode="${1:-full}" t0="" t1="" dt_ms=0
+    local dhcp_mode="${1:-full}" t0="" t1="" dt_ms=0 staged_ok=0
     case "$dhcp_mode" in
         full|dns-only) ;;
         *) return 1;;
@@ -1137,13 +1155,18 @@ gf_l3_start_dns_mode() {
     umask 077
     if command -v gf_mono_now_safe >/dev/null 2>&1; then t0=$(gf_mono_now_safe); fi
     gf_dns_config "$dhcp_mode" > "$GF_RUN/dnsmasq.conf" || return 1
-    gf_dnsmasq --test -C "$GF_RUN/dnsmasq.conf" &&
+    if [ -f "$GF_RUN/dnsmasq.conf.staged" ] && [ ! -L "$GF_RUN/dnsmasq.conf.staged" ] &&
+        cmp -s "$GF_RUN/dnsmasq.conf" "$GF_RUN/dnsmasq.conf.staged" 2>/dev/null; then
+        staged_ok=1
+    fi
+    rm -f "$GF_RUN/dnsmasq.conf.staged" 2>/dev/null || :
+    { [ "$staged_ok" -eq 1 ] || gf_dnsmasq --test -C "$GF_RUN/dnsmasq.conf"; } &&
         gf_dnsmasq -C "$GF_RUN/dnsmasq.conf" &&
         gf_l3_dns_record && gf_l3_dns_running || return 1
     if command -v gf_telemetry_emit >/dev/null 2>&1; then
         t1=$(gf_mono_now_safe)
         dt_ms=$(gf_mono_diff_ms "$t0" "$t1")
-        gf_telemetry_emit net dns "dnsmasq-start-$dhcp_mode" 0 "$dt_ms"
+        gf_telemetry_emit net dns "dnsmasq-start-$dhcp_mode" 0 "$dt_ms" "staged=$staged_ok"
     fi
     gf_gateway_announce && gf_legacy_announce
 }
@@ -1225,6 +1248,7 @@ gf_l3_stop_dns() {
         fi
         rm -f "$GF_RUN/dnsmasq.pid" "$GF_RUN/dnsmasq.identity" || return 1
     fi
+    rm -f "$GF_RUN/dnsmasq.conf.staged" || return 1
     # Also sweep any orphan dnsmasq bound specifically to $GF_RUN/dnsmasq.conf
     # (e.g. if killed before dnsmasq.identity was written).
     for f in /proc/[0-9]*/comm; do

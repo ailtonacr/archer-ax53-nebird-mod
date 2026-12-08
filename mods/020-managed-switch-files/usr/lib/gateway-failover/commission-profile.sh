@@ -21,10 +21,10 @@ gf_commission_paths() {
         etc/init.d/switch etc/init.d/firewall etc/init.d/nat etc/init.d/network \
         etc/init.d/networkx etc/init.d/dnsmasq etc/init.d/radvd etc/init.d/dhcp6s etc/init.d/phyport lib/switch/core_phy.sh lib/switch/core.sh \
         etc/init.d/sysctl etc/init.d/boot etc/init.d/switch_led usr/bin/switch_led usr/bin/ledcli etc/config/ledctrl lib/functions/service.sh etc/modules.d/53-shortcut-fe etc/init.d/qca-nss-ecm etc/init.d/shortcut-fe etc/rc.d/S90nf-shortcut lib/iptv/iptv_core.sh lib/iptv/iptv_arch.sh lib/wifi/tplink.sh lib/wifi/qcawificfg80211.sh \
-        sbin/giga_lite sbin/jumbo_frame sbin/switch_link_up sbin/switch_link_down sbin/portset \
+        sbin/giga_lite sbin/jumbo_frame sbin/switch_link_up sbin/switch_link_down sbin/portset sbin/portspeed \
         usr/sbin/port_flow_control \
         etc/hotplug.d/switch/65-iptv etc/hotplug.d/switch/99-managed-switch \
-        etc/hotplug.d/iface/20-firewall etc/hotplug.d/iface/20-nat \
+        etc/hotplug.d/iface/20-firewall etc/hotplug.d/iface/20-nat etc/hotplug.d/iface/65-iptv \
         etc/hotplug.d/iface/01-ipv6 etc/hotplug.d/iface/03-lanv6 \
         etc/hotplug.d/iface/08-switch_lut etc/hotplug.d/iface/25-dnsproxy etc/hotplug.d/iface/99-set_vlanid \
         lib/netifd/proto/dhcp.sh lib/netifd/dhcp.script usr/share/udhcpc/default.script \
@@ -47,7 +47,7 @@ $list
 EOF
     [ "$#" -gt 0 ] || return 1
     digest=$(
-        { printf '%s\n' AX53-COMMISSION-V7 "offload_boot=$policy" "native_l3_boot=$native_l3_policy" &&
+        { printf '%s\n' AX53-COMMISSION-V8 "offload_boot=$policy" "native_l3_boot=$native_l3_policy" &&
             sha256sum "$@"
         } | sha256sum
     ) || return 1

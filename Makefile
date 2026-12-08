@@ -73,6 +73,8 @@ test-firmware:
 	sh scripts/test-vid1-platform.sh
 	sh -n scripts/test-build15-performance-reliability.sh
 	sh scripts/test-build15-performance-reliability.sh
+	sh -n scripts/test-build16-asic-critical-path.sh
+	sh scripts/test-build16-asic-critical-path.sh
 	$(PYTHON) scripts/test-build-gate.py
 	$(PYTHON) scripts/test-build-input-manifest.py
 	$(PYTHON) scripts/test-build-context.py

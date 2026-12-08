@@ -50,9 +50,26 @@ firmware_matches() {
 }
 
 layout_state() {
-    local state t0="" t1="" dt_ms=0 rc=0
+    local state t0="" t1="" dt_ms=0 rc=0 rb="$LIB/rtl-readback"
     if command -v gf_mono_now_safe >/dev/null 2>&1; then t0=$(gf_mono_now_safe); fi
-    state=$("$LIB/rtl-readback" classify "$GF_CONTROL_VID") || rc=$?
+    if [ "${GF_BOARD_QUAL_SOURCE:-0}" = 1 ] && [ -x "$rb" ] && [ ! -L "$rb" ]; then
+        if ! command -v gf_readback_exec >/dev/null 2>&1; then
+            local r1="" r2="" r3=""
+            {
+                IFS= read -r r1 || :
+                IFS= read -r r2 || :
+                IFS= read -r r3 || :
+                case "$r1
+$r2
+$r3" in *'AX53-READBACK-SOURCEABLE-V1'*) GF_RTL_READBACK_SOURCE=1; . "$rb";; esac
+            } < "$rb"
+        fi
+    fi
+    if [ "${GF_RTL_READBACK_SOURCE:-0}" = 1 ] && command -v gf_readback_exec >/dev/null 2>&1; then
+        state=$(gf_readback_exec classify "$GF_CONTROL_VID") || rc=$?
+    else
+        state=$("$rb" classify "$GF_CONTROL_VID") || rc=$?
+    fi
     if command -v gf_telemetry_emit >/dev/null 2>&1; then
         t1=$(gf_mono_now_safe)
         dt_ms=$(gf_mono_diff_ms "$t0" "$t1")
@@ -322,7 +339,7 @@ health_detailed() {
 }
 
 bq_preflight() {
-    local cmd mode="${1:-}" state t0="" t1="" dt_ms=0
+    local cmd mode="${1:-}" expected_cached="${2:-}" state t0="" t1="" dt_ms=0
     if command -v gf_mono_now_safe >/dev/null 2>&1; then t0=$(gf_mono_now_safe); fi
     [ ! -e "$DATA/vid1.pending" ] && [ ! -L "$DATA/vid1.pending" ] || { reject "vid1.pending present"; return 1; }
     gf_vid1_owner_current "$DATA/vid1.owner" "$GF_CONTROL_VID" "$(gf_vid1_profile_digest "$DATA")" || { reject "vid1.owner missing or stale for current boot/profile"; return 1; }
@@ -342,9 +359,15 @@ bq_preflight() {
     gf_journal_read "$DATA/journal" >/dev/null || { reject "invalid failover journal"; return 1; }
     if gf_journal_pending "$DATA/journal"; then
         # During pending recovery, allow owned partial resources (including missing wan.applied).
-        native_off recovery && gf_probe_partial_owned &&
-            state=$(layout_state) ||
-            { reject "pending journal with unrecognized probe, service, or layout"; return 1; }
+        if [ "$mode" = cached ] && [ -n "$expected_cached" ]; then
+            native_off recovery && gf_probe_partial_owned ||
+                { reject "pending journal with unrecognized probe or service"; return 1; }
+            state=$expected_cached
+        else
+            native_off recovery && gf_probe_partial_owned &&
+                state=$(layout_state) ||
+                { reject "pending journal with unrecognized probe, service, or layout"; return 1; }
+        fi
         case "$state" in
             primary|fenced|fallback|wan-test|wan-fenced|lan-fenced|wan-test-pvid) ;;
             *) { reject "pending journal with unrecognized layout: $state"; return 1; };;
@@ -640,6 +663,8 @@ bq_dispatch() {
     case "${1:-}" in
         preflight) [ "$(control_intent)" = none ] && bq_preflight;;
         preflight-classify) [ "$(control_intent)" = none ] && bq_preflight classify;;
+        preflight-cached) [ "${GF_BOARD_QUAL_SOURCE:-0}" = 1 ] && [ "$#" -eq 2 ] &&
+            [ "$(control_intent)" = none ] && bq_preflight cached "$2";;
         preflight-local) [ "$(control_intent)" = none ] && gf_journal_normal_or_absent "$DATA/journal" && bq_preflight local && gf_l3_off;;
         verify-fallback-reset) fallback_reset_gate full;;
         verify-fallback-reset-l2) fallback_reset_gate l2-only;;
@@ -676,6 +701,8 @@ bq_dispatch() {
         verify-l3-fallback)
             native_off && owned_rules && gf_probe_available &&
                 { gf_l3_verify full || gf_l3_verify_lease_lost full; };;
+        verify-l3-fallback-kernel)
+            native_off && owned_rules && gf_probe_available;;
         verify-l3-fallback-dns-only)
             native_off && owned_rules && gf_probe_available &&
                 { gf_l3_verify dns-only || gf_l3_verify_lease_lost dns-only; };;
@@ -719,6 +746,9 @@ bq_dispatch() {
             fi;;
         verify-primary-ready-isolated)
             layout_matches fallback fenced || return 1
+            result=$(health) || return 1
+            case "$result" in ready|healthy|upstream-down) return 0;; *) return 1;; esac;;
+        verify-primary-ready-isolated-health)
             result=$(health) || return 1
             case "$result" in ready|healthy|upstream-down) return 0;; *) return 1;; esac;;
         verify-primary-wan)
@@ -776,6 +806,7 @@ bq_dispatch() {
             layout_matches wan-test && gf_l3_off && native_off &&
                 [ "$(health)" = healthy ] && control_matches;;
         verify-primary-forwarding) layout_matches primary && primary_forwarding;;
+        verify-primary-forwarding-only) primary_forwarding;;
         verify-writers-quiescent) ax53_vendor_quiescent;;
         commission-token)
             gf_commission_digest "$DATA" "$LIB" "";;
@@ -783,13 +814,15 @@ bq_dispatch() {
             printf 'offload_boot=%s\n' "$(gf_offload_boot_read "$DATA/offload-boot.conf" 2>/dev/null || echo invalid)"
             printf 'native_l3_boot=%s\n' "$(gf_native_l3_boot_read "$DATA/native-l3-boot.conf" 2>/dev/null || echo invalid)"
             if [ -e "$DATA/control.pending" ]; then echo control_transaction=pending; fi
-            if m=$(layout_state 2>/dev/null); then printf 'layout=%s\n' "$m"; fi
+            if [ -n "$GF_CONTROL_VID" ] && m=$(layout_state 2>/dev/null); then printf 'layout=%s\n' "$m"; fi
             if offload_off 2>/dev/null; then echo offload=off; else echo offload=active-or-unverified; fi
             if native_off 2>/dev/null; then echo native_services=off; else echo native_services=unverified; fi
             if gf_l3_off 2>/dev/null; then echo l3_fallback=off; else echo l3_fallback=active-or-unverified; fi
             printf 'dns_mode=%s\n' "$(gf_l3_dns_mode_active 2>/dev/null || echo off)"
             printf 'dhcp_pool_window=%s\n' "$(gf_fallback_dhcp_wait_ready 2>/dev/null && echo ready || echo held)"
-            if control_matches 2>/dev/null; then echo control=present; else echo control=unverified; fi;;
+            if [ -z "$GF_CONTROL_VID" ]; then echo control=unconfigured
+            elif control_matches 2>/dev/null; then echo control=present
+            else echo control=unverified; fi;;
         *) return 2;;
     esac
 }

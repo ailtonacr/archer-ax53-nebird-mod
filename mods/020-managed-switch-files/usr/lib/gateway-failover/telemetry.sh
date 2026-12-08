@@ -4,7 +4,19 @@
 # it is NOT a measurement of end-user client-observed downtime.
 
 gf_mono_now() {
-    LC_ALL=C awk 'NR==1 && $1~/^[0-9]+([.][0-9]+)?$/ {print $1; ok=1; exit} END {if(!ok) exit 1}' "${GF_CLOCK_FILE:-/proc/uptime}" 2>/dev/null
+    local tok s frac
+    IFS=' ' read -r tok _ < "${GF_CLOCK_FILE:-/proc/uptime}" 2>/dev/null || return 1
+    case "$tok" in
+        *.*.*) return 1;;
+        *.*)
+            s=${tok%%.*}
+            frac=${tok#*.}
+            case "$s" in ''|*[!0-9]*) return 1;; esac
+            case "$frac" in ''|*[!0-9]*) return 1;; esac;;
+        *)
+            case "$tok" in ''|*[!0-9]*) return 1;; esac;;
+    esac
+    printf '%s\n' "$tok"
 }
 
 gf_mono_now_safe() {
@@ -12,8 +24,47 @@ gf_mono_now_safe() {
 }
 
 gf_mono_diff_ms() {
-    LC_ALL=C awk -v t0="${1:-0}" -v t1="${2:-0}" 'BEGIN {
-        if (t0 !~ /^[0-9]+([.][0-9]+)?$/ || t1 !~ /^[0-9]+([.][0-9]+)?$/) { print 0; exit 0 }
+    local t0="${1:-0}" t1="${2:-0}" s0 f0 s1 f1 ds dms ms
+    case "$t0:$t1" in
+        *.*.*:*|*:*.*.*) printf '0\n'; return 0;;
+    esac
+    case "$t0" in
+        *.*) s0=${t0%%.*}; f0=${t0#*.};;
+        *) s0=$t0; f0='';;
+    esac
+    case "$t1" in
+        *.*) s1=${t1%%.*}; f1=${t1#*.};;
+        *) s1=$t1; f1='';;
+    esac
+    case "$s0" in ''|*[!0-9]*) printf '0\n'; return 0;; esac
+    case "$s1" in ''|*[!0-9]*) printf '0\n'; return 0;; esac
+    case "$f0" in *[!0-9]*) printf '0\n'; return 0;; esac
+    case "$f1" in *[!0-9]*) printf '0\n'; return 0;; esac
+    # Fast 32-bit-safe pure-shell path for standard <=3 fractional digits (/proc/uptime uses 2).
+    if [ "${#f0}" -le 3 ] && [ "${#f1}" -le 3 ] && [ "${#s0}" -le 9 ] && [ "${#s1}" -le 9 ]; then
+        while [ "${#f0}" -lt 3 ]; do f0="${f0}0"; done
+        while [ "${#f1}" -lt 3 ]; do f1="${f1}0"; done
+        while case "$s0" in 0[0-9]*) s0=${s0#0};; *) false;; esac; do :; done
+        while case "$s1" in 0[0-9]*) s1=${s1#0};; *) false;; esac; do :; done
+        case "$f0" in 00[0-9]) f0=${f0#00};; 0[0-9][0-9]) f0=${f0#0};; esac
+        case "$f1" in 00[0-9]) f1=${f1#00};; 0[0-9][0-9]) f1=${f1#0};; esac
+        if [ "$s1" -lt "$s0" ] || { [ "$s1" -eq "$s0" ] && [ "$f1" -le "$f0" ]; }; then
+            printf '0\n'
+            return 0
+        fi
+        ds=$((s1 - s0))
+        if [ "$ds" -le 2000000 ]; then
+            dms=$((f1 - f0))
+            if [ "$dms" -lt 0 ]; then
+                ds=$((ds - 1))
+                dms=$((dms + 1000))
+            fi
+            ms=$((ds * 1000 + dms))
+            printf '%s\n' "$ms"
+            return 0
+        fi
+    fi
+    LC_ALL=C awk -v t0="$t0" -v t1="$t1" 'BEGIN {
         d = (t1 - t0) * 1000
         if (d < 0) d = 0
         printf "%.0f\n", d + 0.5
@@ -54,13 +105,16 @@ gf_telemetry_emit() {
         printf 'ts=%s op=%s phase=%s step=%s rc=%s elapsed_ms=%s\n' \
             "$ts" "$op" "$phase" "$step" "$rc" "$elapsed_ms" >> "$log" 2>/dev/null || return 0
     fi
-    gf_telemetry_trim "$log"
+    _GF_TM_COUNT=$(( ${_GF_TM_COUNT:-0} + 1 ))
+    if [ $((_GF_TM_COUNT % 16)) -eq 1 ]; then
+        gf_telemetry_trim "$log"
+    fi
 }
 
 gf_step_phase() {
     local op="$1" step="$2"
     case "$op:$step" in
-        takeover:primary-layout|takeover:local-services-off|takeover:snapshot-profile)
+        takeover:primary-layout|takeover:local-services-off|takeover:snapshot-profile|takeover:prepare-firewall)
             printf 'prep\n';;
         takeover:fence-primary|takeover:verify-fenced)
             if [ "${GF_TM_SEEN_FENCE:-0}" = 0 ]; then
@@ -68,7 +122,7 @@ gf_step_phase() {
             else
                 printf 'cutover\n'
             fi;;
-        takeover:prepare-firewall|takeover:enable-local-wan|takeover:claim-gateway|takeover:start-routing|takeover:start-dns-dhcp)
+        takeover:enable-local-wan|takeover:claim-gateway|takeover:start-routing|takeover:start-dns-dhcp)
             printf 'cutover\n';;
         return:verify-fenced)
             if [ "${GF_TM_SEEN_RELEASE:-0}" = 0 ]; then

@@ -983,3 +983,92 @@ still requires B03 and authorized isolated recovery; production requires A–D.
   - Todos os gates físicos `A07`, `A10`–`A13`, `A15`, `A17`, `B03`, `B04` e `D01`–`D07`.
 - **Rollback e compatibilidade:**
   - Nenhuma alteração de formato em `/tp_data` em `board.conf`, `platform.conf`, `control.key`, `journal` ou recibos `commission`; `GF_FORCE_GLOBAL_SYNC=1` força `sync` global imediato se necessário diagnosticar `fsync` em UBIFS. Reversão completa de software via `git checkout 58e2378` ou manutenção no Build14 flashado.
+
+
+## Build16 — Otimização avançada do ASIC e do caminho crítico (pós-`a6d5ffa`)
+
+### 1. Baseline físico medido no Build15 (`a6d5ffa`) e metas Build16
+
+| Métrica | Build15 físico medido | Meta Build16 | Projeção pós-Build16 (double-scan mantido) |
+|---|---:|---:|---:|
+| Takeover total | 37,73 s | ≤ 15 s | ~13,0 s (`5` leituras ASIC) |
+| Failback total | 53,38 s | ≤ 20 s | ~14,2 s (`5` leituras ASIC) |
+| `internal_outage_est_ms` (takeover) | 21,185 s | ≤ 8 s | ~6,5 s (dependente de hardware ARM) |
+| `internal_outage_est_ms` (failback) | 25,664 s | ≤ 10 s | ~9,1 s (dependente de hardware ARM) |
+| Classificação ASIC individual | 2,85–3,08 s (varredura 2,13–2,20 s) | Reduzir overhead de fork/exec | `4 dmesg + 2 awk` (corte de ~220 execs/leitura) |
+| Detecção de falha (`interval=2`, `fail_samples=2`) | Não homologada | 3–5 s (`4 s`) | Viável com tick supervisionado ≤ 1,5–2,0 s |
+
+> Nota de método: projeções dependem de medição on-target na bancada ARMv7; `internal_outage_est_ms` segue rotulado explicitamente como estimativa interna do trecho de cutover no controlador, não substituindo medição externa nos clientes.
+
+### 2. Causa raiz da sobrecarga por leitura e mudanças implementadas
+
+1. **Coleta operacional unificada em lote único de 72 linhas (`scripts/collect-rtl-vlan-batch.sh`, `scripts/rtl-vlan-batch.awk`):**
+   - No Build15, uma classificação completa em `rtl-readback`/`collect-rtl-vlan-batch.sh` executava **233 processos externos** (incluindo `76 dmesg`, `38 awk`, `40 within_budget awk`, além de validações repetidas em subshells).
+   - `scan_operational()` agora consulta os 7 VIDs relevantes (`1 2 3 4 5 <control> 4094` -> 56 linhas), as 7 portas (`pvid` e `type` -> 14 linhas) e os 2 registradores globais (`0x07a9` ingress e `0x07aa` accept -> 2 linhas) em **1 lote por varredura** (**72 linhas `printk`**, bem abaixo do buffer circular de 256 linhas do kernel 4.4.60), validando âncora única, comparando as duas varreduras por `cmp -s` sob `flock -n -x 9` em `/var/run/switch-set.lock`, mantendo ABI hash em `$GF_RUN_ROOT/ax53-abi.verified` regular não-symlink e dispensando a passagem redundante do `rtl-snapshot.awk` dentro do coletor quando `--scoped-observation` já alimenta o chamador. Total por double-scan completo: **`4 dmesg + 2 awk`**.
+2. **Relógio monotônico e utilitários de lock em BusyBox `ash` puro (`telemetry.sh`, `process-lock.sh`):**
+   - Leitura direta de `/proc/uptime` em centésimos de segundo (`gf_mono_now`, `gf_mono_diff_ms`, `_gf_poll_elapsed_ms`, `gf_poll_expired`, `gf_poll_fresh`), segura para inteiros signed 32 bits (`#s <= 9`, `ds <= 2000000` com fallback `awk` acima de 2M s) e imune a literais octais `08`/`09` por remoção iterativa de zeros à esquerda via `case`.
+   - `gf_txn_ctx_consume` utiliza `gf_poll_fresh "$cts" "$max_age_ms"` (fail-closed diante de clock ilegível, rollback de relógio ou `$cts` malformado).
+   - Parsing de `/proc/$pid/stat` (`gf_proc_start`, `gf_proc_parent`) via expansão POSIX `${line##*) }` com `shift 1`/`shift 20` (suportando `comm` com espaços ou parênteses), além de leitura zero-fork em `gf_owner_state`, `gf_boot_id_read` e poda preguiçosa `% 16` em `gf_telemetry_emit`.
+3. **Execução em processo e deduplicação de assinatura (`rtl-ownership`, `rtl-readback`, `control-profile.sh`, `board-qualification`, `qualified-platform`):**
+   - `rtl-ownership` (`# AX53-OWNERSHIP-SOURCEABLE-V1`) consolida as 6 verificações individuais de `sha256sum` antes/depois em **1 chamada `sha256sum "$@"` multi-arquivo** (incluindo `journal`), carrega `vid1-transition.sh` sob demanda e roda em processo tanto a partir do `rtl-readback` (`# AX53-READBACK-SOURCEABLE-V1`) quanto do `rtl_write`/`rtl_write_batch` no `qualified-platform`.
+   - `control-profile.sh` inicializa `GF_CONTROL_*`/`GF_BOARD_ABI`/`GF_FIRMWARE_HASH` como string vazia e `board-qualification diagnostics` protege `layout_state`/`control_matches` quando `board.conf` não existe (`control=unconfigured`), evitando abort sob `set -eu`.
+4. **Caminho crítico, escrita em lote, estágio antecipado de DNS/firewall e handshake lock-bound `txn-ctx`:**
+   - **Handoff `gateway-failover.txn-ctx` (`process-lock.sh`, `ax53-failover`, `qualified-platform`):** gravado com `0600` e `mktemp` + `mv` somente quando `reconcile`/`transition` mantém `ax53-network.lock` ativo; codifica `owner_pid`, `owner_start`, `boot_id`, digest multi-arquivo de `board.conf`/`platform.conf`/`managed-switch/config`, journal esperado, layout ASIC e timestamp monotônico. Consumido e removido imediatamente (`rm -f`) em uso único sob o mesmo `lock/owner`, mesmo `boot_id`, mesmo journal (lido uma única vez antes do consume em `probe-primary`), mesmo digest e idade `< 3000 ms`. Limpo na aquisição de lock, `freeze_writers` e saída.
+   - **Escritas agrupadas (`rtl8367s.sh`, `qualified-platform`):** `_rtl_emit_batch` / `rtl_write_batch` pré-validam todos os pares `(node, cmd)` e dispositivos `/proc/driver/rtl8367s/{vlan,port}` antes de tomar `/var/run/switch-set.lock`, emitindo as escritas individuais sob uma única aquisição de lock e um `rtl_verify` terminal em `rtl_fence` (`3 -> 1` readback), `rtl_reconnect` (`2 -> 1`) e ramos de 2 escritas em `rtl_normalize_fence`. Todos os estados intermediários (`wan-fenced`, `lan-fenced`, `wan-test-pvid`) preservam isolamento L2/L3 monotônico e recuperam via `rtl_normalize_fence` / `boot-fallback-fence`.
+   - **`prepare-firewall` pré-fence e `dnsmasq.conf.staged` (`transition.sh`, `platform-l3.sh`, `qualified-platform`):** `gf_step takeover prepare-firewall` foi antecipado para a fase `prep` (antes de `fence-primary`), preparando regras `AX53GF_*` e pré-validando `dnsmasq.conf.staged` via `dnsmasq --test` enquanto o primário ainda encaminha clientes; em `start-dns-dhcp` o arquivo já estagiado é promovido atomicamente após `cmp -s`, e `gf_l3_stop_dns` remove `dnsmasq.conf.staged` incondicionalmente em falhas/rollback.
+   - **Journal de passos volátil no cutover vs. durável em recuperação:** `qualified-platform record_step` grava apenas na RAM (`/var/run`) para etapas transientes de cutover ao vivo (economizando ~24 `fsync`s em UBIFS por ciclo ida-volta, já que passos intermediários não servem para retomada cega) e mantém persistência durável `gf_transaction_step_record` (`fsync` em arquivo + diretório) para `snapshot-profile`, `reset-*`, `rebuild-fallback-l3*`, `promote-fallback-dhcp` e `restore-dns-dhcp` (incluindo `reset-enable-local-wan` no warm reboot em `state=fallback` em `fallback_reset_rebuild`).
+   - **Polling `controller_submit` e telemetria CLI (`ax53-failover`, `telemetry.sh`):** loop de 100 ms checa `/proc/$_ctrl_pid` e `gateway-failover.controller` em shell puro, executando `controller_identity` completo a cada 1 s (`% 10`); telemetria separa explicitamente `queue-delay:<cmd>`, `client-total:<cmd>` (`worker_ms=...`) e `pre_txn_ms=...` no resumo de transição.
+
+### 3. Matriz de Exclusividade de Escritores Stock e Auditoria `qca-ssdk.ko`
+
+| Alvo / Mecanismo analisado | Descoberta / Evidência (rootfs Build14 + kernel module) | Guard / Remediação Build16 | Status |
+|---|---|---|---|
+| `/lib/modules/4.4.60/qca-ssdk.ko` (`f7f8c2968a...`) | Desmontagem estática comprova que os 8 nós `/proc/driver/rtl8367s/{init,phy,vlan,port,mib,sgmii,lut,reg}` serializam chamadas individuais por mutex global `_1283` + `_raw_spin_lock_bh`; sem timers/workqueues/ioctls internos tocando RTL8367S; `ssdk_sh`/`mcsd`/`swconfig` atuam apenas no switch QCA interno (`dev_id=0`) | Mantidas escritas individuais por `printf ... > "$node"` sob `switch-set.lock` (`flock -n -x 9`) + `ax53-network.lock` | Verificado estaticamente; hardware **A12 pendente** |
+| Binários ELF no rootfs Build14 | Varredura integral de strings ELF: **0** referências a `rtl8367s` ou `switch-set.lock` fora do `qca-ssdk.ko` e utilitários shell gerenciados | Monitoramento contínuo em builds futuros via testes de rootfs | Verificado estaticamente |
+| `sbin/portspeed`, `etc/hotplug.d/iface/65-iptv` | Lacuna 1 & 2: mutadores stock de PHY/VLAN executavam sem consulta à guarda de failover/VLAN | Guards adicionados em `patch-gateway-vendor-guards.py` + `commission-profile.sh` (`AX53-COMMISSION-V8`) | Verificado no rootfs Build14 (`test-build16`) |
+| `etc/hotplug.d/switch/65-iptv` | Lacuna 3: adquiria `switch-set.lock` antes de consultar `ax53_vendor_vlan_allowed` | Guarda **pré-lock** adicionada antes de `lock()` (preservando verificação pós-lock) | Verificado (`lock_grabbed` negativo em `test-build16`) |
+| `etc/hotplug.d/iface/08-switch_lut` | Lacuna 4: usava guarda L3 em vez de `ax53_vendor_vlan_allowed` | Elevado para `ax53_vendor_vlan_allowed` + incluído em `AX53-COMMISSION-V8` | Verificado no rootfs Build14 |
+| `lib/switch/core_phy.sh` | `link_down_all_ports`, `link_up_all_ports` e `set_port_duplex` não verificavam exclusividade fora do init | Guards adicionados permitindo apenas `phyport owned_boot` sob `ax53-network.lock` + `arm.pending` | Verificado estaticamente no rootfs |
+| Leases órfãos & `board-adapter diagnostics` | Leases mortos `$pid.$start` atrasavam convergência; `diagnostics` concorria no lock | `ax53_vendor_quiescent` poda leases confirmadamente mortos sob `ax53-network.lock`; `diagnostics` cede `asic_sample=busy` | Coberto em `test-build16` |
+| Prova física de exclusividade (`writer_exclusivity`) | Apenas validação offline/estática executada nesta rodada | Token `writer_exclusivity=UNPROVEN` **preservado integralmente** até validação on-target em A12 | **Pendente físico (A12)** |
+
+### 4. Análise Formal das Estratégias 1–5 do Checklist 03
+
+- **Estratégia 1 (Baseline sem otimização de coleta/lote):** rejeitada — Build15 mediu 37,73 s takeover / 53,38 s failback devido a 233 execs por readback e 8–10 classificações por ciclo.
+- **Estratégia 2 (Lote unificado de 72 linhas + eliminação de forks mantendo double-scan completo + `cmp -s`):** **ADOTADA** como padrão Build16. Reduz cada classificação dupla de 233 para `4 dmesg + 2 awk` + execuções em processo, sem perder detecção de corrida/alteração concorrente entre as duas leituras do buffer `dmesg`.
+- **Estratégia 3 (Single-scan operacional no `rtl-full-diagnostic`):** **EXPLICITAMENTE DIFERIDA / NÃO HABILITADA** enquanto `writer_exclusivity=UNPROVEN` no hardware físico. Remover a segunda varredura antes de provar A12 on-target reduziria a proteção contra escritores concorrentes durante a captura no anel `dmesg`.
+- **Estratégia 4 (Remover `rtl_verify` pós-escrita):** rejeitada — viola contrato de verificação viva pós-mutação de hardware.
+- **Estratégia 5 (Otimização estrutural do caminho crítico mantendo invariantes):** **ADOTADA** em conjunto com a Estratégia 2 (`txn-ctx` single-use em RAM sob lock, `rtl_write_batch`, `prepare-firewall` pré-fence, `record_step` volátil somente para cutover ao vivo, dedup em processo no `qualified-platform`).
+
+### 5. Matriz de Classificação ASIC (Build15 vs. Build16)
+
+| Transição | Leituras Build15 | Leituras Build16 | Mapeamento etapa a etapa (Build16) |
+|---|---:|---:|---|
+| **Takeover (`manual-takeover` / `takeover`)** | **8** | **5** | **(1)** `reconcile` (`verify-return`, grava `txn-ctx` `stable:NORMAL primary`) -> `transition takeover` (`txn-ctx` `pending:takeover primary`, consumido em `preflight`: **0**; `snapshot-profile` `rtl_verify_txn`: **0**; `prepare-firewall` em `prep`: **0**) -> **(2)** `fence-primary` (`rtl_write_batch` 3 escritas + `rtl_verify fenced`) -> **(3)** `enable-local-wan` (`rtl_verify fallback`) -> `claim-gateway` (invalida `GF_TXN_ASIC_STATE`) -> **(4)** `start-routing` (`rtl_verify_txn fallback`) -> `start-dns-dhcp` (usa `dnsmasq.conf.staged`, invalida cache) -> **(5)** `verify-takeover` / `verify-fenced` |
+| **Failback (`manual-return` / `return`)** | **10** | **5** | **(1)** `reconcile` (`verify-return`, grava `txn-ctx` `stable:FAILOVER fallback`) -> `probe-primary` (lê journal vivo e consome `txn-ctx` uma vez + `verify-control`: **0**) -> `transition return` (`txn-ctx` `pending:return fallback`, consumido em `preflight`: **0**; `primary-ready-isolated`/`local-services-off`/`stop-dns`/`stop-routing`/`release-gateway` via `rtl_verify_txn` em processo: **0**) -> **(2)** `disable-local-wan` (`rtl_verify fenced`) -> **(3)** `open-primary-wan-test` (`rtl_verify wan-test`) -> **(4)** `verify-primary-wan` (`board-qualification` `layout_matches wan-test` + GF3 health, registra evidência `<3000ms`) -> **(5)** `reconnect-primary` (evidência `<3000ms` + `verify-primary-wan-health` + `rtl_write_batch` 2 escritas + `rtl_verify primary`) -> `verify-primary-forwarding` (`rtl_verify_txn primary`: **0**) |
+
+### 6. Drift-Report (Build15 `a6d5ffa` -> Build16), Evidências, Rollback e Bancada Cliente
+
+| Dimensão | Build15 (`a6d5ffa`) | Build16 (software pós-`a6d5ffa`) | Invariantes mantidas |
+|---|---|---|---|
+| Execuções por readback duplo | 233 execs externos | `4 dmesg + 2 awk` + helpers pure-shell/in-process | Double-scan + `cmp -s` + `flock -n -x 9` + ABI check preservados |
+| Classificações ASIC por ciclo | `8` takeover / `10` failback | **`5` takeover / `5` failback** | Readbacks vivos mantidos pós-setter, pós-DHCP e em WAN trial/recovery |
+| Preflight entre `reconcile`/`probe`/`transition` | Nova classificação completa por subcomando | `txn-ctx` efêmero em RAM (digest+boot+journal+lock `<3000ms`, unlink no uso) | Rejeita replay, symlink, expiração, rollback de clock, mudança de owner/journal/perfil |
+| Escritas multi-passo ASIC | `rtl_verify` após cada passo individual | `rtl_write_batch` sob 1 `switch-set.lock` + 1 `rtl_verify` final | Estados intermediários isolados e recuperáveis via `rtl_normalize_fence` |
+| `prepare-firewall` / `dnsmasq` | Após `fence-primary` (dentro do blackout) | `prepare-firewall` + `dnsmasq.conf.staged` pré-fence (`prep`) | Firewall neutro com `ip_forward=0`; promoção após `cmp -s`; cleanup em falha |
+| `record_step` | `fsync` em arquivo + diretório a cada passo (~24/ida-volta) | Volátil em RAM no cutover; durável mantido em `snapshot-profile`/`reset-*`/cold boot | Sem regressão em `boot-fallback-fence`, `boot-fallback-l3` ou warm-reboot `fallback` |
+| Polling de fila CLI (`controller_submit`) | `controller_identity` completo a cada 100 ms | Fast-path `/proc/$pid` + epoch em RAM + full check 1 s; split `queue-delay`/`worker_ms` | Detecta restart/substituição de supervisor sem competir por CPU na janela crítica |
+
+- **Evidência offline verificada após a última edição:**
+  - Revisão adversarial independente read-only concluída e re-verificada sobre todas as correções: **`0 CRITICAL, 0 HIGH, 0 MEDIUM`**.
+  - `make test-md5-fix test` em `ax53-recovery-toolchain:562548a` (`--network none`, rootfs Build14 montado `:ro`): **`RC=0`** em todas as suítes, incluindo `scripts/test-build16-asic-critical-path.sh` (`takeover=5 reads`, `failback=5 reads`, recuperação parcial `wan-fenced`/`lan-fenced`/`wan-test-pvid`, guardas `portspeed`/`65-iptv`/`08-switch_lut`/`core_phy`, negativos `txn-ctx` e `diagnostics`).
+  - Micro-benchmark sintético reprodutível (Docker x86 host, **não representa hardware ARM/ASIC real**): padrão Build15 **`239.6ms`** (`158+` execs `dmesg`/`awk`) vs. Build16 lote unificado **`26.9ms`** (`6` execs: `4 dmesg + 2 awk`).
+  - `qemu-arm` / `qemu-arm-static`: ausente no host e no container `ax53-recovery-toolchain:562548a`; execução direta ARMv7/BusyBox 1.19.4 segue dependendo de bancada real (**A13**).
+  - `python3 scripts/check-build-gate.py CHECKLIST.md --phase build`: **`RC=0`**. `BUILD` permanece `1`; nenhuma imagem `.bin` nova gerada.
+- **Rollback e compatibilidade:** nenhuma mudança de esquema em `/tp_data`; rollback imediato para a imagem Build15 preservada em `/home/ailton/projects/router_turbo/ax53-final-build15-a6d5ffa/output/Archer-AX53-Failover-final.bin` (SHA256 `fee9de184053ca2af1104efb2fc2c732cd73c5fdb868b99d859e8317c1a36f09`).
+- **Procedimento de bancada para medir indisponibilidade real percebida pelos clientes:**
+  1. Conectar estação cliente na LAN (`172.24.0.x`, porta LAN2–4 ou Wi-Fi isolado de bancada) com lease DHCP válida antes de disparar `manual-takeover` / `manual-return`.
+  2. Iniciar em paralelo na estação cliente antes da transição e manter até 10 s após `transition verified`:
+     - Sondagem ICMP a cada 100 ms com timestamp (`ping -i 0.1 -D 1.1.1.1` ou `fping -l -p 100 -D 172.24.0.1 1.1.1.1`);
+     - Sondagem DNS + handshake TCP periódicos a cada 200 ms para validar recuperação real de DNS (`@172.24.0.1`) e NAT/forwarding.
+  3. Registrar no syslog/`gateway-failover.telemetry` do AX53 os campos `total_ms`, `prep_ms`, `pre_txn_ms`, `internal_outage_est_ms`, `verify_ms`, `queue-delay` e `client-total`/`worker_ms`, comparando a janela medida de pacotes perdidos na estação contra `internal_outage_est_ms` e as metas `<= 8 s` (takeover) / `<= 10 s` (failback).

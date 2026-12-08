@@ -151,11 +151,15 @@ ax53_vendor_allowed() {
     fi
 }
 ax53_vendor_quiescent() {
-    local run="${GF_RUN_ROOT:-/var/run}" root dir pid start current
+    local run="${GF_RUN_ROOT:-/var/run}" root dir pid start current prune=0
     root="$run/gateway-failover.vendor"
     [ ! -L "$root" ] || return 1
     [ -e "$root" ] || return 0
     [ -d "$root" ] || return 1
+    if command -v gf_lock_owned_by_ancestor >/dev/null 2>&1 &&
+        gf_lock_owned_by_ancestor "$run/ax53-network.lock" >/dev/null 2>&1; then
+        prune=1
+    fi
     for dir in "$root/"*; do
         [ -e "$dir" ] || [ -L "$dir" ] || continue
         [ -d "$dir" ] && [ ! -L "$dir" ] || return 1
@@ -169,5 +173,7 @@ ax53_vendor_quiescent() {
             [ "$current" != "$start" ] || return 1
         elif [ -d "/proc/$pid" ]; then return 1
         fi
+        # Prune confirmed dead vendor lease directories when holding ax53-network.lock.
+        [ "$prune" -eq 0 ] || rmdir "$dir" 2>/dev/null || :
     done
 }
