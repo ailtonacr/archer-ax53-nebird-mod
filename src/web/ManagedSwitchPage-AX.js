@@ -251,8 +251,12 @@ export function openManagedSwitch() {
       if (!data || !["disabled","observe","lab","auto"].includes(data.mode) || !data.phase) throw new Error("Política indisponível");
       gateway=data;
       const dhcpLabel = data.dhcp_state ? " | DHCP: " + (data.dhcp_state === "held" ? "retido pós-reboot (L3/DNS ativo)" : data.dhcp_state) : "";
+      const probeDuration = Number.isInteger(data.probe_duration_ms) ? data.probe_duration_ms + " ms" : "não disponível";
+      const monitorPolicy = Number.isInteger(data.monitor_interval_s) ?
+        " | Cadência/amostras: " + (data.monitor_interval_s === 1 ? "500ms / 100ms sob suspeita" : data.monitor_interval_s + "s") + " / " + data.failure_threshold + " falhas / " +
+          data.recovery_threshold + " recuperação" + (data.suspect_elapsed_ms ? " | Suspeita: " + data.suspect_elapsed_ms + " ms" : "") : "";
       el.textContent="Política: "+data.mode+" | Estado registrado: "+data.phase+" | Adaptador: "+data.adapter+
-        " | Monitor: "+(data.running==="yes"?"em execução":"parado/não confirmado")+" | Sonda: "+(data.probe==="ready"?"pronto para teste WAN isolado (Internet não confirmada)":data.probe)+" | Amostra: "+data.freshness+" | Homologação: "+data.commissioned+" | Journal: "+data.journal+dhcpLabel;
+        " | Monitor: "+(data.running==="yes"?"em execução":"parado/não confirmado")+" | Sonda: "+(data.probe==="ready"?"pronto para teste WAN isolado (Internet não confirmada)":data.probe)+" ("+probeDuration+") | Amostra: "+data.freshness+monitorPolicy+" | Homologação: "+data.commissioned+" | Journal: "+data.journal+dhcpLabel;
     } catch(e) {
       el.textContent="Política não verificada: "+errMsg(e);
       throw e;

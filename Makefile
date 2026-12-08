@@ -25,6 +25,8 @@ $(TARGET): $(SRCS)
 test: test-firmware
 
 test-firmware:
+	sha256sum -c openwrt/gateway-failover/gf-health.sha256
+	$(PYTHON) scripts/test-gf-health-udp.py
 	for f in apply-mods.sh mods/011-devssh.sh mods/020-managed-switch.sh scripts/stamp-switch-build.sh scripts/test-stock-network-profile.sh; do bash -n "$$f" || exit 1; done
 	python3 -m py_compile scripts/patch-managed-switch-menu.py scripts/patch-gateway-vendor-guards.py scripts/build-metrics.py
 	node --input-type=module --check < src/web/ManagedSwitchPage-AX.js
@@ -44,6 +46,7 @@ test-firmware:
 	sh scripts/test-disarmed-boot.sh
 	sh scripts/test-control-autostart.sh
 	sh scripts/test-controller-queue.sh
+	sh scripts/test-build17-supervisor.sh
 	bash scripts/test-wan-dhcp-reconciliation.sh
 	bash scripts/test-transaction-profile.sh
 	bash scripts/test-commission-profile.sh
@@ -55,9 +58,10 @@ test-firmware:
 	bash scripts/test-offload-boot.sh
 	bash scripts/test-native-l3-boot.sh
 	bash scripts/test-wan-led-bridge.sh
-	for f in mods/020-managed-switch-files/usr/lib/gateway-failover/board-qualification mods/020-managed-switch-files/usr/lib/gateway-failover/rtl-readback mods/020-managed-switch-files/usr/lib/gateway-failover/rtl-ownership mods/020-managed-switch-files/usr/lib/gateway-failover/rtl-getter-probe openwrt/gateway-failover/* scripts/test-gateway-control.sh; do sh -n "$$f" || exit 1; done
+	for f in mods/020-managed-switch-files/usr/lib/gateway-failover/board-qualification mods/020-managed-switch-files/usr/lib/gateway-failover/rtl-readback mods/020-managed-switch-files/usr/lib/gateway-failover/rtl-ownership mods/020-managed-switch-files/usr/lib/gateway-failover/rtl-getter-probe openwrt/gateway-failover/*.sh openwrt/gateway-failover/*.cgi openwrt/gateway-failover/ax53-gateway-control.init scripts/test-gateway-control.sh scripts/test-build17-healthcheck.sh; do sh -n "$$f" || exit 1; done
 	bash scripts/test-gateway-control.sh
 	bash scripts/test-gateway-health-cgi.sh
+	bash scripts/test-build17-healthcheck.sh
 	bash scripts/test-health-auth-failures.sh
 	sh scripts/test-openwrt-control-runtime.sh
 	bash scripts/test-network-profile.sh

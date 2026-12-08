@@ -4,7 +4,7 @@
 fo_step() {
     phase=$1 count=$2 probe=$3 fail_limit=$4 recovery_limit=$5 auto_return=$6
     case "$phase:$probe" in
-        NORMAL:healthy|SUSPECT:healthy|NORMAL:local-reachable|SUSPECT:local-reachable) echo "NORMAL 0 none" ;;
+        NORMAL:healthy|SUSPECT:healthy|NORMAL:degraded|SUSPECT:degraded|NORMAL:local-reachable|SUSPECT:local-reachable) echo "NORMAL 0 none" ;;
         NORMAL:down|SUSPECT:down)
             count=$((count + 1))
             if [ "$count" -ge "$fail_limit" ]; then
@@ -29,15 +29,19 @@ fo_step() {
     esac
 }
 
-# A signed response is not proof of Internet or a qualified physical layout.
-fo_signed_probe() {
+# Peer health is an availability hint, not proof of Internet or physical ownership.
+fo_peer_health_classify() {
     case "$1:$2" in
         primary:healthy) case "$3" in 0) echo healthy;; 1) echo down;; *) echo unknown;; esac;;
+        primary:down) echo down;;
+        fallback:ready|fenced:ready) echo ready;;
+        primary:degraded) echo degraded;;
+        fallback:degraded|fenced:degraded) echo unknown;;
         primary:upstream-down) echo upstream-down;;
         # not-ready includes unsupported tools, FIB or configuration
-        # ambiguity. A valid HMAC authenticates that report, not a failure.
+        # ambiguity. A report on the control VLAN is not proof of failure.
         primary:not-ready) echo unknown;;
-        fallback:healthy|fallback:ready|fallback:upstream-down|fenced:healthy|fenced:ready|fenced:upstream-down) echo ready;;
+        fallback:healthy|fallback:upstream-down|fenced:healthy|fenced:upstream-down) echo ready;;
         *) echo unknown;;
     esac
 }
@@ -67,7 +71,7 @@ fo_wait_wan_trial() {
 fo_wan_indicator() {
     case "$1:$2" in
         primary:healthy|fallback:healthy) echo green;;
-        primary:down|primary:upstream-down|fallback:upstream-down) echo orange;;
+        primary:down|primary:degraded|primary:upstream-down|fallback:upstream-down) echo orange;;
         *) echo unknown;;
     esac
 }
@@ -77,4 +81,23 @@ fo_led_actions() {
         orange) printf '%s\n' WAN1_OFF WAN0_ON;;
         *) return 1;;
     esac
+}
+
+# Keep sampling and supervisor scheduling on the same cadence.
+# The integer interval is the recovery/observe period; auto NORMAL/SUSPECT
+# use the accelerated cadence only for the explicitly supported profile.
+fo_sample_period_ms() {
+    case "$1:$2:$3" in
+        auto:1:NORMAL) echo 500;;
+        auto:1:SUSPECT) if [ "$4" -gt 0 ]; then echo 100; else echo 500; fi;;
+        *) echo $(($2*1000));;
+    esac
+}
+
+fo_failure_window_ms() {
+    if [ "$1" = auto ] && [ "$2" -eq 1 ]; then
+        echo $((($3-1)*100))
+    else
+        echo $(($2*$3*1000))
+    fi
 }

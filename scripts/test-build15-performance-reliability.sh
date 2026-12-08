@@ -1057,7 +1057,7 @@ PATCH2
         { print }
     ' "$CLI" > "$local_cli"
     chmod +x "$local_cli"
-    printf 'mode=auto\ninterval=5\nfail_samples=6\nrecovery_samples=2\nauto_return=0\n' > "$GF_DATA_ROOT/gateway-failover/config"
+    printf 'mode=auto\ninterval=1\nfail_samples=3\nrecovery_samples=30\nauto_return=0\n' > "$GF_DATA_ROOT/gateway-failover/config"
     printf 'enabled\n' > "$GF_DATA_ROOT/gateway-failover/wan-led.conf"
     setup_cold_boot
     printf '70.00 15.00\n' > "$GF_CLOCK_FILE"
@@ -1087,8 +1087,9 @@ RL
     grep -qx 'WAN1_ON' "$GF_DATA_ROOT/ledcli.calls" || fail "5h ledcli did not render WAN1_ON"
     # Advance healthy ticks in mode=auto dns-only (auto_return=0) before manual-return (no --confirmed-local-lab)!
     printf 'healthy\n' > "$GF_DATA_ROOT/mock.health"
-    for ts in 75.00 80.00 85.00; do
-        printf '%s 16.00\n' "$ts" > "$GF_CLOCK_FILE"
+    for n in $(seq 1 31); do
+        ts=$(awk 'NR==1 {print int($1)+1}' "$GF_CLOCK_FILE")
+        printf '%s.00 16.00\n' "$ts" > "$GF_CLOCK_FILE"
         PATH="$tmp/cb-e2e-bin:$PATH" sh "$local_cli" tick-auto supervised >/dev/null || fail "5h healthy tick-auto at $ts failed"
     done
     [ "$(cat "$GF_DATA_ROOT/gateway-failover/journal")" = pending:takeover ] || fail "5h auto_return=0 unexpectedly transitioned"

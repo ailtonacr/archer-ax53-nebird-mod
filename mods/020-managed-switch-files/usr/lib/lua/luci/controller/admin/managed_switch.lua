@@ -176,7 +176,9 @@ local function gateway_status()
     if rc ~= 0 then return nil, "gateway status unavailable" end
     local data, allowed = {}, {
         mode=true, phase=true, consecutive=true, probe=true, action=true,
-        last_sample=true, first_sample=true, adapter=true, journal=true, freshness=true, running=true, commissioned=true, auto_return=true,
+        last_sample=true, first_sample=true, probe_duration_ms=true, suspect_elapsed_ms=true,
+        monitor_interval_s=true, failure_threshold=true, recovery_threshold=true,
+        adapter=true, journal=true, freshness=true, running=true, commissioned=true, auto_return=true,
         dhcp_state=true, recovery_stage=true,
     }
     for line in output:gmatch("[^\r\n]+") do
@@ -193,7 +195,7 @@ local function gateway_status()
         return nil, "invalid gateway status"
     end
     local freshness = {disabled=true, never=true, recent=true, stale=true}
-    local probes = {unknown=true, healthy=true, ready=true, down=true, ["upstream-down"]=true,
+    local probes = {unknown=true, healthy=true, ready=true, down=true, degraded=true, ["upstream-down"]=true,
         ["local-reachable"]=true, ["local-unreachable"]=true}
     local actions = {none=true, takeover=true, ["return"]=true, blocked=true}
     local journals = {none=true, ["stable:NORMAL"]=true, ["stable:FAILOVER"]=true,
@@ -208,12 +210,37 @@ local function gateway_status()
     if (data.dhcp_state ~= nil and not dhcp_states[data.dhcp_state])
         or (data.recovery_stage ~= nil and not recovery_stages[data.recovery_stage]) then
         return nil, "invalid gateway status fields" end
-    for _, key in ipairs({"consecutive", "first_sample", "last_sample"}) do
-        local value = data[key]
-        if not value or #value > 9 or not value:match("^%d+$") then return nil, "invalid sample field" end
-        data[key] = tonumber(value)
+    local consecutive = data.consecutive
+    if not consecutive or #consecutive > 4 or not consecutive:match("^%d+$") then
+        return nil, "invalid sample field"
     end
-    if data.first_sample > data.last_sample then return nil, "invalid sample chronology" end
+    data.consecutive = tonumber(consecutive)
+    local function monotonic_seconds(value)
+        if not value or #value > 13 then return nil end
+        local whole, fraction = value:match("^(%d+)%.?(%d*)$")
+        if not whole or (#whole > 1 and whole:sub(1, 1) == "0") then return nil end
+        if value:find("%.") and fraction == "" then return nil end
+        if #fraction > 3 then return nil end
+        return tonumber(value)
+    end
+    data.first_sample = monotonic_seconds(data.first_sample)
+    data.last_sample = monotonic_seconds(data.last_sample)
+    if data.first_sample == nil or data.last_sample == nil or data.first_sample > data.last_sample then
+        return nil, "invalid sample chronology"
+    end
+    if data.probe_duration_ms ~= nil then
+        if #data.probe_duration_ms > 5 or not data.probe_duration_ms:match("^%d+$") then
+            return nil, "invalid probe duration"
+        end
+        data.probe_duration_ms = tonumber(data.probe_duration_ms)
+    end
+    for _, key in ipairs({"suspect_elapsed_ms", "monitor_interval_s", "failure_threshold", "recovery_threshold"}) do
+        local value = data[key]
+        if value ~= nil then
+            if #value > 9 or not value:match("^%d+$") then return nil, "invalid monitor policy field" end
+            data[key] = tonumber(value)
+        end
+    end
     return data
 end
 

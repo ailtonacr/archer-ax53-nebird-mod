@@ -1,4 +1,4 @@
-# Persistent desired control policy. Never print the authentication key.
+# Persistent desired control policy. Control-VLAN reachability is not cryptographic identity.
 gf_control_autostart_read() {
     local f="$1" value
     [ ! -L "$f" ] || return 1
@@ -31,13 +31,13 @@ gf_control_topology_ok() {
         [ "$(gf_native_l3_boot_read "$data/native-l3-boot.conf")" = l2-only ] &&
         [ "$(gf_offload_boot_read "$data/offload-boot.conf")" = software-only ]
 }
-# Authentication is a separate requirement for arming, not for L2 boot.
+# Enrollment is bounded by the control topology and existing physical qualification.
 gf_control_enrollment_ok() {
-    gf_control_topology_ok "$1" && gf_health_key_ok "$1/control.key"
+    gf_control_topology_ok "$1"
 }
 # Upgrade an already enrolled legacy board profile only while no live
 # ownership references its digest. The immutable legacy copy is retained.
-# The peer's network profile, address, key and HMAC contract do not change.
+# Legacy key material is not changed or used by the new healthcheck path.
 gf_control_migrate_board_abi() (
     umask 077
     local data="$1" file="$1/board.conf" backup="$1/board.conf.legacy" f
@@ -161,7 +161,8 @@ gf_normal_boot_policy_valid() {
         END {
             if(bad||n!=5||v["mode"]!~/^(auto|lab)$/||v["auto_return"]!~/^[01]$/)exit 1
             for(i in v)if(i!="mode"&&i!="auto_return"&&
-                (v[i]!~/^[1-9][0-9]*$/||length(v[i])>4||v[i]<2||v[i]>3600))exit 1
+                (v[i]!~/^[1-9][0-9]*$/||length(v[i])>4||v[i]<1||v[i]>3600))exit 1
+            if(v["fail_samples"]<2||v["recovery_samples"]<2)exit 1
         }' "$f"
 }
 gf_normal_boot_policy_stage() (

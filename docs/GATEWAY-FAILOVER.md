@@ -1093,3 +1093,112 @@ still requires B03 and authorized isolated recovery; production requires A–D.
 A contagem 5/5 e projeções 13,0/14,2 s do primeiro commit não são metas garantidas da revisão final. Medir latência ARM e blackout de clientes; o custo do readback final depende também da validade do handoff. Os gates físicos permanecem inalterados. Build15 instalado e rollback preservado. Nenhuma imagem Build16 gerada.
 
 **Evidência final da revisão complementar:** suíte integral Docker offline (2 CPU/2 GiB, rootfs Build14 somente leitura) RC=0; teste CLI nominal 6/7, negativos de frescor e falha silenciosa, sete estados warm reboot e upgrade V7/V8 aprovados. Microbenchmark sintético x86 247,4 ms vs 26,5 ms; não é latência ARM. Log: /tmp/ax53-build16-resume.uBoaUe/final-suite.log. Revisão direta complementar ChatGPT; não houve novo subagente adversarial independente nesta rodada.
+
+## Build17 — GF UDP nativo e monitor autônomo (2026-12-08)
+
+### Estado atual e incidente de origem
+
+Build16 instalado: commit 2d0a9fd55d79fcf0059ed50276ec3c4fe225ef63,
+takeover 12,66 s e failback 20,55 s manuais, outage interno estimado
+5,45/9,72 s, ASIC aproximadamente 730 ms por classificação.
+No incidente de perda do Proxmox, houve cinco consultas GF3 RC12 de até
+7,18 s, com gaps superiores a 18 s. O timeout e a janela de reset de 15 s
+podiam impedir acumular seis amostras; não se comprovou causa única.
+O candidato HTTP simples posterior (orçamento 300 ms) foi substituído antes
+de implantação pelo UDP nativo. O OpenWrt já recebeu GF17; o AX53 ainda
+executa Build16. Não existe imagem Build17 nesta revisão.
+
+### Contrato definitivo
+
+- Origem AX53 192.168.250.1, destino OpenWrt 192.168.250.2, VLAN99, UDP 18765.
+  Consulta de um byte P; resposta ASCII exata HEALTHY, DEGRADED,
+  UPSTREAM_DOWN, READY ou NOT_READY. Servidor persistente procd, cliente
+  nativo ARMv7 com socket conectado e um exec por consulta. Deadline
+  monotônico de 50 ms; sem HTTP/CGI/wget/HMAC/nonce no caminho novo.
+- O cache OpenWrt é publicado atomicamente em RAM, TTL 3000 ms, monitor
+  em background aproximadamente 1 s; estado ausente/inválido/expirado
+  retorna NOT_READY. Forwarding, presença do firewall, configuração,
+  FIB, listeners DNS/DHCP e ping WAN são sinais de saúde, não provas
+  end-to-end de NAT ou de transação DHCP/DNS. READY permite ensaio WAN
+  isolado, não reconexão imediata da LAN. Perfil fixo primary .100–.249,
+  fallback .60–.89, validado nos dois lados.
+- VLAN99 e firewall são a fronteira de confiança, não autenticação
+  criptográfica. Um dispositivo comprometido nessa VLAN pode falsificar
+  a resposta. GF3 TCP/CGI legado no OpenWrt é exclusivamente compatibilidade
+  Build16 e rollback. A chave antiga permanece até encerrar essa janela.
+- UDP indisponível sozinho não autoriza takeover. Confirmação LAN independente
+  exige rota direta para 172.24.0.1 em br-lan, origem 172.24.0.2 e ping com
+  orçamento 80+20 ms. Resposta LAN implica DEGRADED, sem takeover;
+  deadline ou resumo explícito zero respostas implica down; erro local,
+  rota errada, resposta inválida e NOT_READY ficam unknown. Carrier eth1
+  CPU-facing é apenas telemetria, não prova do PHY LAN1.
+- DEGRADED: NORMAL, contador zero, LED laranja, sem takeover ou autorização
+  de failback. UPSTREAM_DOWN: laranja, sem takeover; não equivale a morte
+  do gateway. No fallback, READY/HEALTHY/UPSTREAM_DOWN podem indicar
+  readiness isolada, mas o ensaio WAN precisa confirmar HEALTHY e as
+  verificações físicas. Unknown delega a indicação stock.
+- Auto com intervalo base 1 s: NORMAL 500 ms, SUSPECT com falhas 100 ms,
+  três amostras consecutivas por padrão, janela mínima 200 ms da primeira
+  à última, recuperação 30 amostras e pelo menos 30 s. Configurável 3–5
+  falhas e 30–3600 amostras de retorno. Cadência compartilhada entre
+  worker/supervisor; start-to-start desconta tempo da própria consulta,
+  gap de scheduler >3 s reinicia sequência. Atraso real, locks e preflight
+  podem impedir cumprir a meta de detecção subsegundo. Perfil antigo
+  5/6/24 não é migrado silenciosamente.
+- Estável NORMAL/FAILOVER: heartbeat não lê ASIC repetidamente. Decisão
+  de takeover faz recheck completo; transições exigem recibo runtime,
+  full preflight, fencing, journal e double-readback. Perfil de monitor
+  alterado somente desarmado/lab e sem supervisor, com invalidação durável
+  de ambos os recibos antes da publicação. Novo ciclo manual obrigatório.
+
+### Evidência física e implantação servidor-primeiro
+
+OpenWrt x86-64 atualizado; listeners TCP e UDP restritos à .2:18765,
+regra separada ax53_control_health_udp permite somente zona ax53ctrl,
+origem .1, destino .2; TCP GF3 original preservado. fw4 check PASS,
+cache HEALTHY, rota WAN inalterada. Backup real privado no Ubuntu e no
+OpenWrt, diretório anterior preservado. AX53 Build16 retornou
+GF3 available healthy e stable:NORMAL, monitor já parado. Cliente ARM
+temporário com hash conferido: 100/100 HEALTHY, 290 ms totais, média
+2,9 ms incluindo shell/exec, relógio /proc/uptime resolução 10 ms.
+Consulta Ubuntu LAN .113 -> .2 UDP retornou RC12. Isso não prova isolamento
+WAN/NetBird, deadline ARM sob silêncio, cadência completa ou takeover
+automático Build17. A revisão do cliente LAN desta rodada não altera o
+servidor OpenWrt já implantado. Procedimento e rollback em
+openwrt/gateway-failover/README.md e Obsidian.
+
+### Revisão adversarial final — ChatGPT, sem agentes auxiliares
+
+| Achado | Correção e regressão |
+|---|---|
+| Carrier CPU podia votar down mesmo com UDP saudável | Apenas telemetria; teste carrier=down com HEALTHY e LAN viva |
+| Ping usava interface em vez de IP e RC1 genérico era down | FIB direta, origem .2; erro local/rota indevida unknown; teste real de classificação com fixtures |
+| Política temporal não invalidava recibos | Remoção durável dos recibos antes de save_policy; CLI recusa autorização antiga até novo ciclo manual |
+| Cadência duplicada entre worker e supervisor | Funções comuns fo_sample_period_ms/fo_failure_window_ms; loop supervisor real com clock/worker fixture e overrun |
+| Script SSH validava apenas build gate | Aplica também install gate do tracker atual, repete lock e hash antes de sysupgrade |
+| Documentação misturava draft HTTP, Build14/16 e evidência atual | Contrato único nesta seção; histórico anterior mantido; gates de imagem e congelamento resetados para candidato 17 |
+
+### Drift-Report Build16 → Build17
+
+| Dimensão | Build16 | Build17 | Evidência residual |
+|---|---|---|---|
+| Health | GF3 dinâmico HMAC, 7 s | UDP 50 ms, cache TTL 3 s | silêncio/timeout físico ARM |
+| Cadência | 5 s, 6 falhas | 500/100 ms, 3 falhas, 200 ms mínimos | supervisor PID1 e cadência sob carga no AX53 |
+| Degradação | classificação antiga | laranja, sem takeover | LED físico e falhas reais DNS/DHCP/ISP |
+| ASIC | leitura completa em supervisão | estável sem ASIC, transições full preflight | exclusividade de escritores/PHY |
+| Failback | 24 x 5 s | 30 s mínimos, ensaio WAN isolado | ciclo real e falha durante retorno |
+| Imagem | Build16 instalado e rollback verificado | código candidato, sem .bin | congelamento, build, reextração, recovery B03, D01–D07 |
+
+### Validação e limites
+
+Suite offline integral e teste do supervisor em fixture, sem executar
+mutações no hardware. Testes UDP reais x86 loopback: p50 0,430 ms,
+máximo 0,572 ms (50), silêncio 50,847 ms; ARM/QEMU p50 7,088 ms,
+máximo 7,238 ms (10). Testes CLI cobrem falha intermitente, três sondas
+de 7 s sem reset, gap real, takeover rápido, recheck de recuperação,
+30 s failback, compensação RC42 e degradação; suíte inclui 164 injeções
+ordinais, journal/boot/ownership, DHCP e LED. Supervisor novo usa loop
+real com identidade PID1/clock/workers adaptados, não teste físico.
+Não confundir revisão individual com revisão por outro agente nem
+declarar cobertura física integral. B03, B04, A07/A10–A13/A15/A17 e D01–D07
+continuam sujeitos aos critérios físicos. Nenhum flash autorizado nesta rodada.

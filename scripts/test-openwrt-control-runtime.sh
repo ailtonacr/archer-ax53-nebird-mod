@@ -65,8 +65,25 @@ ip() {
         *) return 99;;
     esac
 }
+(
+    tmp=$(mktemp -d)
+    trap 'rm -rf "$tmp"' EXIT
+    GF_OWRT_UDP_TABLE="$tmp/udp"
+    GF_OWRT_TCP_TABLE="$tmp/tcp"
+    pidof() { [ "$1" = dnsmasq ]; }
+    printf 'header\n 0: 010018AC:0035 00000000:0000 07\n 1: 00000000:0043 00000000:0000 07\n' > "$GF_OWRT_UDP_TABLE"
+    printf 'header\n 0: 010018AC:0035 00000000:0000 0A\n' > "$GF_OWRT_TCP_TABLE"
+    gf_owrt_lan_services_ready
+    : > "$GF_OWRT_TCP_TABLE"
+    if gf_owrt_lan_services_ready; then exit 1; fi
+    printf 'header\n 0: 010018AC:0035 00000000:0000 0A\n' > "$GF_OWRT_TCP_TABLE"
+    printf 'header\n 0: 010018AC:0035 00000000:0000 07\n' > "$GF_OWRT_UDP_TABLE"
+    if gf_owrt_lan_services_ready; then exit 1; fi
+)
 gf_owrt_forwarding() { echo "$FORWARD"; }
 gf_owrt_firewall_present() { [ "$FW" = 1 ]; }
+SERVICES=1
+gf_owrt_lan_services_ready() { [ "$SERVICES" = 1 ]; }
 ping() { [ "$1" = -I ] && [ "$2" = "$WAN_IP" ] || return 2; case "$PING" in good) return 0;; down) return 1;; error) return 2;; esac; }
 
 gf_owrt_control_ready
@@ -107,9 +124,33 @@ done
 WAN_ROUTE=good
 PING=down; [ "$(gf_owrt_primary_state)" = upstream-down ]
 PING=error; [ "$(gf_owrt_primary_state)" = not-ready ]; PING=good
-FORWARD=0; [ "$(gf_owrt_primary_state)" = not-ready ]; FORWARD=1
-FW=0; [ "$(gf_owrt_primary_state)" = not-ready ]; FW=1
+FORWARD=0; [ "$(gf_owrt_primary_state)" = degraded ]; [ "$(gf_owrt_primary_state_legacy)" = not-ready ]; FORWARD=1
+FW=0; [ "$(gf_owrt_primary_state)" = degraded ]; FW=1
+SERVICES=0; [ "$(gf_owrt_primary_state)" = degraded ]; SERVICES=1
 WAN_DEV=br-lan; [ "$(gf_owrt_primary_state)" = not-ready ]; WAN_DEV=eth0
+
+# GF3 rollback remains dynamic when no primary pool is configured in its
+# optional platform profile; Build17 loads an explicit local health profile.
+DHCP_START=50
+[ "$(gf_owrt_lan_pool)" = "172.24.0.50-172.24.0.199" ]
+DHCP_START=100
+profile=$(mktemp)
+trap 'rm -f "$profile"' EXIT INT TERM
+cat > "$profile" <<'PROFILE'
+primary_pool_start=172.24.0.100
+primary_pool_end=172.24.0.249
+fallback_pool_start=172.24.0.60
+fallback_pool_end=172.24.0.89
+PROFILE
+gf_owrt_health_profile_load "$profile"
+gf_owrt_pool_compatible
+DHCP_START=60; [ "$(gf_owrt_primary_state)" = not-ready ]; DHCP_START=100
+sed 's/primary_pool_start=172.24.0.100/primary_pool_start=172.24.0.120/' "$profile" > "$profile.changed"
+if gf_owrt_health_profile_load "$profile.changed"; then exit 1; fi
+rm -f "$profile.changed"
+sed 's/fallback_pool_start=172.24.0.60/fallback_pool_start=172.24.0.200/' "$profile" > "$profile.bad"
+if gf_owrt_health_profile_load "$profile.bad"; then exit 1; fi
+rm -f "$profile.bad"
 
 # BusyBox ip without -d fallback
 (

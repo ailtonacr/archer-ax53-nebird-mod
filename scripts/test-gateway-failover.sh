@@ -9,12 +9,23 @@ assert() {
     actual=$(fo_step "$@")
     [ "$actual" = "$expected" ] || { echo "FAIL expected $expected got $actual" >&2; exit 1; }
 }
+[ "$(fo_sample_period_ms auto 1 NORMAL 0)" = 500 ]
+[ "$(fo_sample_period_ms auto 1 SUSPECT 0)" = 500 ]
+[ "$(fo_sample_period_ms auto 1 SUSPECT 1)" = 100 ]
+[ "$(fo_sample_period_ms auto 1 RECOVERY 1)" = 1000 ]
+[ "$(fo_sample_period_ms observe 1 SUSPECT 1)" = 1000 ]
+[ "$(fo_sample_period_ms auto 5 SUSPECT 1)" = 5000 ]
+[ "$(fo_failure_window_ms auto 1 3)" = 200 ]
+[ "$(fo_failure_window_ms auto 1 5)" = 400 ]
+[ "$(fo_failure_window_ms auto 5 6)" = 30000 ]
 assert 'NORMAL 0 none' NORMAL 0 healthy 6 24 0
 assert 'NORMAL 0 none' SUSPECT 0 local-reachable 6 24 0
 assert 'SUSPECT 1 none' NORMAL 0 down 6 24 0
 assert 'SUSPECT 5 none' SUSPECT 4 down 6 24 0
 assert 'SUSPECT 6 takeover' SUSPECT 5 down 6 24 0
 assert 'SUSPECT 0 none' SUSPECT 5 upstream-down 6 24 0
+assert 'NORMAL 0 none' SUSPECT 5 degraded 6 24 1
+assert 'NORMAL 0 none' NORMAL 0 degraded 6 24 1
 assert 'SUSPECT 0 none' SUSPECT 5 local-unreachable 6 24 0
 assert 'NORMAL 0 none' SUSPECT 5 healthy 6 24 0
 assert 'RECOVERY 24 none' RECOVERY 23 ready 6 24 0
@@ -24,22 +35,34 @@ assert 'FAILOVER 0 none' RECOVERY 23 healthy 6 24 1
 assert 'SUSPECT 0 none' SUSPECT 5 ready 6 24 1
 for tuple in 'primary healthy 0 healthy' 'primary healthy 1 down' 'primary healthy 2 unknown' 'primary ready 0 unknown' 'primary upstream-down 0 upstream-down' 'primary not-ready 0 unknown' 'fallback healthy 0 ready' 'fallback ready 0 ready' 'fallback upstream-down 0 ready' 'fallback not-ready 0 unknown' 'fenced healthy 0 ready' 'unknown healthy 0 unknown' 'wan-test healthy 0 unknown'; do
     set -- $tuple
-    [ "$(fo_signed_probe "$1" "$2" "$3")" = "$4" ] || exit 1
+    [ "$(fo_peer_health_classify "$1" "$2" "$3")" = "$4" ] || exit 1
 done
-assert 'SUSPECT 0 none' SUSPECT 5 "$(fo_signed_probe primary not-ready 0)" 6 24 1
-assert 'SUSPECT 0 none' SUSPECT 5 "$(fo_signed_probe primary healthy 2)" 6 24 1
+assert 'SUSPECT 0 none' SUSPECT 5 "$(fo_peer_health_classify primary not-ready 0)" 6 24 1
+assert 'SUSPECT 0 none' SUSPECT 5 "$(fo_peer_health_classify primary healthy 2)" 6 24 1
 assert 'ERROR 0 none' ERROR 0 healthy 6 24 1
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT INT TERM
 export GF_ETC_ROOT="$ROOT/mods/020-managed-switch-files/etc" GF_DATA_ROOT="$tmp/data" GF_RUN_ROOT="$tmp/run" GF_LIB_ROOT="$tmp/lib"
 export GF_CLOCK_FILE="$tmp/clock"
 echo 100 > "$GF_CLOCK_FILE"
-advance() { echo $(($(cat "$GF_CLOCK_FILE") + 5)) > "$GF_CLOCK_FILE"; }
+advance() {
+    awk 'NR==1{t=$1} END{printf "%.2f\n",t+5}' "$GF_CLOCK_FILE" > "$tmp/clock.next"
+    mv "$tmp/clock.next" "$GF_CLOCK_FILE"
+}
+advance_fast() {
+    awk 'NR==1{t=$1} END{printf "%.2f\n",t+0.10}' "$GF_CLOCK_FILE" > "$tmp/clock.next"
+    mv "$tmp/clock.next" "$GF_CLOCK_FILE"
+}
 tick() { advance; sh "$CLI" tick; }
 mkdir -p "$GF_LIB_ROOT"
 cp -R "$LIB/"* "$GF_LIB_ROOT/"
 chmod +x "$GF_LIB_ROOT/board-adapter"
 sh "$CLI" init
+sed -e 's/^interval=1$/interval=5/' \
+    -e 's/^fail_samples=3$/fail_samples=6/' \
+    -e 's/^recovery_samples=30$/recovery_samples=24/' \
+    "$GF_DATA_ROOT/gateway-failover/config" > "$tmp/config"
+mv "$tmp/config" "$GF_DATA_ROOT/gateway-failover/config"
 sh "$CLI" status | grep -qx 'mode=disabled'
 sh "$CLI" tick
 [ ! -f "$GF_RUN_ROOT/gateway-failover.state" ]
@@ -87,7 +110,24 @@ case "$1" in
  verify-isolated) [ -f "$GF_DATA_ROOT/isolated" ];;
  recover-primary) [ -f "$GF_DATA_ROOT/isolated" ] && : > "$GF_DATA_ROOT/recovered-primary";;
  commission-token) printf "%064d\n" 0;;
- probe-primary) printf "probe\n" >> "$GF_DATA_ROOT/probe-calls"; cat "$GF_DATA_ROOT/probe";;
+  probe-primary)
+      if [ -f "$GF_DATA_ROOT/probe-delay" ]; then
+          delay=$(cat "$GF_DATA_ROOT/probe-delay")
+          awk -v delay="$delay" 'NR==1{printf "%.2f\n",$1+delay}' "$GF_CLOCK_FILE" > "$GF_CLOCK_FILE.next"
+          mv "$GF_CLOCK_FILE.next" "$GF_CLOCK_FILE"
+          rm -f "$GF_DATA_ROOT/probe-delay"
+      fi
+      printf "probe\n" >> "$GF_DATA_ROOT/probe-calls"
+      if [ -f "$GF_DATA_ROOT/probe-return-after" ]; then
+          checks=$(cat "$GF_DATA_ROOT/probe-return-count" 2>/dev/null || echo 0)
+          checks=$((checks+1))
+          printf '%s\n' "$checks" > "$GF_DATA_ROOT/probe-return-count"
+          if [ "$checks" -ge "$(cat "$GF_DATA_ROOT/probe-return-after")" ]; then
+              cat "$GF_DATA_ROOT/probe-return-health"
+              exit 0
+          fi
+      fi
+      cat "$GF_DATA_ROOT/probe";;
  wan-indicator) printf "wan\n" >> "$GF_DATA_ROOT/wan-calls"; cat "$GF_DATA_ROOT/wan-color";;
  *) exit 1;;
 esac
@@ -115,6 +155,12 @@ sh "$CLI" remove-control-linux --confirmed-local-lab
 sh "$CLI" recover-control-linux --confirmed-local-lab
 if sh "$CLI" restore-control-boot --confirmed-local-lab; then exit 1; fi
 sh "$CLI" set-lab --confirmed-local-lab
+if sh "$CLI" set-monitor-policy 1 2 30; then exit 1; fi
+sh "$CLI" set-monitor-policy 1 3 30
+advance() {
+    awk 'NR==1{t=$1} END{printf "%.2f\n",t+1}' "$GF_CLOCK_FILE" > "$tmp/clock.next"
+    mv "$tmp/clock.next" "$GF_CLOCK_FILE"
+}
 if sh "$CLI" restore-control-boot; then exit 1; fi
 sh "$CLI" restore-control-boot --confirmed-local-lab
 sh "$CLI" cleanup-control-boot --confirmed-local-lab
@@ -151,9 +197,85 @@ rm "$GF_DATA_ROOT/compensated-return"
 sh "$CLI" manual-return --confirmed-local-lab
 echo healthy > "$GF_DATA_ROOT/probe"
 grep -qx stable:NORMAL "$GF_DATA_ROOT/gateway-failover/journal"
+# Changing monitoring timings must invalidate a previously completed lab cycle.
+sh "$CLI" set-monitor-policy 1 4 30
+[ ! -e "$GF_DATA_ROOT/gateway-failover/lab-return.digest" ]
+[ ! -e "$GF_DATA_ROOT/gateway-failover/commissioned.digest" ]
+if sh "$CLI" authorize-auto --validated-local-lab; then exit 1; fi
+sh "$CLI" set-monitor-policy 1 3 30
+sh "$CLI" manual-takeover --confirmed-local-lab
+echo ready > "$GF_DATA_ROOT/probe"
+sh "$CLI" manual-return --confirmed-local-lab
+echo healthy > "$GF_DATA_ROOT/probe"
 sh "$CLI" authorize-auto --validated-local-lab
 sh "$CLI" set-auto
 sh "$CLI" status --verify | grep -qx 'commissioned=yes'
+# A peer recovery at the takeover decision boundary cancels the transition.
+: > "$GF_RUN_ROOT/gateway-failover.telemetry"
+echo down > "$GF_DATA_ROOT/probe"
+printf '4\n' > "$GF_DATA_ROOT/probe-return-after"
+rm -f "$GF_DATA_ROOT/probe-return-count"
+for n in 1 2 3 4; do tick; done
+grep -qx stable:NORMAL "$GF_DATA_ROOT/gateway-failover/journal"
+grep -q 'reason=takeover-recheck' "$GF_RUN_ROOT/gateway-failover.telemetry"
+rm -f "$GF_DATA_ROOT/probe-return-after" "$GF_DATA_ROOT/probe-return-count"
+# Long healthy observation is read-only; intermittent failures reset rather
+# than accumulate across a valid healthy sample.
+echo healthy > "$GF_DATA_ROOT/probe"
+for n in $(seq 1 30); do tick; done
+grep -qx stable:NORMAL "$GF_DATA_ROOT/gateway-failover/journal"
+grep -q '^NORMAL 0 healthy none ' "$GF_RUN_ROOT/gateway-failover.state"
+echo down > "$GF_DATA_ROOT/probe"
+tick
+tick
+grep -q '^SUSPECT 2 down none ' "$GF_RUN_ROOT/gateway-failover.state"
+echo healthy > "$GF_DATA_ROOT/probe"
+tick
+grep -q '^NORMAL 0 healthy none ' "$GF_RUN_ROOT/gateway-failover.state"
+# Reproduce slow Build16 probes: seven seconds of query execution must not be
+# mistaken for scheduler delay or reset the consecutive-down counter.
+: > "$GF_RUN_ROOT/gateway-failover.telemetry"
+echo down > "$GF_DATA_ROOT/probe"
+for n in 1 2; do
+    echo 7 > "$GF_DATA_ROOT/probe-delay"
+    tick
+    [ "$(awk 'NR==1{print $2}' "$GF_RUN_ROOT/gateway-failover.state")" -eq "$n" ] ||
+        { echo "FAIL slow probe reset consecutive count at sample $n" >&2; exit 1; }
+done
+echo 7 > "$GF_DATA_ROOT/probe-delay"
+tick
+grep -qx stable:FAILOVER "$GF_DATA_ROOT/gateway-failover/journal"
+grep -q 'reason=deadline-gap' "$GF_RUN_ROOT/gateway-failover.telemetry" && {
+    echo "FAIL slow probe recorded a scheduler-gap reset" >&2; exit 1;
+}
+echo ready > "$GF_DATA_ROOT/probe"
+for n in $(seq 1 31); do tick; done
+sh "$CLI" manual-return
+echo healthy > "$GF_DATA_ROOT/probe"
+# Exercise SUSPECT retries at 100ms and verify an intervening healthy result
+# breaks the consecutive-failure sequence without takeover.
+echo down > "$GF_DATA_ROOT/probe"
+tick
+advance_fast; sh "$CLI" tick
+[ "$(awk 'NR==1{print $2}' "$GF_RUN_ROOT/gateway-failover.state")" -eq 2 ]
+grep -qx stable:NORMAL "$GF_DATA_ROOT/gateway-failover/journal"
+echo healthy > "$GF_DATA_ROOT/probe"
+advance_fast; sh "$CLI" tick
+grep -q '^NORMAL 0 healthy none ' "$GF_RUN_ROOT/gateway-failover.state"
+
+# A real scheduling gap beyond the confirmation window resets continuity and
+# keeps the current down sample as sample one.
+: > "$GF_RUN_ROOT/gateway-failover.telemetry"
+echo down > "$GF_DATA_ROOT/probe"
+tick
+awk 'NR==1{printf "%.2f\n",$1+4}' "$GF_CLOCK_FILE" > "$tmp/clock.next"
+mv "$tmp/clock.next" "$GF_CLOCK_FILE"
+sh "$CLI" tick
+grep -q 'reason=deadline-gap' "$GF_RUN_ROOT/gateway-failover.telemetry"
+grep -q '^SUSPECT 1 down none ' "$GF_RUN_ROOT/gateway-failover.state"
+echo healthy > "$GF_DATA_ROOT/probe"
+tick
+grep -q '^NORMAL 0 healthy none ' "$GF_RUN_ROOT/gateway-failover.state"
 # Only fixture copies of the LED renderer/daemon identity are substituted.
 # The real policy runner must reuse exactly one qualified probe.
 cat >> "$GF_LIB_ROOT/wan-led-bridge.sh" <<'EOF'
@@ -178,10 +300,15 @@ grep -q ' stable:NORMAL [0-9]* green$' "$led_state"
 echo upstream-down > "$GF_DATA_ROOT/probe"
 advance; sh "$CLI" tick-auto supervised
 grep -q ' orange$' "$led_state"
+echo degraded > "$GF_DATA_ROOT/probe"
+for n in 1 2 3 4; do advance; sh "$CLI" tick-auto supervised; done
+grep -q ' orange$' "$led_state"
+grep -q '^NORMAL 0 degraded none ' "$GF_RUN_ROOT/gateway-failover.state"
+grep -qx stable:NORMAL "$GF_DATA_ROOT/gateway-failover/journal"
 echo unknown > "$GF_DATA_ROOT/probe"
 advance; sh "$CLI" tick-auto supervised
 [ ! -e "$led_state" ]
-[ "$(wc -l < "$GF_DATA_ROOT/led-calls")" -eq 2 ]
+[ "$(wc -l < "$GF_DATA_ROOT/led-calls")" -eq 6 ]
 echo healthy > "$GF_DATA_ROOT/probe"
 touch "$GF_DATA_ROOT/led-fail"
 advance; sh "$CLI" tick-auto supervised
@@ -193,24 +320,32 @@ echo ready > "$GF_DATA_ROOT/probe"
 echo unknown > "$GF_DATA_ROOT/wan-color"
 advance; sh "$CLI" tick-auto supervised
 [ ! -e "$led_state" ]
-[ "$(wc -l < "$GF_DATA_ROOT/led-calls")" -eq 3 ]
-[ "$(wc -l < "$GF_DATA_ROOT/wan-calls")" -eq 1 ]
+[ "$(wc -l < "$GF_DATA_ROOT/led-calls")" -eq 7 ]
+[ ! -e "$GF_DATA_ROOT/wan-calls" ]
 # Readiness is not WAN health: only the independent qualified adapter
 # result can publish a fallback observation, and no extra primary probe.
 : > "$GF_DATA_ROOT/probe-calls"
 echo green > "$GF_DATA_ROOT/wan-color"
-advance; sh "$CLI" tick-auto supervised
+advance; sh "$CLI" wan-led-refresh supervised
 grep -q ' stable:FAILOVER [0-9]* green$' "$led_state"
-[ "$(wc -l < "$GF_DATA_ROOT/probe-calls")" -eq 1 ]
+[ "$(wc -l < "$GF_DATA_ROOT/wan-calls")" -eq 1 ]
+[ ! -s "$GF_DATA_ROOT/probe-calls" ]
 echo orange > "$GF_DATA_ROOT/wan-color"
-advance; sh "$CLI" tick-auto supervised
+advance; sh "$CLI" wan-led-refresh supervised
 grep -q ' stable:FAILOVER [0-9]* orange$' "$led_state"
 rm "$GF_DATA_ROOT/wan-color"
-advance; sh "$CLI" tick-auto supervised
-[ ! -e "$led_state" ]
+advance; sh "$CLI" wan-led-refresh supervised || :
+[ -f "$led_state" ]
+printf '192.00 16.00\n' > "$GF_CLOCK_FILE"
+(
+    . "$GF_LIB_ROOT/process-lock.sh"
+    . "$GF_LIB_ROOT/wan-led-bridge.sh"
+    if gf_led_observation "$led_state" stable:FAILOVER "$(gf_boot_id_current)" 192; then exit 1; fi
+)
+printf '192\n' > "$GF_CLOCK_FILE"
 grep -q '^RECOVERY .* ready ' "$GF_RUN_ROOT/gateway-failover.state"
 # Return to the original test baseline through the real recovery policy.
-for n in $(seq 1 25); do tick; done
+for n in $(seq 1 31); do tick; done
 sh "$CLI" manual-return
 echo healthy > "$GF_DATA_ROOT/probe"
 advance; sh "$CLI" tick-auto supervised
@@ -226,37 +361,62 @@ tick
 for n in 1 2 3 4 5 6 7; do sh "$CLI" tick; done
 grep -qx stable:NORMAL "$GF_DATA_ROOT/gateway-failover/journal"
 grep -q '^SUSPECT 1 ' "$GF_RUN_ROOT/gateway-failover.state"
-for n in 1 2 3 4 5; do tick; done
+tick
 grep -qx stable:NORMAL "$GF_DATA_ROOT/gateway-failover/journal"
+tick
 tick
 grep -qx 'stable:FAILOVER' "$GF_DATA_ROOT/gateway-failover/journal"
 echo ready > "$GF_DATA_ROOT/probe"
-for n in $(seq 1 25); do tick; done
+for n in $(seq 1 31); do tick; done
 grep -qx 'stable:FAILOVER' "$GF_DATA_ROOT/gateway-failover/journal"
 sh "$CLI" manual-return
 grep -qx 'stable:NORMAL' "$GF_DATA_ROOT/gateway-failover/journal"
 echo down > "$GF_DATA_ROOT/probe"
 for n in 1 2 3 4 5 6 7; do tick; done
 echo ready > "$GF_DATA_ROOT/probe"
-for n in $(seq 1 25); do tick; done
+for n in $(seq 1 31); do tick; done
 sh "$CLI" set-auto-return 1
-for n in $(seq 1 25); do tick; done
+for n in $(seq 1 31); do tick; done
 grep -qx 'stable:NORMAL' "$GF_DATA_ROOT/gateway-failover/journal"
 # Distinct result 42 is committed only as a verified fallback.
 sh "$CLI" manual-takeover --confirmed-local-lab
 grep -qx 'stable:FAILOVER' "$GF_DATA_ROOT/gateway-failover/journal"
 : > "$GF_DATA_ROOT/compensated-return"
-for n in $(seq 1 25); do tick; done
+for n in $(seq 1 31); do tick; done
 grep -qx 'stable:FAILOVER' "$GF_DATA_ROOT/gateway-failover/journal"
 grep -q '^FAILOVER 0 ' "$GF_RUN_ROOT/gateway-failover.state"
 rm "$GF_DATA_ROOT/compensated-return"
-for n in $(seq 1 25); do tick; done
+for n in $(seq 1 31); do tick; done
 grep -qx 'stable:NORMAL' "$GF_DATA_ROOT/gateway-failover/journal"
 echo healthy > "$GF_DATA_ROOT/probe"
 # An old runtime phase must not win over a verified durable journal.
 printf 'FAILOVER 0 unknown none 0 0 auto:5:6:24:1\n' > "$GF_RUN_ROOT/gateway-failover.state"
 tick
 grep -q '^NORMAL ' "$GF_RUN_ROOT/gateway-failover.state"
+# Three samples at 100ms cadence meet the 200ms minimum window.
+echo down > "$GF_DATA_ROOT/probe"
+tick
+advance_fast; sh "$CLI" tick
+grep -q '^SUSPECT 2 down none ' "$GF_RUN_ROOT/gateway-failover.state"
+advance_fast; sh "$CLI" tick
+grep -qx stable:FAILOVER "$GF_DATA_ROOT/gateway-failover/journal"
+echo ready > "$GF_DATA_ROOT/probe"
+for n in $(seq 1 31); do tick; done
+grep -qx stable:NORMAL "$GF_DATA_ROOT/gateway-failover/journal"
+echo healthy > "$GF_DATA_ROOT/probe"
+tick
+# A long scheduling pause resets continuity, but the current down sample is
+# retained as the first sample of a fresh confirmation window.
+echo down > "$GF_DATA_ROOT/probe"
+tick
+awk 'NR==1{printf "%.2f\n",$1+4}' "$GF_CLOCK_FILE" > "$tmp/clock.next"
+mv "$tmp/clock.next" "$GF_CLOCK_FILE"
+sh "$CLI" tick
+grep -q 'reason=deadline-gap' "$GF_RUN_ROOT/gateway-failover.telemetry"
+grep -q '^SUSPECT 1 down none ' "$GF_RUN_ROOT/gateway-failover.state"
+echo healthy > "$GF_DATA_ROOT/probe"
+tick
+grep -q '^NORMAL 0 healthy none ' "$GF_RUN_ROOT/gateway-failover.state"
 mkdir "$GF_RUN_ROOT/ax53-network.lock"
 if sh "$CLI" tick; then echo "FAIL concurrent tick" >&2; exit 1; fi
 rmdir "$GF_RUN_ROOT/ax53-network.lock"
@@ -370,7 +530,7 @@ if ax53_vendor_allowed; then echo "vendor writer allowed in auto" >&2; exit 1; f
 )
 
 # Native LED command plan is a pure policy; never operate actual LEDs here.
-for tuple in 'primary healthy green' 'primary down orange' 'primary upstream-down orange' 'primary ready unknown' 'primary local-reachable unknown' 'fallback healthy green' 'fallback upstream-down orange' 'fallback ready unknown' 'fallback unknown unknown'; do
+for tuple in 'primary healthy green' 'primary down orange' 'primary degraded orange' 'primary upstream-down orange' 'primary ready unknown' 'primary local-reachable unknown' 'fallback healthy green' 'fallback upstream-down orange' 'fallback ready unknown' 'fallback unknown unknown'; do
     set -- $tuple
     [ "$(fo_wan_indicator "$1" "$2")" = "$3" ] || exit 1
 done

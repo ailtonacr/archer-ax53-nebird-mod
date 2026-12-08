@@ -84,6 +84,20 @@ fi
 preflight() {
     local state="" handoff_journal="" handoff_state="" ctx_file="$RUN/gateway-failover.txn-ctx"
     [ "${QUAL}" = gf_qual ] || [ -x "$QUAL" ] || return 1
+    if [ "${GF_BQ_MONITOR:-0}" = 1 ] && [ "${GF_QP_CMD:-}" = probe-primary ] &&
+        [ "$QUAL" = gf_qual ]; then
+        case "$(gf_journal_read "$DATA/journal" 2>/dev/null || :)" in
+            stable:NORMAL|stable:FAILOVER) ;;
+            *) return 1;;
+        esac
+        gf_managed_profile_matches "${GF_DATA_ROOT:-/tp_data}/managed-switch/config" || return 1
+        gf_control_load "$DATA/board.conf" || return 1
+        control=$(gf_qual control-vid) || return 1
+        [ "$control" = "$GF_CONTROL_VID" ] && gf_layout primary "$control" >/dev/null || return 1
+        gf_l3_load "$DATA/platform.conf" && gf_build17_pool_profile_valid || return 1
+        GF_BQ_CONFIG_LOADED=1
+        return 0
+    fi
     case "${GF_QP_CMD:-}" in
         takeover) handoff_journal=pending:takeover handoff_state=primary;;
         return) handoff_journal=pending:return handoff_state=fallback;;
@@ -126,7 +140,7 @@ preflight() {
     { [ -x /usr/sbin/ip ] || command -v ip >/dev/null 2>&1; } &&
         { [ -x /usr/sbin/dnsmasq ] || command -v dnsmasq >/dev/null 2>&1; } &&
         command -v iptables >/dev/null 2>&1 || return 1
-    gf_l3_load "$DATA/platform.conf" || return 1
+    gf_l3_load "$DATA/platform.conf" && gf_build17_pool_profile_valid || return 1
     GF_BQ_CONFIG_LOADED=1
 }
 

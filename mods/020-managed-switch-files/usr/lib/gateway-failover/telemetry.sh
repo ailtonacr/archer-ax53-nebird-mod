@@ -111,6 +111,25 @@ gf_telemetry_emit() {
     fi
 }
 
+gf_telemetry_link_change() {
+    [ "${GF_TELEMETRY_DISABLED:-0}" != 1 ] || return 0
+    local state="$1" run="${GF_RUN_ROOT:-/var/run}" file tmp previous=unknown
+    case "$state" in up|down|unknown) ;; *) return 1;; esac
+    file="$run/gateway-failover.primary-link"
+    if [ -f "$file" ] && [ ! -L "$file" ]; then
+        IFS= read -r previous < "$file" || previous=unknown
+        case "$previous" in up|down|unknown) ;; *) previous=unknown;; esac
+    fi
+    [ "$previous" != "$state" ] || return 0
+    tmp=$(mktemp "$file.tmp.XXXXXX" 2>/dev/null) || return 0
+    if printf '%s\n' "$state" > "$tmp" && chmod 0600 "$tmp" && mv "$tmp" "$file"; then
+        gf_telemetry_emit link primary-trunk "carrier-$state" 0 0 \
+            "from=$previous to=$state reason=carrier-change"
+    else
+        rm -f "$tmp" 2>/dev/null || :
+    fi
+}
+
 gf_step_phase() {
     local op="$1" step="$2"
     case "$op:$step" in

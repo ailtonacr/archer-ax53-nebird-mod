@@ -3,6 +3,11 @@
 # gateway dynamically from native Linux routes/interfaces and UCI — completely
 # decoupled from AX53's contingency WAN profile.
 
+gf_owrt_monotonic_ms() {
+    awk '{split($1,t,"."); printf "%.0f\n", t[1]*1000+substr(t[2] "000",1,3)}' \
+        "${GF_OWRT_CLOCK_FILE:-/proc/uptime}"
+}
+
 gf_owrt_link_check() {
     local dev="$1" link vlan_cfg="${GF_OWRT_VLAN_CONFIG:-/proc/net/vlan/config}" vlan_dir="${GF_OWRT_VLAN_DIR:-/proc/net/vlan}" sys_net="${GF_OWRT_SYS_NET:-/sys/class/net}"
     if link=$(ip -d link show dev "$dev" 2>/dev/null); then
@@ -156,15 +161,57 @@ gf_owrt_route_matches() {
 # Read OpenWrt's own active LAN DHCP pool from UCI (optional operational info;
 # if GF_PRIMARY_POOL_START/END happen to be configured locally, also checks match).
 gf_owrt_lan_pool() {
-    local start limit
+    local start limit expected_start expected_end
     start=$(uci -q get dhcp.lan.start 2>/dev/null) || return 1
     limit=$(uci -q get dhcp.lan.limit 2>/dev/null) || return 1
-    LC_ALL=C awk -v s="$start" -v n="$limit" -v first="${GF_PRIMARY_POOL_START:-}" -v last="${GF_PRIMARY_POOL_END:-}" '
+    expected_start=${GF_PRIMARY_POOL_START:-}
+    expected_end=${GF_PRIMARY_POOL_END:-}
+    LC_ALL=C awk -v s="$start" -v n="$limit" -v first="$expected_start" -v last="$expected_end" '
         BEGIN{
             if(!(s~/^[1-9][0-9]?[0-9]?$/ && n~/^[1-9][0-9]?[0-9]?$/ && s+n-1<=254)) exit 1
             lo=sprintf("172.24.0.%d", s); hi=sprintf("172.24.0.%d", s+n-1)
             if(first!="" && last!="" && (lo!=first || hi!=last)) exit 1
             printf "%s-%s\n", lo, hi
+        }' </dev/null
+}
+
+gf_owrt_health_profile_load() {
+    local row
+    [ -f "$1" ] && [ ! -L "$1" ] && [ "$(wc -c < "$1")" -le 1024 ] || return 1
+    row=$(LC_ALL=C awk -F= '
+        /^#/ || /^$/ {next}
+        NF!=2 || $1!~/^(primary_pool_start|primary_pool_end|fallback_pool_start|fallback_pool_end)$/ || seen[$1]++ {bad=1;next}
+        {v[$1]=$2}
+        function host(s,a){return s~/^172[.]24[.]0[.](0|[1-9][0-9]?[0-9]?)$/ && split(s,a,".")==4 && a[4]>0 && a[4]<255}
+        function num(s,a){split(s,a,".");return ((a[1]*256+a[2])*256+a[3])*256+a[4]}
+        END {
+            if(bad||!seen["primary_pool_start"]||!seen["primary_pool_end"]||
+                !seen["fallback_pool_start"]||!seen["fallback_pool_end"]||
+                !host(v["primary_pool_start"])||!host(v["primary_pool_end"])||
+                !host(v["fallback_pool_start"])||!host(v["fallback_pool_end"]))exit 1
+            p0=num(v["primary_pool_start"]);p1=num(v["primary_pool_end"])
+            f0=num(v["fallback_pool_start"]);f1=num(v["fallback_pool_end"])
+            if(v["primary_pool_start"]!="172.24.0.100"||v["primary_pool_end"]!="172.24.0.249"||
+                v["fallback_pool_start"]!="172.24.0.60"||v["fallback_pool_end"]!="172.24.0.89"||
+                p0>p1||f0>f1||(p0<=f1&&f0<=p1))exit 1
+            print v["primary_pool_start"],v["primary_pool_end"],v["fallback_pool_start"],v["fallback_pool_end"]
+        }' "$1") || return 1
+    set -- $row
+    [ "$#" -eq 4 ] || return 1
+    GF_PRIMARY_POOL_START=$1 GF_PRIMARY_POOL_END=$2 GF_POOL_START=$3 GF_POOL_END=$4
+    return 0
+}
+
+gf_owrt_pool_compatible() {
+    local primary
+    primary=$(gf_owrt_lan_pool) || return 1
+    [ -n "${GF_POOL_START:-}" ] && [ -n "${GF_POOL_END:-}" ] || return 0
+    LC_ALL=C awk -F'[-.]' -v p="$primary" -v f0="$GF_POOL_START" -v f1="$GF_POOL_END" '
+        function num(s,a){split(s,a,".");return ((a[1]*256+a[2])*256+a[3])*256+a[4]}
+        BEGIN{
+            split(p,r,"-");if(length(r)!=2)exit 1
+            p0=num(r[1]);p1=num(r[2]);a=num(f0);b=num(f1)
+            exit !(p0<=p1&&a<=b&&(p1<a||b<p0))
         }' </dev/null
 }
 
@@ -182,9 +229,10 @@ gf_owrt_operational_info() {
     printf 'wan=%s,gw=%s,pool=%s\n' "$cidr" "$gw" "$pool"
 }
 
-gf_owrt_primary_state() {
-    local dev proto addr wan_cidr wan_ip gw target rc
-    [ "$(gf_owrt_forwarding)" = 1 ] && gf_owrt_firewall_present && gf_owrt_lan_pool >/dev/null || { echo not-ready; return; }
+gf_owrt_primary_state_legacy() {
+    local dev proto addr wan_cidr wan_ip gw rc
+    [ "$(gf_owrt_forwarding)" = 1 ] && gf_owrt_firewall_present &&
+        gf_owrt_pool_compatible || { echo not-ready; return; }
     dev=$(gf_owrt_wan_device) || { echo not-ready; return; }
     proto=$(uci -q get network.wan.proto) || { echo not-ready; return; }
     case "$proto" in dhcp|static|pppoe) ;; *) echo not-ready; return;; esac
@@ -198,15 +246,42 @@ gf_owrt_primary_state() {
     gw=$(gf_owrt_default_gateway "$dev" "$wan_cidr") || { echo not-ready; return; }
     [ -n "$gw" ] || { echo ready; return; }
     gf_owrt_route_matches "$gw" "$wan_ip" "" "" "$dev" || { echo not-ready; return; }
-    if ping -I "$wan_ip" -c 1 -W 1 "$gw" >/dev/null 2>&1; then :
+    gf_owrt_route_matches 1.1.1.1 "$wan_ip" "" "$gw" "$dev" &&
+        gf_owrt_route_matches 1.1.1.1 172.24.0.2 br-lan "$gw" "$dev" ||
+        { echo not-ready; return; }
+    if ping -I "$wan_ip" -c 1 -W 1 1.1.1.1 >/dev/null 2>&1; then :
     else rc=$?; [ "$rc" -eq 1 ] && echo upstream-down || echo not-ready; return; fi
-    for target in 1.1.1.1 8.8.8.8; do
-        gf_owrt_route_matches "$target" "$wan_ip" "" "$gw" "$dev" &&
-            gf_owrt_route_matches "$target" 172.24.0.2 br-lan "$gw" "$dev" || { echo not-ready; return; }
-        if ping -I "$wan_ip" -c 1 -W 1 "$target" >/dev/null 2>&1; then
-            [ "$(gf_owrt_wan_cidr "$dev")" = "$wan_cidr" ] || { echo not-ready; return; }
-            echo healthy; return
-        else rc=$?; [ "$rc" -eq 1 ] || { echo not-ready; return; }; fi
-    done
-    echo upstream-down
+    [ "$(gf_owrt_wan_cidr "$dev")" = "$wan_cidr" ] || { echo not-ready; return; }
+    echo healthy
+}
+
+# Runtime service readiness without contacting an external DNS server.
+# A listener is a readiness signal, not end-to-end DHCP/DNS proof.
+gf_owrt_lan_services_ready() {
+    pidof dnsmasq >/dev/null 2>&1 || return 1
+    LC_ALL=C awk '
+        FNR==1 {next}
+        $2~/^(00000000|010018AC):0035$/ {dns=1}
+        $2~/^(00000000|010018AC):0043$/ {dhcp=1}
+        END {exit !(dns&&dhcp)}
+    ' "${GF_OWRT_UDP_TABLE:-/proc/net/udp}" &&
+    LC_ALL=C awk '
+        $2~/^(00000000|010018AC):0035$/ && $4=="0A" {dns=1}
+        END {exit !dns}
+    ' "${GF_OWRT_TCP_TABLE:-/proc/net/tcp}"
+}
+
+gf_owrt_primary_state() {
+    local state forwarding
+    gf_owrt_pool_compatible || { echo not-ready; return; }
+    forwarding=$(gf_owrt_forwarding) || { echo not-ready; return; }
+    case "$forwarding" in
+        0) echo degraded; return;;
+        1) ;;
+        *) echo not-ready; return;;
+    esac
+    gf_owrt_firewall_present || { echo degraded; return; }
+    gf_owrt_lan_services_ready || { echo degraded; return; }
+    state=$(gf_owrt_primary_state_legacy) || { echo not-ready; return; }
+    printf '%s\n' "$state"
 }

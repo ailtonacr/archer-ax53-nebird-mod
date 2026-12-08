@@ -39,7 +39,7 @@ gf_owrt_health_handle() (
         gf_hex_eq "$mac" "$expected" || deny
     fi
     gf_owrt_control_ready || unavailable
-    state=$(gf_owrt_primary_state) || unavailable
+    state=$(gf_owrt_primary_state_legacy) || unavailable
     case "$state" in ready|healthy|upstream-down|not-ready) ;; *) unavailable;; esac
     if [ "$proto" = GF3 ]; then
         info=$(gf_owrt_operational_info 2>/dev/null) || info="-"

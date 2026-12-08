@@ -1,0 +1,3 @@
+b1582d553cce419cdbc631563e1cd8359a08596334d03e886cb3d6eeff10ec11  src/gf-health.c
+9f2bf0533ebf97645caf56db08d60f8230dc5ad7a3e2aee1e100cfe44bc810df  mods/020-managed-switch-files/usr/lib/gateway-failover/gf-health
+e9d113b432455cbbc47c02b49f64221c7f1e0d3886c02eba217ec14b22c8eb35  openwrt/gateway-failover/gf-health-x86_64

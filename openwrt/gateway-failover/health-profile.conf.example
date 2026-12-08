@@ -1,0 +1,5 @@
+# Must match the AX53 platform.conf fallback pool and OpenWrt dhcp.lan pool.
+primary_pool_start=172.24.0.100
+primary_pool_end=172.24.0.249
+fallback_pool_start=172.24.0.60
+fallback_pool_end=172.24.0.89

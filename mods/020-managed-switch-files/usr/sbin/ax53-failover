@@ -56,7 +56,7 @@ read_conf() {
     else
         init
     fi
-    mode=disabled interval=5 fail_samples=6 recovery_samples=24 auto_return=0
+    mode=disabled interval=1 fail_samples=3 recovery_samples=30 auto_return=0
     seen=""
     while IFS='=' read -r key value || [ -n "$key$value" ]; do
         case "$key" in ""|\#*) continue;; esac
@@ -81,8 +81,13 @@ read_conf() {
         case "$num" in ''|0*|*[!0-9]*) die "invalid positive integer";; esac
         [ "${#num}" -le 4 ] && [ "$num" -le 3600 ] || die "out of range"
     done
-    [ "$interval" -ge 2 ] || die "interval too short"
+    [ "$interval" -ge 1 ] || die "interval too short"
     [ "$fail_samples" -ge 2 ] && [ "$recovery_samples" -ge 2 ] || die "insufficient hysteresis"
+}
+monitor_policy_safe() {
+    [ "$interval" -eq 1 ] &&
+        [ "$fail_samples" -ge 3 ] && [ "$fail_samples" -le 5 ] &&
+        [ "$recovery_samples" -ge 30 ] && [ "$recovery_samples" -le 3600 ]
 }
 acquire() {
     local admin_wait="" admin_id="" attempts=0 rc=0 background=0 t0="" t1="" dt_ms=0
@@ -95,7 +100,7 @@ acquire() {
         gf_admin_waiting_present "$RUN" && exit 75
     else
     case "${requested_command:-}" in
-        stop-monitor|set-lab|set-auto|set-observe|set-disabled|set-auto-return|manual-takeover|manual-return|authorize-auto|set-network-profile|set-wan-led-policy|set-control-boot-policy|set-offload-boot-policy|set-native-l3-boot-policy|reconcile-normal|reconcile-fallback|recover-isolated|recover-primary|recover-normal|restore-*|install-vid1|remove-vid1|prepare-*|boot-*)
+        stop-monitor|set-lab|set-auto|set-observe|set-disabled|set-auto-return|set-monitor-policy|manual-takeover|manual-return|authorize-auto|set-network-profile|set-wan-led-policy|set-control-boot-policy|set-offload-boot-policy|set-native-l3-boot-policy|reconcile-normal|reconcile-fallback|recover-isolated|recover-primary|recover-normal|restore-*|install-vid1|remove-vid1|prepare-*|boot-*)
             admin_id=$(gf_identity "$$" 2>/dev/null) || admin_id=""
             if [ -n "$admin_id" ]; then
                 admin_wait="$RUN/ax53-admin.waiting.$$"
@@ -147,7 +152,7 @@ acquire() {
     # Do not invalidate the desired-state seal of an interrupted automatic
     # enrollment. Status, stop and explicit recovery remain available.
     case "${requested_command:-}" in
-        set-network-profile|set-native-l3-boot-policy|set-offload-boot-policy|set-wan-led-policy|set-control-boot-policy|set-observe|set-disabled|set-auto|set-auto-return|set-lab|authorize-auto)
+        set-network-profile|set-native-l3-boot-policy|set-offload-boot-policy|set-wan-led-policy|set-control-boot-policy|set-monitor-policy|set-observe|set-disabled|set-auto|set-auto-return|set-lab|authorize-auto)
             [ ! -e "$DATA/gateway-failover/control-boot.intent" ] && [ ! -L "$DATA/gateway-failover/control-boot.intent" ] || die "automatic control boot pending"
             if [ -e "$SWITCH_PENDING" ] || [ -L "$SWITCH_PENDING" ]; then
                 [ -f "$SWITCH_PENDING" ] && [ ! -L "$SWITCH_PENDING" ] || die "invalid switch intent"
@@ -168,6 +173,13 @@ bounded_adapter() {
     # qualified adapter must not leave asynchronous hardware writers behind.
     command -v timeout >/dev/null 2>&1 || return 1
     timeout -k 2 "$limit" "$ADAPTER" "$@"
+}
+bounded_monitor_adapter() {
+    local limit="$1"
+    shift
+    GF_BQ_MONITOR=1
+    export GF_BQ_MONITOR
+    bounded_adapter "$limit" "$@"
 }
 adapter_self_preflights() {
     local l1 l2 l3
@@ -194,6 +206,7 @@ commission_token() {
 }
 auto_allowed() {
     local token cur_owner=""
+    monitor_policy_safe || return 1
     [ ! -e "$DATA/gateway-failover/control-boot.intent" ] && [ ! -L "$DATA/gateway-failover/control-boot.intent" ] || return 1
     [ -r "$RECEIPT" ] || return 1
     if gf_lock_owned_by_ancestor "$LOCK" 2>/dev/null &&
@@ -260,11 +273,31 @@ monotonic_now() {
     [ "${#value}" -le 9 ] || die "clock out of range"
     echo "$value"
 }
+monotonic_now_precise() {
+    gf_mono_now
+}
+monotonic_not_regressed() {
+    LC_ALL=C awk -v previous="$1" -v current="$2" 'BEGIN{exit !(current>=previous)}' </dev/null
+}
+state_time_valid() {
+    local whole frac
+    case "$1" in ''|*[!0-9.]*|.*|*.) return 1;; esac
+    case "$1" in
+        *.*.*) return 1;;
+        *.*) whole=${1%%.*}; frac=${1#*.};;
+        *) whole=$1; frac="";;
+    esac
+    case "$whole" in 0|[1-9]* ) ;; *) return 1;; esac
+    if [ -n "$frac" ]; then
+        case "$frac" in *[!0-9]*) return 1;; esac
+    fi
+    [ "${#whole}" -le 9 ] && [ "${#frac}" -le 3 ]
+}
 save_state() {
-    atomic "$STATE" "$phase $count $probe $action $last $since $policy"
+    atomic "$STATE" "$phase $count $probe $action $last $since $policy ${probe_duration_ms:-0}"
 }
 reset_samples() {
-    count=0 last=0 since=0 probe=unknown action=none
+    count=0 last=0 since=0 probe=unknown action=none probe_duration_ms=0
 }
 block() {
     rm -f "$RUN/ax53-wan-led.state" || :
@@ -272,23 +305,25 @@ block() {
     die "$*"
 }
 load_state() {
-    phase=NORMAL count=0 probe=unknown action=none last=0 since=0
+    phase=NORMAL count=0 probe=unknown action=none last=0 since=0 probe_duration_ms=0
     policy="$mode:$interval:$fail_samples:$recovery_samples:$auto_return"
     if [ -f "$STATE" ]; then
-        read -r phase count probe action last since previous_policy extra < "$STATE" || die "invalid runtime state"
+        read -r phase count probe action last since previous_policy previous_duration extra < "$STATE" || die "invalid runtime state"
         [ -z "${extra:-}" ] || die "invalid runtime state fields"
         # Never automatically trust a previous state from an older format.
         [ -n "${last:-}" ] && [ -n "${since:-}" ] && [ -n "${previous_policy:-}" ] || die "old state format requires reconciliation"
         case "$phase" in NORMAL|SUSPECT|FAILOVER|RECOVERY|ERROR) ;; *) die "invalid phase";; esac
         case "$count" in ''|0[0-9]*|*[!0-9]*) die "invalid count";; esac
         [ "${#count}" -le 4 ] || die "invalid count size"
+        case "${previous_duration:-0}" in ''|*[!0-9]*) die "invalid probe duration";; esac
+        [ "${#previous_duration}" -le 5 ] || die "invalid probe duration size"
+        probe_duration_ms=${previous_duration:-0}
         for number in "$last" "$since"; do
-            case "$number" in ""|0[0-9]*|*[!0-9]*) die "invalid sample time";; esac
-            [ "${#number}" -le 9 ] || die "invalid sample time size"
+            state_time_valid "$number" || die "invalid sample time"
         done
         if [ "$previous_policy" != "$policy" ]; then reset_samples; fi
-        [ "$since" -le "$last" ] || die "invalid sample chronology"
-        case "$probe" in unknown|healthy|ready|down|upstream-down|local-reachable|local-unreachable) ;; *) die "invalid probe state";; esac
+        awk -v since="$since" -v last="$last" 'BEGIN{exit !(since<=last)}' || die "invalid sample chronology"
+        case "$probe" in unknown|healthy|ready|down|degraded|upstream-down|local-reachable|local-unreachable) ;; *) die "invalid probe state";; esac
         case "$action" in none|takeover|return|blocked) ;; *) die "invalid action state";; esac
         # Pre-upgrade recovery samples used healthy for readiness. Never carry
         # that counter into the new contract or permit a stale manual return.
@@ -296,14 +331,26 @@ load_state() {
     fi
 }
 probe_primary() {
+    local monitor=0 adapter_probe
+    if [ "${1:-}" = monitor ] &&
+        { gf_journal_is "$JOURNAL" stable:NORMAL || gf_journal_is "$JOURNAL" stable:FAILOVER; }; then
+        monitor=1
+    fi
     if adapter_self_preflights; then
-        if result=$(bounded_adapter 20 probe-primary 2>/dev/null); then
-            case "$result" in healthy|ready|down|unknown|upstream-down) echo "$result";; *) echo unknown;; esac
-            return 0
+        if [ "$monitor" = 1 ]; then
+            adapter_probe=$(bounded_monitor_adapter 20 probe-primary 2>/dev/null) || adapter_probe=unknown
+        else
+            adapter_probe=$(bounded_adapter 20 probe-primary 2>/dev/null) || adapter_probe=unknown
         fi
+        case "$adapter_probe" in healthy|ready|down|degraded|unknown|upstream-down) echo "$adapter_probe";; *) echo unknown;; esac
+        return 0
     elif adapter_ok; then
-        result=$(bounded_adapter 20 probe-primary 2>/dev/null) || result=unknown
-        case "$result" in healthy|ready|down|unknown|upstream-down) echo "$result";; *) echo unknown;; esac
+        if [ "$monitor" = 1 ]; then
+            result=$(bounded_monitor_adapter 20 probe-primary 2>/dev/null) || result=unknown
+        else
+            result=$(bounded_adapter 20 probe-primary 2>/dev/null) || result=unknown
+        fi
+        case "$result" in healthy|ready|down|degraded|unknown|upstream-down) echo "$result";; *) echo unknown;; esac
         return 0
     fi
     # ICMP alone is not a qualified health check. No takeover on this.
@@ -544,6 +591,25 @@ reconcile() {
         *) phase=$physical; reset_samples;;
     esac
 }
+monitor_reconcile() {
+    local current
+    current=$(gf_journal_read "$JOURNAL") || block "invalid durable journal"
+    journal=$current
+    case "$mode:$current:$phase" in
+        observe:none:NORMAL|observe:none:SUSPECT|observe:stable:NORMAL:NORMAL|observe:stable:NORMAL:SUSPECT)
+            physical=NORMAL; verify="";;
+        auto:stable:NORMAL:NORMAL|auto:stable:NORMAL:SUSPECT)
+            physical=NORMAL; verify="";;
+        auto:stable:FAILOVER:FAILOVER|auto:stable:FAILOVER:RECOVERY)
+            physical=FAILOVER; verify="";;
+        *)
+            reconcile
+            return $?
+            ;;
+    esac
+    _GF_VERIFIED_JOURNAL=""
+    _GF_VERIFIED_STATE=""
+}
 # LED errors are separate from the saved network decision. Never use peer
 # recovery readiness as active fallback WAN health. The optional fallback
 # probe has its own short budget and cannot replace a primary sample.
@@ -556,7 +622,7 @@ publish_supervised_led_sample() {
     journal=$(gf_journal_read "$JOURNAL") || return 0
     case "$journal" in
         none|stable:NORMAL)
-            if [ "$mode" = observe ] && [ "$interval" -ge 5 ] && case "$1" in healthy|down|upstream-down) false;; *) true;; esac; then
+            if [ "$mode" = observe ] && [ "$interval" -ge 5 ] && case "$1" in healthy|down|degraded|upstream-down) false;; *) true;; esac; then
                 color=$(timeout -k 1 10 "$ADAPTER" wan-indicator 2>/dev/null) || return 0
                 stamp=$(monotonic_now) || return 1
             else
@@ -564,9 +630,6 @@ publish_supervised_led_sample() {
                 stamp=$2
             fi;;
         stable:FAILOVER)
-            # At shorter intervals, the optional probe could consume an
-            # entire cycle. Budget 10s to cover measured 2.2s ASIC readbacks
-            # plus bounded WAN pings without blocking the control loop.
             [ "$mode" = auto ] && [ "$interval" -ge 5 ] || return 0
             color=$(timeout -k 1 10 "$ADAPTER" wan-indicator 2>/dev/null) || return 0
             stamp=$(monotonic_now) || return 1;;
@@ -586,7 +649,7 @@ publish_supervised_led_sample() {
     timeout -k 1 1 "$LIB/led-shim/ledcli" --refresh || return 1
 }
 tick() {
-    local tick_source="${2:-}"
+    local tick_source="${2:-}" sample_start probe_started probe_done probe_elapsed recheck_started recheck_done recheck_elapsed
     if [ "$tick_source" = supervised ] && gf_admin_waiting_present "$RUN"; then
         return 0
     fi
@@ -617,33 +680,49 @@ tick() {
     if [ "$mode" = observe ] && [ -f "$DATA/gateway-failover/vid1.owner" ]; then
         freeze_writers diagnostic
     fi
-    # Drop previous indication before live reconciliation. Failed
-    # preflight or a hung sample must not preserve old WAN health.
-    if [ "$mode" = observe ] || [ "$mode" = auto ]; then
-        rm -f "$RUN/ax53-wan-led.state" || :
-    fi
     # Drain any queued WAN DHCP lease events first while in active FAILOVER
     # (both full and cold-boot dns-only) so renewals/deconfig are serialized.
     if gf_journal_is "$JOURNAL" stable:FAILOVER ||
         { gf_journal_is "$JOURNAL" pending:takeover && [ -f "$RUN/ax53-fallback/dnsmasq.conf" ]; }; then
         bounded_adapter 25 process-dhcp-events >/dev/null 2>&1 || :
     fi
-    reconcile
-    now=$(monotonic_now)
-    if [ "$count" -gt 0 ] && [ "$now" -ge "$last" ] && [ $((now-last)) -lt "$interval" ]; then
-        return 0
+    now=$(monotonic_now_precise)
+    gap_ms=0 scheduler_gap_ms=0
+    if [ "$count" -gt 0 ] && ! monotonic_not_regressed "$last" "$now"; then
+        reset_samples
+        if command -v gf_telemetry_emit >/dev/null 2>&1; then
+            gf_telemetry_emit monitor scheduler reset 1 0 "reason=monotonic-clock-regressed"
+        fi
     fi
-    probe=$(probe_primary)
+    [ "$count" -eq 0 ] || gap_ms=$(gf_mono_diff_ms "$last" "$now")
+    if [ "$count" -gt 0 ]; then
+        if [ "$gap_ms" -gt "$probe_duration_ms" ]; then
+            scheduler_gap_ms=$((gap_ms-probe_duration_ms))
+        fi
+    fi
+    sample_period_ms=$(fo_sample_period_ms "$mode" "$interval" "$phase" "$count")
+    if [ "$count" -gt 0 ] && [ "$gap_ms" -lt "$sample_period_ms" ]; then return 0; fi
+    if [ "$count" -gt 0 ] && [ "$scheduler_gap_ms" -gt $((interval*3000)) ]; then
+        reset_samples
+        if command -v gf_telemetry_emit >/dev/null 2>&1; then
+            gf_telemetry_emit monitor scheduler gap "$scheduler_gap_ms" 0 "reason=deadline-gap"
+        fi
+    fi
+    if [ "$mode" = observe ] ||
+        { [ "$mode" = auto ] && gf_journal_normal_or_absent "$JOURNAL"; }; then
+        rm -f "$RUN/ax53-wan-led.state" || :
+    fi
+    monitor_reconcile
+    now=$(monotonic_now_precise)
+    sample_start=$now
+    probe_started=$(gf_mono_now_safe 2>/dev/null || printf '0\n')
+    probe=$(probe_primary monitor)
+    probe_done=$(gf_mono_now_safe 2>/dev/null || printf '0\n')
+    probe_elapsed=$(gf_mono_diff_ms "$probe_started" "$probe_done")
     _GF_VERIFIED_JOURNAL=""; _GF_VERIFIED_STATE=""
-    now=$(monotonic_now)
+    now=$sample_start
     # Do not count a long scheduling/probe gap or a reset of the boot clock
     # as continuous healthy/unhealthy time.
-    if [ "$count" -gt 0 ] && { [ "$now" -lt "$last" ] || [ $((now-last)) -gt $((interval*3)) ]; }; then
-        reset_samples
-        probe=$(probe_primary)
-        _GF_VERIFIED_JOURNAL=""; _GF_VERIFIED_STATE=""
-        now=$(monotonic_now)
-    fi
     previous_count=$count
     previous_phase=$phase
     set -- $(fo_step "$phase" "$count" "$probe" "$fail_samples" "$recovery_samples" "$auto_return")
@@ -652,18 +731,62 @@ tick() {
     elif [ "$previous_count" -eq 0 ] || [ "$phase" != "$previous_phase" ]; then since=$now
     fi
     last=$now
+    probe_duration_ms=$probe_elapsed
+    if command -v gf_telemetry_emit >/dev/null 2>&1; then
+        reset_reason=""
+        if [ "$previous_count" -gt 0 ] && [ "$count" -eq 0 ]; then
+            case "$probe" in
+                healthy|local-reachable) reset_reason=recovered;;
+                upstream-down) reset_reason=upstream-only;;
+                degraded) reset_reason=degraded-not-offline;;
+                *) reset_reason=inconclusive;;
+            esac
+        fi
+        gf_telemetry_emit monitor sample "$probe" "$count" "$probe_elapsed" \
+            "previous_phase=$previous_phase phase=$phase previous_count=$previous_count scheduler_delay_ms=$scheduler_gap_ms${reset_reason:+ reset_reason=$reset_reason}"
+    fi
     # Both the sample threshold and the full elapsed interval are mandatory.
     # E.g. six 5s intervals require 30s elapsed since first down observation.
     case "$action" in
-        takeover) [ $((now-since)) -ge $((interval*fail_samples)) ] || action=none;;
-        return) [ $((now-since)) -ge $((interval*recovery_samples)) ] || action=none;;
+        takeover)
+            fail_window_ms=$(fo_failure_window_ms "$mode" "$interval" "$fail_samples")
+            [ "$(gf_mono_diff_ms "$since" "$now")" -ge "$fail_window_ms" ] || action=none;;
+        return) [ "$(gf_mono_diff_ms "$since" "$now")" -ge $((interval*recovery_samples*1000)) ] || action=none;;
     esac
+    if [ "$action" = takeover ]; then
+        recheck_started=$(gf_mono_now_safe 2>/dev/null || printf '0\n')
+        probe=$(probe_primary)
+        recheck_done=$(gf_mono_now_safe 2>/dev/null || printf '0\n')
+        recheck_elapsed=$(gf_mono_diff_ms "$recheck_started" "$recheck_done")
+        probe_duration_ms=$((probe_elapsed+recheck_elapsed))
+        _GF_VERIFIED_JOURNAL=""; _GF_VERIFIED_STATE=""
+        if [ "$probe" != down ]; then
+            set -- $(fo_step "$phase" "$count" "$probe" "$fail_samples" "$recovery_samples" "$auto_return")
+            phase=$1 count=$2 action=$3
+            [ "$count" -ne 0 ] || since=0
+            now=$(monotonic_now_precise)
+            last=$now
+            if command -v gf_telemetry_emit >/dev/null 2>&1; then
+                gf_telemetry_emit monitor decision recheck "$probe" "$recheck_elapsed" "reason=takeover-recheck"
+            fi
+        fi
+    fi
     case "$journal:$action" in pending:takeover:takeover) action=none;; esac
+    if [ "$action" = takeover ] || [ "$action" = return ]; then
+        if command -v gf_telemetry_emit >/dev/null 2>&1; then
+            case "$action" in
+                takeover) action_reason=consecutive-primary-down;;
+                return) action_reason=stable-primary-ready;;
+            esac
+            gf_telemetry_emit monitor decision "$action" 0 "$probe_elapsed" \
+                "reason=$action_reason samples=$count elapsed_window_ms=$(gf_mono_diff_ms "$since" "$now")"
+        fi
+    fi
     save_state
     case "$mode" in
         observe)
             if [ "$tick_source" = supervised ]; then
-                publish_supervised_led_sample "$probe" "$last" ||
+                publish_supervised_led_sample "$probe" "$(monotonic_now)" ||
                     { rm -f "$RUN/ax53-wan-led.state" || :; logger -t ax53-failover "WAN LED refresh failed" 2>/dev/null || :; }
             fi;;
         auto)
@@ -676,7 +799,7 @@ tick() {
                     [ "$rc" -eq 0 ] || [ "$rc" -eq 42 ] || return "$rc";;
                 none)
                     if [ "$tick_source" = supervised ]; then
-                        publish_supervised_led_sample "$probe" "$last" ||
+                            publish_supervised_led_sample "$probe" "$(monotonic_now)" ||
                             { rm -f "$RUN/ax53-wan-led.state" || :; logger -t ax53-failover "WAN LED refresh failed" 2>/dev/null || :; }
                     fi;;
             esac;;
@@ -852,6 +975,16 @@ controller_pause() {
         remaining=$((remaining-1))
     done
 }
+controller_pause_ms() {
+    local remaining="$1" slice
+    while [ "$remaining" -gt 0 ]; do
+        controller_has_requests && return 0
+        slice=$remaining
+        [ "$slice" -le 200 ] || slice=200
+        gf_sleep_ms "$slice" || return 1
+        remaining=$((remaining-slice))
+    done
+}
 controller_admit() {
     local epoch parent marker="$RUN/gateway-failover.controller"
     controller_command "${1:-}" || return 0
@@ -891,7 +1024,7 @@ supervise() {
     trap 'rm -f "$MONITOR_ACTIVE"' EXIT
     trap 'exit 0' HUP INT TERM
     selected=none
-    led_worker="" led_identity=""
+    led_worker="" led_identity="" led_last_launch=0
     dhcp_last_service=0
     while :; do
         if controller_dispatch_one "$controller_epoch"; then continue; fi
@@ -1013,9 +1146,39 @@ supervise() {
             atomic "$MONITOR_ACTIVE" "$identity $requested"
             selected=$requested
         fi
+        if [ "$requested" = auto ] && [ "$delay" -lt 5 ] &&
+            gf_led_bridge_enabled "$DATA/gateway-failover/wan-led.conf" &&
+            { gf_journal_is "$JOURNAL" stable:FAILOVER ||
+              { gf_journal_is "$JOURNAL" pending:takeover &&
+                [ -f "$RUN/ax53-fallback/dnsmasq.conf" ] &&
+                grep -q '^no-dhcp-interface=' "$RUN/ax53-fallback/dnsmasq.conf" 2>/dev/null; }; }; then
+            led_now=$(monotonic_now)
+            if [ "$led_last_launch" -eq 0 ] || [ $((led_now-led_last_launch)) -ge 5 ]; then
+                controller_led_refresh
+                led_last_launch=$led_now
+            fi
+        fi
         # The one-shot tick owns the common network lock. A child surviving
         # a supervisor crash cannot overlap any new mutation.
-        if "$0" "tick-$requested" supervised; then controller_pause "$delay"
+        scheduler_started=$(monotonic_now_precise)
+        if "$0" "tick-$requested" supervised; then
+            period_ms=$((delay*1000))
+            if [ "$requested" = auto ] && [ "$delay" -eq 1 ] && [ -f "$STATE" ]; then
+                read -r sample_phase sample_count _ < "$STATE" || sample_phase=ERROR
+                case "$sample_count" in ''|*[!0-9]*) sample_count=0;; esac
+                period_ms=$(fo_sample_period_ms "$requested" "$delay" "$sample_phase" "$sample_count")
+            fi
+            scheduler_finished=$(monotonic_now_precise)
+            scheduler_elapsed=$(gf_mono_diff_ms "$scheduler_started" "$scheduler_finished")
+            pause_ms=$((period_ms-scheduler_elapsed))
+            if [ "$pause_ms" -gt 0 ]; then
+                if ! controller_pause_ms "$pause_ms"; then
+                    logger -t ax53-failover "sub-second scheduler unavailable; monitor remains blocked" 2>/dev/null || :
+                    rm -f "$MONITOR_ACTIVE"; selected=none
+                    controller_pause 15
+                    continue
+                fi
+            fi
         else
             rc=$?
             if [ "$rc" -eq 75 ]; then controller_pause 2
@@ -1058,13 +1221,21 @@ status_qualification() (
 )
 
 status_snapshot() {
+    local now_precise gap_ms suspect_elapsed_ms=0
     freshness=never
-        if [ "$mode" = disabled ]; then freshness=disabled
-        elif [ "$last" -gt 0 ]; then
-            now=$(monotonic_now)
-            if [ "$now" -ge "$last" ] && [ $((now-last)) -le $((interval*3)) ]; then freshness=recent; else freshness=stale; fi
+    if [ "$mode" = disabled ]; then freshness=disabled
+    elif [ "$last" != 0 ]; then
+        now_precise=$(monotonic_now_precise)
+        gap_ms=$(gf_mono_diff_ms "$last" "$now_precise")
+        if monotonic_not_regressed "$last" "$now_precise" &&
+            [ "$gap_ms" -le $((interval*3000+1000)) ]; then freshness=recent
+        else freshness=stale
         fi
-        printf 'mode=%s\nphase=%s\nconsecutive=%s\nprobe=%s\naction=%s\nlast_sample=%s\nfirst_sample=%s\n' "$mode" "$phase" "$count" "$probe" "$action" "$last" "$since"
+        [ "$count" -eq 0 ] || suspect_elapsed_ms=$(gf_mono_diff_ms "$since" "$now_precise")
+    fi
+        printf 'mode=%s\nphase=%s\nconsecutive=%s\nprobe=%s\naction=%s\nlast_sample=%s\nfirst_sample=%s\nprobe_duration_ms=%s\nsuspect_elapsed_ms=%s\nmonitor_interval_s=%s\nfailure_threshold=%s\nrecovery_threshold=%s\n' \
+            "$mode" "$phase" "$count" "$probe" "$action" "$last" "$since" "$probe_duration_ms" "$suspect_elapsed_ms" \
+            "$interval" "$fail_samples" "$recovery_samples"
         printf 'freshness=%s\n' "$freshness"
         running=no
         if monitor_active "$mode" || gf_observer_pid "$RUNNER" "$mode" >/dev/null; then running=yes; fi
@@ -1194,7 +1365,10 @@ case "${1:-}" in
         boot=$(gf_boot_id_current 2>/dev/null) || exit 0
         stamp=$(monotonic_now) || exit 0
         result=$(bounded_adapter 12 wan-indicator 2>/dev/null) || result=unknown
-        case "$result" in green|orange) ;; *) exit 0;; esac
+        case "$result" in
+            green|orange) ;;
+            *) exit 0;;
+        esac
         [ "$(gf_lock_state "$LOCK")" = absent ] || exit 0
         [ "$(gf_journal_read "$JOURNAL" 2>/dev/null || :)" = "$journal" ] || exit 0
         read_conf read-only
@@ -1204,7 +1378,7 @@ case "${1:-}" in
             [ "$(cat "$MONITOR_REQUEST" 2>/dev/null)" = "$mode" ] || exit 0
         fi
         gf_led_publish "$RUN/ax53-wan-led.state" "$boot" "$journal" "$stamp" "$result" || exit 0
-        timeout -k 1 1 "$LIB/led-shim/ledcli" --refresh >/dev/null 2>&1 || { rm -f "$RUN/ax53-wan-led.state" || :; exit 0; }
+        timeout -k 1 1 "$LIB/led-shim/ledcli" --refresh >/dev/null 2>&1 || exit 0
         ;;
     process-dhcp-events)
         case "$#:${2:-}" in 1:|2:supervised) ;; *) die "unexpected arguments";; esac
@@ -1350,7 +1524,6 @@ case "${1:-}" in
         . "$LIB/control-profile.sh"
         . "$LIB/managed-profile.sh"
         . "$LIB/platform-l3.sh"
-        . "$LIB/health-auth.sh"
         . "$LIB/transaction-profile.sh"
         . "$LIB/vid1-transition.sh"
         gf_control_topology_ok "$d" || die "persisted topology incomplete"
@@ -1392,7 +1565,6 @@ case "${1:-}" in
         . "$LIB/control-profile.sh"
         . "$LIB/managed-profile.sh"
         . "$LIB/platform-l3.sh"
-        . "$LIB/health-auth.sh"
         . "$LIB/transaction-profile.sh"
         . "$LIB/vid1-transition.sh"
         gf_control_enrollment_ok "$d" || die "persisted enrollment incomplete"
@@ -1614,7 +1786,6 @@ case "${1:-}" in
         . "$LIB/control-profile.sh"
         . "$LIB/managed-profile.sh"
         . "$LIB/platform-l3.sh"
-        . "$LIB/health-auth.sh"
         . "$LIB/vid1-transition.sh"
         . "$LIB/transaction-profile.sh"
         if [ "$desired" = legacy ]; then
@@ -1833,6 +2004,7 @@ case "${1:-}" in
         [ "$mode" = lab ] || die "complete manual lab before commissioning"
         token=$(commission_token) || die "lab token unavailable"
         [ "$(gf_commission_receipt_read "$LAB_RECEIPT")" = "$token" ] || die "verified manual takeover/return cycle required"
+        monitor_policy_safe || die "set a safe Build17 monitor policy before commissioning"
         verified_normal || die "normal layout not qualified"
         freeze_writers
         verified_normal && [ "$(probe_primary)" = healthy ] || die "primary health not qualified"
@@ -1840,6 +2012,30 @@ case "${1:-}" in
         [ "$(gf_commission_receipt_read "$LAB_RECEIPT")" = "$token" ] || die "lab inputs changed during verification"
         gf_commission_receipt_write "$RECEIPT" "$token" || die "cannot persist commissioning receipt"
         say "commissioning receipt recorded; auto remains disabled"
+        ;;
+    set-monitor-policy)
+        [ "$#" -eq 4 ] || die "set-monitor-policy INTERVAL FAIL_SAMPLES RECOVERY_SAMPLES"
+        for value in "$2" "$3" "$4"; do
+            case "$value" in ''|0*|*[!0-9]*) die "invalid monitor policy integer";; esac
+            [ "${#value}" -le 4 ] && [ "$value" -le 3600 ] || die "monitor policy value out of range"
+        done
+        acquire; read_conf
+        case "$mode" in disabled|lab) ;; *) die "disarm before changing monitor policy";; esac
+        [ ! -e "$DATA/gateway-failover/boot-desired.conf" ] &&
+            [ ! -L "$DATA/gateway-failover/boot-desired.conf" ] ||
+            die "clear or reconcile saved boot policy before changing monitor policy"
+        [ "$2" -eq 1 ] || die "Build17 recovery interval is fixed at 1 second"
+        interval=$2 fail_samples=$3 recovery_samples=$4
+        monitor_policy_safe || die "safe policy requires 3–5 fail samples and at least 30 recovery samples"
+        gf_journal_normal_or_absent "$JOURNAL" || die "reconcile journal before policy update"
+        for marker in "$MONITOR_REQUEST" "$MONITOR_ACTIVE"; do
+            [ ! -e "$marker" ] && [ ! -L "$marker" ] || die "stop monitor before policy update"
+        done
+        # Invalidate both receipts durably BEFORE publishing the new
+        # hysteresis policy. The runtime digest deliberately excludes mode
+        # and auto_return; a previous lab cycle cannot authorize new timings.
+        gf_durable_remove "$LAB_RECEIPT" && gf_durable_remove "$RECEIPT" || die "cannot invalidate prior lab qualification"
+        save_policy
         ;;
     set-auto)
         acquire; read_conf
@@ -2223,8 +2419,12 @@ case "${1:-}" in
         load_state; reconcile
         [ "$phase" = RECOVERY ] && [ "$count" -ge "$recovery_samples" ] || die "primary recovery not stable"
         gf_journal_is "$JOURNAL" stable:FAILOVER || cold_boot_dns_only_active || die "fallback journal not stable"
-        now=$(monotonic_now)
-        [ "$now" -ge "$last" ] && [ $((now-last)) -le $((interval*3)) ] && [ $((now-since)) -ge $((interval*recovery_samples)) ] || die "recovery samples stale or insufficient"
+        now=$(monotonic_now_precise)
+        sample_age_ms=$(gf_mono_diff_ms "$last" "$now")
+        stable_ms=$(gf_mono_diff_ms "$since" "$now")
+        [ "$sample_age_ms" -le $((interval*3000+1000)) ] &&
+            [ "$stable_ms" -ge $((interval*recovery_samples*1000)) ] ||
+            die "recovery samples stale or insufficient"
         if [ "$(probe_primary)" != ready ]; then
             _GF_VERIFIED_JOURNAL=""; _GF_VERIFIED_STATE=""
             phase=FAILOVER; reset_samples; save_state
@@ -2272,5 +2472,5 @@ case "${1:-}" in
         load_state; reconcile
         ;;
     runner-policy) read_conf read-only; printf '%s %s\n' "$mode" "$interval" ;;
-    *) die "usage: ax53-failover control-boot-policy|set-control-boot-policy managed|manual|boot-control|wan-led-policy|set-wan-led-policy stock|managed --confirmed-local-lab|wan-led-refresh|offload-boot-policy|set-offload-boot-policy stock|software-only --confirmed-local-lab|native-l3-boot-policy|set-native-l3-boot-policy stock|l2-only --confirmed-local-lab|network-profile|set-network-profile REVISION_OR_NONE WAN_IP PREFIX UPSTREAM PRIMARY_WAN_OR_NONE PRIMARY_START PRIMARY_END FALLBACK_START FALLBACK_END DNS1 DNS2 ALIAS_OR_NONE|init|status|tick|run|run-auto|install-vid1 --confirmed-local-lab|remove-vid1 --confirmed-local-lab|restore-vid1-normal-boot --confirmed-local-lab|prepare-control-linux --confirmed-local-lab|remove-control-linux --confirmed-local-lab|recover-control-linux --confirmed-local-lab|restore-control-boot --confirmed-local-lab|cleanup-control-boot --confirmed-local-lab|restore-fallback-boot --confirmed-local-lab|prepare-ecm --confirmed-local-lab|wan-indicator|wan-led-plan|set-lab --confirmed-local-lab|authorize-auto --validated-local-lab|set-auto|set-auto-return 0|1|manual-takeover --confirmed-local-lab|manual-return|set-observe|set-disabled|reconcile-normal|reconcile-fallback|recover-isolated|recover-primary|recover-normal --confirmed-local-lab|diagnose-rtl --confirmed-local-lab ABI CONTROL_VID|diagnose-full-layout --confirmed-local-lab SECONDS|diagnose-vid1-state --confirmed-local-lab SECONDS CONTROL_VID|diagnostics|lock-status|recover-locks --confirmed-quiescent" ;;
+    *) die "usage: ax53-failover control-boot-policy|set-control-boot-policy managed|manual|boot-control|wan-led-policy|set-wan-led-policy stock|managed --confirmed-local-lab|wan-led-refresh|offload-boot-policy|set-offload-boot-policy stock|software-only --confirmed-local-lab|native-l3-boot-policy|set-native-l3-boot-policy stock|l2-only --confirmed-local-lab|network-profile|set-network-profile REVISION_OR_NONE WAN_IP PREFIX UPSTREAM PRIMARY_WAN_OR_NONE PRIMARY_START PRIMARY_END FALLBACK_START FALLBACK_END DNS1 DNS2 ALIAS_OR_NONE|init|status|tick|run|run-auto|install-vid1 --confirmed-local-lab|remove-vid1 --confirmed-local-lab|restore-vid1-normal-boot --confirmed-local-lab|prepare-control-linux --confirmed-local-lab|remove-control-linux --confirmed-local-lab|recover-control-linux --confirmed-local-lab|restore-control-boot --confirmed-local-lab|cleanup-control-boot --confirmed-local-lab|restore-fallback-boot --confirmed-local-lab|prepare-ecm --confirmed-local-lab|wan-indicator|wan-led-plan|set-lab --confirmed-local-lab|authorize-auto --validated-local-lab|set-auto|set-monitor-policy 1 FAIL_SAMPLES(3..5) RECOVERY_SAMPLES(30..3600)|set-auto-return 0|1|manual-takeover --confirmed-local-lab|manual-return|set-observe|set-disabled|reconcile-normal|reconcile-fallback|recover-isolated|recover-primary|recover-normal --confirmed-local-lab|diagnose-rtl --confirmed-local-lab ABI CONTROL_VID|diagnose-full-layout --confirmed-local-lab SECONDS|diagnose-vid1-state --confirmed-local-lab SECONDS CONTROL_VID|diagnostics|lock-status|recover-locks --confirmed-quiescent" ;;
 esac

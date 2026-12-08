@@ -233,6 +233,13 @@ done
 sed 's/^1 2 1 /1 2 0 /' "$tmp/primary" > "$tmp/bad"
 if check primary "$tmp/bad"; then exit 1; fi
 mkdir "$tmp/stage"
+mkdir -p "$tmp/stage/etc/ax53-gateway-control"
+cat > "$tmp/stage/etc/ax53-gateway-control/board.conf" <<'BOARD'
+control_vid=99
+control_ip=192.168.250.1
+peer_ip=192.168.250.2
+board_abi=ax53-v1-rtl8367s-1
+BOARD
 sh "$ROOT/openwrt/gateway-failover/install-files.sh" "$tmp/stage"
 test -x "$tmp/stage/usr/lib/ax53-gateway-control/www/cgi-bin/health"
 cmp "$LIB/platform-l3.sh" "$tmp/stage/usr/lib/ax53-gateway-control/platform-l3.sh"

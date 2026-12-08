@@ -10,9 +10,16 @@ LIB="$ROOT/mods/020-managed-switch-files/usr/lib/gateway-failover"
 fixture=$(mktemp -d)
 trap 'rm -rf "$fixture"' EXIT
 mkdir "$fixture/stage"
+mkdir -p "$fixture/stage/etc/ax53-gateway-control"
+cat > "$fixture/stage/etc/ax53-gateway-control/board.conf" <<'BOARD'
+control_vid=99
+control_ip=192.168.250.1
+peer_ip=192.168.250.2
+board_abi=ax53-v1-rtl8367s-1
+BOARD
 sh "$ROOT/openwrt/gateway-failover/install-files.sh" "$fixture/stage"
 peer="$fixture/stage/usr/lib/ax53-gateway-control"
-cmp "$peer/health-handler.sh" "$ROOT/openwrt/gateway-failover/health-handler.sh"
+cmp "$peer/health-legacy-handler.sh" "$ROOT/openwrt/gateway-failover/health-legacy-handler.sh"
 . "$LIB/health-auth.sh"
 . "$LIB/control-profile.sh"
 . "$LIB/platform-l3.sh"
@@ -66,7 +73,7 @@ serve_gf3() (
     . "$peer/health-auth.sh"
     . "$peer/control-profile.sh"
     . "$peer/control-runtime.sh"
-    . "$peer/health-handler.sh"
+    . "$peer/health-legacy-handler.sh"
     gf_control_load "$fixture/${BOARD_FILE:-board.conf}" || exit 1
     if [ -n "${LEGACY_CTX:-}" ]; then
         gf_network_context() { printf '%s\n' "$LEGACY_CTX"; }
@@ -81,6 +88,7 @@ serve_gf3() (
         [ "${CONTROL:-ok}" = ok ] || { [ "$CONTROL" = drift ] && [ "$n" -eq 1 ]; }
     }
     gf_owrt_primary_state() { printf '%s\n' "$STATE"; }
+    gf_owrt_primary_state_legacy() { printf '%s\n' "$STATE"; }
     gf_owrt_operational_info() { printf '%s\n' "${OWRT_INFO:-wan=100.64.12.9/22,gw=100.64.12.1,pool=172.24.0.100-172.24.0.249}"; }
     gf_owrt_health_handle "$fixture/key"
 )

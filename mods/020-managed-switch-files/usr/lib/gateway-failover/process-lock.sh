@@ -51,6 +51,7 @@ gf_sleep_ms() {
             sec=$(LC_ALL=C awk -v ms="$ms" 'BEGIN{printf "%.3f\n", ms/1000}' </dev/null 2>/dev/null || echo 1)
             sleep "$sec" 2>/dev/null && return 0;;
     esac
+    [ "$ms" -ge 1000 ] || return 1
     sleep 1
 }
 

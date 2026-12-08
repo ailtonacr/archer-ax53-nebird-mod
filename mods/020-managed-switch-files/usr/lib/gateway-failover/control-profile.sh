@@ -1,13 +1,12 @@
 # Data-only board control profile. A dedicated /30 must be reserved independently.
-# Accepts optional firmware_sha256 or board_abi keys for backwards compatibility,
-# without binding control authentication to a specific firmware hash.
+# Accepts optional ABI identity for backwards compatibility.
+# Control-network addresses define transport scope, not cryptographic identity.
 GF_CONTROL_VID=""
 GF_CONTROL_IF=""
 GF_CONTROL_IP=""
 GF_PEER_IP=""
 GF_FIRMWARE_HASH=""
 GF_BOARD_ABI=""
-
 gf_control_load() {
     local row
     [ -f "$1" ] && [ ! -L "$1" ] || return 1
@@ -49,4 +48,10 @@ gf_control_load() {
     GF_CONTROL_VID=$1 GF_CONTROL_IP=$2 GF_PEER_IP=$3 GF_FIRMWARE_HASH= GF_BOARD_ABI=
     case "$4" in ax53-v1-rtl8367s-1) GF_BOARD_ABI=$4;; *) GF_FIRMWARE_HASH=$4;; esac
     GF_CONTROL_IF="eth1.$GF_CONTROL_VID"
+}
+gf_build17_pool_profile_valid() {
+    [ "${GF_PRIMARY_POOL_START:-}" = 172.24.0.100 ] &&
+        [ "${GF_PRIMARY_POOL_END:-}" = 172.24.0.249 ] &&
+        [ "${GF_POOL_START:-}" = 172.24.0.60 ] &&
+        [ "${GF_POOL_END:-}" = 172.24.0.89 ]
 }

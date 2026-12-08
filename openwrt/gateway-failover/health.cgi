@@ -12,5 +12,5 @@ if [ -f "$DATA/platform.conf" ] && [ ! -L "$DATA/platform.conf" ] && [ -f "$LIB/
     . "$LIB/platform-l3.sh"
     gf_l3_load "$DATA/platform.conf" 2>/dev/null || :
 fi
-. "$LIB/health-handler.sh"
+. "$LIB/health-legacy-handler.sh"
 gf_owrt_health_handle "$DATA/control.key"

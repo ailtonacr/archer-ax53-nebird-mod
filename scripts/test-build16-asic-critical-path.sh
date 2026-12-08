@@ -897,8 +897,8 @@ M15
     printf 'mode=l2-only\n' > "$GF_DATA_ROOT/gateway-failover/native-l3-boot.conf"
     printf 'managed\n' > "$GF_DATA_ROOT/gateway-failover/control-autostart.conf"
     printf 'stable:NORMAL\n' > "$GF_DATA_ROOT/gateway-failover/journal"
-    printf 'mode=observe\ninterval=5\nfail_samples=6\nrecovery_samples=24\nauto_return=0\n' > "$GF_DATA_ROOT/gateway-failover/config"
-    printf 'mode=auto\ninterval=5\nfail_samples=6\nrecovery_samples=24\nauto_return=0\n' > "$GF_DATA_ROOT/gateway-failover/boot-desired.conf"
+    printf 'mode=observe\ninterval=1\nfail_samples=3\nrecovery_samples=30\nauto_return=0\n' > "$GF_DATA_ROOT/gateway-failover/config"
+    printf 'mode=auto\ninterval=1\nfail_samples=3\nrecovery_samples=30\nauto_return=0\n' > "$GF_DATA_ROOT/gateway-failover/boot-desired.conf"
     # Verify Build15 persisted profiles pass Build16 validation directly
     . "$GF_LIB_ROOT/control-profile.sh"
     . "$GF_LIB_ROOT/platform-l3.sh"
