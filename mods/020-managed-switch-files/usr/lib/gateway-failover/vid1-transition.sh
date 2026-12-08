@@ -7,6 +7,15 @@
 # gated by the independently qualified reader and board maintenance checks.
 # No direct driver access, no automatic rollback on unknown hardware.
 # Never bind these callbacks to the temporal diagnostic collector.
+_vid1_durable_sync() {
+    if command -v gf_durable_sync >/dev/null 2>&1; then gf_durable_sync "$@"; else sync; fi
+}
+_vid1_durable_install() {
+    if command -v gf_durable_install >/dev/null 2>&1; then gf_durable_install "$1" "$2"; else sync && mv "$1" "$2" && sync; fi
+}
+_vid1_durable_remove() {
+    if command -v gf_durable_remove >/dev/null 2>&1; then gf_durable_remove "$1"; else rm -f "$1" && sync; fi
+}
 gf_vid1_next() {
     case "$1:$2" in
         install:stock) echo 'vid1-cleared vlan1 empty';;
@@ -96,7 +105,7 @@ gf_vid1_intent_record() (
     trap 'rm -f "${tmp:-}"' EXIT
     trap 'exit 1' HUP INT TERM
     printf '%s %s %s %s %s\n' "$v" "$direction" "$state" "$digest" "$boot" > "$tmp" &&
-        sync && mv "$tmp" "$file" && sync && {
+        _vid1_durable_install "$tmp" "$file" && {
         tmp=""
         trap - EXIT HUP INT TERM
         [ "$(gf_vid1_intent_read "$file")" = "$v $direction $state $digest $boot" ]
@@ -129,7 +138,7 @@ gf_vid1_intent_rebind_boot() (
     trap 'rm -f "${tmp:-}"' EXIT
     trap 'exit 1' HUP INT TERM
     printf '%s %s %s %s %s\n' "$v" "$direction" "$observed" "$digest" "$boot" > "$tmp" &&
-        sync && mv "$tmp" "$file" && sync && {
+        _vid1_durable_install "$tmp" "$file" && {
         tmp=""
         trap - EXIT HUP INT TERM
         [ "$(gf_vid1_intent_read "$file")" = "$v $direction $observed $digest $boot" ]
@@ -141,7 +150,7 @@ gf_vid1_intent_finish() {
     [ "$(gf_vid1_intent_read "$file")" = "$v $direction $state $digest $boot" ] || return 1
     # Caller still owns the exclusive maintenance lock and has freshly
     # verified the terminal physical state before clearing the intent.
-    rm -f "$file" && sync && [ "$(gf_vid1_intent_read "$file")" = none ]
+    _vid1_durable_remove "$file" && [ "$(gf_vid1_intent_read "$file")" = none ]
 }
 
 # Stable ASIC ownership persists across the gap between physical migration
@@ -162,13 +171,15 @@ gf_vid1_owner_current() {
         [ "$(gf_vid1_intent_read "$1")" = "$2 install primary $3 $boot" ]
 }
 gf_vid1_publish_owner() {
-    local pending="$1" owner="$2" v="$3" digest="$4" boot="$5"
+    local pending="$1" owner="$2" v="$3" digest="$4" boot="$5" dir
     [ "$(gf_vid1_intent_read "$pending")" = "$v install primary $digest $boot" ] || return 1
     [ ! -L "$owner" ] || return 1
     if [ -e "$owner" ]; then gf_vid1_owner_matches "$owner" "$v" "$digest" || return 1; fi
     # Rename the terminal journal into the persistent owner atomically.
     # At every point either the pending or owner guard excludes writers.
-    mv "$pending" "$owner" && sync &&
+    dir=${owner%/*}
+    [ "$dir" != "$owner" ] || dir=.
+    mv "$pending" "$owner" && _vid1_durable_sync "$owner" "$dir" &&
         [ "$(gf_vid1_intent_read "$owner")" = "$v install primary $digest $boot" ]
 }
 gf_vid1_release_owner() {
@@ -176,7 +187,7 @@ gf_vid1_release_owner() {
     [ "$(gf_vid1_intent_read "$pending")" = "$v remove stock $digest $boot" ] || return 1
     if [ -e "$owner" ] || [ -L "$owner" ]; then
         gf_vid1_owner_matches "$owner" "$v" "$digest" || return 1
-        rm -f "$owner" && sync || return 1
+        _vid1_durable_remove "$owner" || return 1
     fi
     gf_vid1_intent_finish "$pending" "$v" remove stock "$digest" "$boot"
 }
@@ -197,7 +208,7 @@ gf_vid1_rebind_owner() (
     trap 'rm -f "${tmp:-}"' EXIT
     trap 'exit 1' HUP INT TERM
     printf '%s %s %s %s %s\n' "$v" install primary "$digest" "$boot" > "$tmp" &&
-        sync && mv "$tmp" "$owner" && sync && {
+        _vid1_durable_install "$tmp" "$owner" && {
         tmp=""
         trap - EXIT HUP INT TERM
         [ "$(gf_vid1_intent_read "$owner")" = "$v install primary $digest $boot" ]

@@ -1,4 +1,5 @@
 #!/bin/sh
+# AX53-ADAPTER-SELF-PREFLIGHT-V1
 set -eu
 export PATH=$PATH:/usr/sbin:/sbin:/usr/bin:/bin
 LIB="${GF_LIB_ROOT:-/usr/lib/gateway-failover}"

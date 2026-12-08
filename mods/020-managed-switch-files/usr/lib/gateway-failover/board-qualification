@@ -1,36 +1,39 @@
 #!/bin/sh
+# AX53-QUAL-SOURCEABLE-V1
 # Live board qualification checks.
 # Verifies real invariants (WAN/LAN isolation, control VLAN99 isolation,
 # absence of competing native DHCP/L3 daemons or offload, authenticated GF3/GF2
 # peer readiness, and controller-owned L3 resources) without artificial coupling
 # to peer WAN configs, whole-file hashes, or un-recreated disposable caches.
-set -eu
-export PATH=$PATH:/usr/sbin:/sbin:/usr/bin:/bin
-umask 077
+if [ "${GF_BOARD_QUAL_SOURCE:-0}" != 1 ]; then
+    set -eu
+    export PATH=$PATH:/usr/sbin:/sbin:/usr/bin:/bin
+    umask 077
+    GF_BQ_PREFLIGHT_LAYOUT=""
+fi
 LIB="${GF_LIB_ROOT:-/usr/lib/gateway-failover}"
 DATA="${GF_DATA_ROOT:-/tp_data}/gateway-failover"
-. "$LIB/core.sh"
-. "$LIB/control-profile.sh"
-. "$LIB/control-autostart.sh"
-. "$LIB/control-contract.sh"
-. "$LIB/health-auth.sh"
-. "$LIB/platform-l3.sh"
-. "$LIB/primary-probe.sh"
-. "$LIB/process-lock.sh"
-. "$LIB/transaction-profile.sh"
-. "$LIB/vid1-transition.sh"
-. "$LIB/managed-profile.sh"
-. "$LIB/vendor-guard.sh"
-. "$LIB/offload-policy.sh"
-. "$LIB/offload-boot.sh"
-. "$LIB/native-l3-boot.sh"
-. "$LIB/wan-led-bridge.sh"
-. "$LIB/commission-profile.sh"
+command -v gf_mono_now >/dev/null 2>&1 || [ ! -r "$LIB/telemetry.sh" ] || . "$LIB/telemetry.sh"
+command -v fo_step >/dev/null 2>&1 || . "$LIB/core.sh"
+command -v gf_control_load >/dev/null 2>&1 || . "$LIB/control-profile.sh"
+command -v gf_control_autostart_read >/dev/null 2>&1 || . "$LIB/control-autostart.sh"
+command -v gf_control_manifest >/dev/null 2>&1 || . "$LIB/control-contract.sh"
+command -v gf_health_fetch_ex >/dev/null 2>&1 || . "$LIB/health-auth.sh"
+command -v gf_l3_load >/dev/null 2>&1 || . "$LIB/platform-l3.sh"
+command -v gf_probe_verify >/dev/null 2>&1 || . "$LIB/primary-probe.sh"
+command -v gf_lock_owned_by_ancestor >/dev/null 2>&1 || . "$LIB/process-lock.sh"
+command -v gf_transaction_matches >/dev/null 2>&1 || . "$LIB/transaction-profile.sh"
+command -v gf_vid1_migrate >/dev/null 2>&1 || . "$LIB/vid1-transition.sh"
+command -v gf_managed_profile_matches >/dev/null 2>&1 || . "$LIB/managed-profile.sh"
+command -v ax53_vendor_quiescent >/dev/null 2>&1 || . "$LIB/vendor-guard.sh"
+command -v gf_offload_stop_plan >/dev/null 2>&1 || . "$LIB/offload-policy.sh"
+command -v gf_offload_boot_read >/dev/null 2>&1 || . "$LIB/offload-boot.sh"
+command -v gf_native_l3_boot_read >/dev/null 2>&1 || . "$LIB/native-l3-boot.sh"
+command -v gf_led_publish >/dev/null 2>&1 || . "$LIB/wan-led-bridge.sh"
+command -v gf_commission_digest >/dev/null 2>&1 || . "$LIB/commission-profile.sh"
 KEY="$DATA/control.key"
-fail() { echo "board qualification: $*" >&2; exit 1; }
+bq_fail() { echo "board qualification: $*" >&2; exit 1; }
 reject() { echo "board qualification: $*" >&2; return 1; }
-gf_control_load "$DATA/board.conf" || fail "missing/invalid board.conf"
-gf_l3_load "$DATA/platform.conf" || fail "missing/invalid platform.conf"
 
 firmware_matches() {
     local digest
@@ -47,8 +50,15 @@ firmware_matches() {
 }
 
 layout_state() {
-    local state
-    state=$("$LIB/rtl-readback" classify "$GF_CONTROL_VID") || return 1
+    local state t0="" t1="" dt_ms=0 rc=0
+    if command -v gf_mono_now_safe >/dev/null 2>&1; then t0=$(gf_mono_now_safe); fi
+    state=$("$LIB/rtl-readback" classify "$GF_CONTROL_VID") || rc=$?
+    if command -v gf_telemetry_emit >/dev/null 2>&1; then
+        t1=$(gf_mono_now_safe)
+        dt_ms=$(gf_mono_diff_ms "$t0" "$t1")
+        gf_telemetry_emit asic readback "classify:${state:-err}" "$rc" "$dt_ms"
+    fi
+    [ "$rc" -eq 0 ] || return 1
     case "$state" in
         stock|vid1-cleared|vid1-tagged|primary|wan-fenced|lan-fenced|fenced|fallback|wan-test|wan-test-pvid)
             printf '%s\n' "$state";;
@@ -126,12 +136,14 @@ prepare_ecm() {
 }
 
 native_off() {
-    local f name pid addresses fwd6
-    fwd6=$(cat /proc/sys/net/ipv6/conf/all/forwarding 2>/dev/null) || { reject "cannot read ipv6 forwarding"; return 1; }
+    local f name pid addresses fwd6 t0="" t1="" dt_ms=0
+    if command -v gf_mono_now_safe >/dev/null 2>&1; then t0=$(gf_mono_now_safe); fi
+    [ -r /proc/sys/net/ipv6/conf/all/forwarding ] &&
+        fwd6=$(cat /proc/sys/net/ipv6/conf/all/forwarding 2>/dev/null) || { reject "cannot read ipv6 forwarding"; return 1; }
     [ "$fwd6" = 0 ] || { reject "ipv6 all.forwarding=$fwd6 (expected 0)"; return 1; }
     for f in /proc/[0-9]*/comm; do
         [ -r "$f" ] || continue
-        name=$(cat "$f" 2>/dev/null) || continue
+        IFS= read -r name < "$f" 2>/dev/null || continue
         pid=${f#/proc/}; pid=${pid%/comm}
         case "$name" in
             dnsmasq)
@@ -156,6 +168,11 @@ native_off() {
         esac
     done
     offload_off || return 1
+    if command -v gf_telemetry_emit >/dev/null 2>&1; then
+        t1=$(gf_mono_now_safe)
+        dt_ms=$(gf_mono_diff_ms "$t0" "$t1")
+        gf_telemetry_emit board native-off "proc-scan:${1:-normal}" 0 "$dt_ms"
+    fi
     case "${1:-}" in early|recovery) return 0;; esac
     if [ "$GF_WAN_MODE" = dhcp ]; then
         GF_WAN_IP="" GF_WAN_PREFIX=""
@@ -264,10 +281,17 @@ primary_forwarding() {
 # Peer remains authenticated regardless of WAN configuration; incompatible operational
 # payloads (e.g. overlapping LAN DHCP pools) classify as not-ready, never auth failure.
 health() {
-    local peer_id detailed cls state info
+    local peer_id detailed cls state info t0="" t1="" dt_ms=0 rc=0
     control_matches || return 1
     peer_id=$(gf_peer_id_build) || return 1
-    detailed=$(gf_health_fetch_ex "$KEY" "$GF_PEER_IP" "$peer_id" "" 1) || return 1
+    if command -v gf_mono_now_safe >/dev/null 2>&1; then t0=$(gf_mono_now_safe); fi
+    detailed=$(gf_health_fetch_ex "$KEY" "$GF_PEER_IP" "$peer_id" "" 1) || rc=$?
+    if command -v gf_telemetry_emit >/dev/null 2>&1; then
+        t1=$(gf_mono_now_safe)
+        dt_ms=$(gf_mono_diff_ms "$t0" "$t1")
+        gf_telemetry_emit peer gf3-health health "$rc" "$dt_ms"
+    fi
+    [ "$rc" -eq 0 ] || return 1
     set -- $detailed
     cls="${1:-}" state="${2:-}" info="${3:--}"
     if [ "$cls" = "incompatible-config" ] ||
@@ -279,10 +303,16 @@ health() {
 }
 
 health_detailed() {
-    local peer_id out rc=0
+    local peer_id out rc=0 t0="" t1="" dt_ms=0
     control_matches || { echo "comm-failure control-unverified -"; return 12; }
     peer_id=$(gf_peer_id_build) || { echo "invalid-message peer-id -"; return 11; }
+    if command -v gf_mono_now_safe >/dev/null 2>&1; then t0=$(gf_mono_now_safe); fi
     out=$(gf_health_fetch_ex "$KEY" "$GF_PEER_IP" "$peer_id" "" 1) || rc=$?
+    if command -v gf_telemetry_emit >/dev/null 2>&1; then
+        t1=$(gf_mono_now_safe)
+        dt_ms=$(gf_mono_diff_ms "$t0" "$t1")
+        gf_telemetry_emit peer gf3-health detailed "$rc" "$dt_ms"
+    fi
     case "$rc" in
         0) printf '%s\n' "$out"; return 0;;
         10) echo "invalid-credential none -"; return 10;;
@@ -291,8 +321,9 @@ health_detailed() {
     esac
 }
 
-preflight() {
-    local cmd
+bq_preflight() {
+    local cmd mode="${1:-}" state t0="" t1="" dt_ms=0
+    if command -v gf_mono_now_safe >/dev/null 2>&1; then t0=$(gf_mono_now_safe); fi
     [ ! -e "$DATA/vid1.pending" ] && [ ! -L "$DATA/vid1.pending" ] || { reject "vid1.pending present"; return 1; }
     gf_vid1_owner_current "$DATA/vid1.owner" "$GF_CONTROL_VID" "$(gf_vid1_profile_digest "$DATA")" || { reject "vid1.owner missing or stale for current boot/profile"; return 1; }
     [ "$(id -u)" = 0 ] || { reject "root UID required"; return 1; }
@@ -302,7 +333,7 @@ preflight() {
         command -v "$cmd" >/dev/null || { reject "missing required runtime tool: $cmd"; return 1; }
     done
     control_profile_matches || { reject "control.profile missing or differs from board.conf"; return 1; }
-    if [ "${1:-}" != local ]; then
+    if [ "$mode" != local ]; then
         command -v wget >/dev/null || { reject "missing HTTP health client"; return 1; }
         command -v hexdump >/dev/null || command -v od >/dev/null || { reject "missing hexdump/od nonce tool"; return 1; }
         gf_health_key_ok "$KEY" || { reject "control.key missing or invalid"; return 1; }
@@ -311,16 +342,24 @@ preflight() {
     gf_journal_read "$DATA/journal" >/dev/null || { reject "invalid failover journal"; return 1; }
     if gf_journal_pending "$DATA/journal"; then
         # During pending recovery, allow owned partial resources (including missing wan.applied).
-        native_off recovery &&
-            gf_probe_partial_owned &&
-            layout_matches primary fenced fallback wan-test wan-fenced lan-fenced wan-test-pvid ||
+        native_off recovery && gf_probe_partial_owned &&
+            state=$(layout_state) ||
             { reject "pending journal with unrecognized probe, service, or layout"; return 1; }
+        case "$state" in
+            primary|fenced|fallback|wan-test|wan-fenced|lan-fenced|wan-test-pvid) ;;
+            *) { reject "pending journal with unrecognized layout: $state"; return 1; };;
+        esac
+        if command -v gf_telemetry_emit >/dev/null 2>&1; then
+            t1=$(gf_mono_now_safe)
+            dt_ms=$(gf_mono_diff_ms "$t0" "$t1")
+            gf_telemetry_emit board preflight "pending:${state}" 0 "$dt_ms"
+        fi
+        [ "$mode" != classify ] || printf '%s\n' "$state"
         return 0
     fi
     native_off || return 1
-    local state
     state=$(layout_state) || { reject "authoritative ASIC layout readback failed"; return 1; }
-    if [ "${1:-}" = local ] && [ "$state" != primary ]; then
+    if [ "$mode" = local ] && [ "$state" != primary ]; then
         reject "NORMAL boot requires primary layout"; return 1
     fi
     case "$state" in
@@ -328,6 +367,12 @@ preflight() {
         fallback) gf_probe_available || { reject "fallback layout with unexpected control probe route"; return 1; };;
         *) { reject "unexpected ASIC layout state for preflight: $state"; return 1; };;
     esac
+    if command -v gf_telemetry_emit >/dev/null 2>&1; then
+        t1=$(gf_mono_now_safe)
+        dt_ms=$(gf_mono_diff_ms "$t0" "$t1")
+        gf_telemetry_emit board preflight "stable:${state}" 0 "$dt_ms"
+    fi
+    [ "$mode" != classify ] || printf '%s\n' "$state"
 }
 
 control_profile_matches() {
@@ -507,10 +552,10 @@ control_begin() {
         fi
     fi
     tmp=$(mktemp "$DATA/control.pending.tmp.XXXXXX") || return 1
-    if ! printf '%s\n' "$1" > "$tmp" || ! sync || ! mv "$tmp" "$DATA/control.pending"; then
+    if ! printf '%s\n' "$1" > "$tmp" || ! gf_durable_install "$tmp" "$DATA/control.pending"; then
         rm -f "$tmp"; return 1
     fi
-    sync && [ "$(control_intent)" = "$1" ]
+    [ "$(control_intent)" = "$1" ]
 }
 
 prepare_control_linux() {
@@ -545,7 +590,7 @@ prepare_control_linux() {
                 gf_vid1_rebind_owner "$DATA/vid1.pending" "$DATA/vid1.owner" "$GF_CONTROL_VID" "$digest" "$boot" || return 1
         fi
     fi
-    rm -f "$DATA/control.pending" && sync
+    gf_durable_remove "$DATA/control.pending"
 }
 
 remove_control_linux() {
@@ -557,7 +602,7 @@ remove_control_linux() {
         vconfig rem "$GF_CONTROL_IF" &&
         [ ! -e "/sys/class/net/$GF_CONTROL_IF" ] && gf_control_vlan_inventory absent &&
         gf_control_remove_firewall && gf_probe_remove && layout_matches primary unarmed || return 1
-    rm -f "$DATA/control.pending" && sync && rm -f "$DATA/control.profile" && sync
+    gf_durable_remove "$DATA/control.pending" && gf_durable_remove "$DATA/control.profile"
 }
 
 recover_control_linux() {
@@ -582,134 +627,159 @@ recover_control_linux() {
         gf_control_remove_partial && gf_probe_remove && control_linux_absent || return 1
     if [ "$operation" = boot-cleanup ]; then
         control_boot_layout >/dev/null && control_profile_matches || return 1
-        rm -f "$DATA/control.pending" && sync
+        gf_durable_remove "$DATA/control.pending"
     else
         layout_matches primary unarmed || return 1
-        rm -f "$DATA/control.pending" && sync &&
-            rm -f "$DATA/control.profile" && sync
+        gf_durable_remove "$DATA/control.pending" &&
+            gf_durable_remove "$DATA/control.profile"
     fi
 }
 
-case "${1:-}" in
-    preflight) [ "$(control_intent)" = none ] && preflight;;
-    preflight-local) [ "$(control_intent)" = none ] && gf_journal_normal_or_absent "$DATA/journal" && preflight local && gf_l3_off;;
-    verify-fallback-reset) fallback_reset_gate full;;
-    verify-fallback-reset-l2) fallback_reset_gate l2-only;;
-    control-plan) gf_control_manifest;;
-    vid1-maintenance-gate) [ "$#" -eq 2 ] && vid1_maintenance_gate "$2";;
-    prepare-ecm) prepare_ecm;;
-    verify-offload-off) offload_off && ax53_vendor_quiescent;;
-    prepare-control-linux) prepare_control_linux;;
-    remove-control-linux) remove_control_linux;;
-    recover-control-linux) recover_control_linux;;
-    restore-control-boot) prepare_control_linux boot;;
-    cleanup-control-boot) recover_control_linux boot-cleanup;;
-    control-vid) printf '%s\n' "$GF_CONTROL_VID";;
-    verify-control) [ "$#" -eq 2 ] && [ "$2" = "$GF_CONTROL_VID" ] && control_matches;;
-    verify-layout) [ "$#" -eq 3 ] && [ "$3" = "$GF_CONTROL_VID" ] && layout_matches "$2";;
-    verify-native-services-off) native_off && ax53_vendor_quiescent;;
-    verify-l3-off) native_off && gf_l3_off;;
-    verify-disarmed-boot-clean) control_linux_absent && native_off && gf_l3_off && ax53_vendor_quiescent;;
-    verify-early-control-reset-clean)
-        [ "$(gf_native_l3_boot_read "$DATA/native-l3-boot.conf")" = l2-only ] &&
-            [ "$(gf_offload_boot_read "$DATA/offload-boot.conf")" = software-only ] &&
-            control_linux_absent && native_off early && gf_l3_routing_dns_off &&
-            gf_chain_absent filter AX53GF_IN && gf_chain_absent filter AX53GF_FWD &&
-            gf_chain_absent nat AX53GF_NAT && ax53_vendor_quiescent || exit 1
-        addresses=$(ip -4 addr show) || exit 1
-        printf '%s\n' "$addresses" | awk -v lan="$GF_GW/24" -v wan="${GF_WAN_IP:-none}/${GF_WAN_PREFIX:-0}" -v legacy="$GF_LEGACY_DNS/32" '
-            $1=="inet" && ($2==lan || $2==wan || $2==legacy){bad=1}
-            END{exit bad}' ;;
-    verify-l3-fallback)
-        native_off && owned_rules && gf_probe_available &&
-            { gf_l3_verify || gf_l3_verify_lease_lost; };;
-    verify-recovery-ownership)
-        # Allow recovery even if transaction.profile/seal was never written
-        # (e.g. failure before snapshot-profile or Build12 inherited journal)
-        # or if wan.lease was deleted by deconfig!
-        gf_recovery_profiles_valid "$DATA" &&
-            native_off recovery && owned_rules && gf_probe_partial_owned;;
-    health-detailed) health_detailed;;
-    probe-primary)
-        layout=$(layout_state) || { echo unknown; exit 0; }
-        if [ "$layout" = primary ] || [ "$layout" = fallback ] || [ "$layout" = fenced ]; then :
-        else echo unknown; exit 0; fi
-        control_matches || { echo unknown; exit 0; }
-        if result=$(health); then
-            rc=2
-            if [ "$layout" = primary ] && [ "$result" = healthy ]; then
-                rc=0; primary_forwarding || rc=$?
+bq_dispatch() {
+    local layout result rc failed addresses target
+    case "${1:-}" in
+        preflight) [ "$(control_intent)" = none ] && bq_preflight;;
+        preflight-classify) [ "$(control_intent)" = none ] && bq_preflight classify;;
+        preflight-local) [ "$(control_intent)" = none ] && gf_journal_normal_or_absent "$DATA/journal" && bq_preflight local && gf_l3_off;;
+        verify-fallback-reset) fallback_reset_gate full;;
+        verify-fallback-reset-l2) fallback_reset_gate l2-only;;
+        control-plan) gf_control_manifest;;
+        vid1-maintenance-gate) [ "$#" -eq 2 ] && vid1_maintenance_gate "$2";;
+        prepare-ecm) prepare_ecm;;
+        verify-offload-off) offload_off && ax53_vendor_quiescent;;
+        prepare-control-linux) prepare_control_linux;;
+        remove-control-linux) remove_control_linux;;
+        recover-control-linux) recover_control_linux;;
+        restore-control-boot) prepare_control_linux boot;;
+        cleanup-control-boot) recover_control_linux boot-cleanup;;
+        control-vid) printf '%s\n' "$GF_CONTROL_VID";;
+        verify-control) [ "$#" -eq 2 ] && [ "$2" = "$GF_CONTROL_VID" ] && control_matches;;
+        classify-layout) [ "$#" -eq 2 ] && [ "$2" = "$GF_CONTROL_VID" ] && layout_state;;
+        verify-layout) [ "$#" -eq 3 ] && [ "$3" = "$GF_CONTROL_VID" ] && layout_matches "$2";;
+        verify-layout-any)
+            [ "$#" -ge 3 ] && [ "$2" = "$GF_CONTROL_VID" ] || return 1
+            shift 2
+            layout_matches "$@";;
+        verify-native-services-off) native_off && ax53_vendor_quiescent;;
+        verify-l3-off) native_off && gf_l3_off;;
+        verify-disarmed-boot-clean) control_linux_absent && native_off && gf_l3_off && ax53_vendor_quiescent;;
+        verify-early-control-reset-clean)
+            [ "$(gf_native_l3_boot_read "$DATA/native-l3-boot.conf")" = l2-only ] &&
+                [ "$(gf_offload_boot_read "$DATA/offload-boot.conf")" = software-only ] &&
+                control_linux_absent && native_off early && gf_l3_routing_dns_off &&
+                gf_chain_absent filter AX53GF_IN && gf_chain_absent filter AX53GF_FWD &&
+                gf_chain_absent nat AX53GF_NAT && ax53_vendor_quiescent || return 1
+            addresses=$(ip -4 addr show) || return 1
+            printf '%s\n' "$addresses" | awk -v lan="$GF_GW/24" -v wan="${GF_WAN_IP:-none}/${GF_WAN_PREFIX:-0}" -v legacy="$GF_LEGACY_DNS/32" '
+                $1=="inet" && ($2==lan || $2==wan || $2==legacy){bad=1}
+                END{exit bad}' ;;
+        verify-l3-fallback)
+            native_off && owned_rules && gf_probe_available &&
+                { gf_l3_verify || gf_l3_verify_lease_lost; };;
+        verify-recovery-ownership)
+            # Allow recovery even if transaction.profile/seal was never written
+            # (e.g. failure before snapshot-profile or Build12 inherited journal)
+            # or if wan.lease was deleted by deconfig!
+            gf_recovery_profiles_valid "$DATA" &&
+                native_off recovery && owned_rules && gf_probe_partial_owned;;
+        health-detailed) health_detailed;;
+        probe-primary)
+            if [ -n "${GF_BQ_PREFLIGHT_LAYOUT:-}" ]; then
+                layout=$GF_BQ_PREFLIGHT_LAYOUT
+                GF_BQ_PREFLIGHT_LAYOUT=""
+            else
+                layout=$(layout_state) || { echo unknown; return 0; }
             fi
-            control_matches || { echo unknown; exit 0; }
-            fo_signed_probe "$layout" "$result" "$rc"
-        elif [ "$layout" = primary ]; then
-            gf_probe_verify || { echo unknown; exit 0; }
-            if ping -I "$GF_CONTROL_IP" -c 1 -W 1 "$GF_PEER_IP" >/dev/null 2>&1; then echo unknown; exit 0
-            else rc=$?; [ "$rc" -eq 1 ] || { echo unknown; exit 0; }; fi
-            if ping -I "$GF_LAN" -c 1 -W 1 "$GF_GW" >/dev/null 2>&1; then echo unknown
-            else rc=$?
-                if [ "$rc" -eq 1 ] && layout_matches primary && control_matches; then echo down
-                else echo unknown; fi
-            fi
-        else echo unknown
-        fi;;
-    verify-primary-ready-isolated)
-        layout_matches fallback fenced || exit 1
-        result=$(health) || exit 1
-        case "$result" in ready|healthy|upstream-down) exit 0;; *) exit 1;; esac;;
-    verify-primary-wan)
-        fo_wan_trial_sample() {
-            local reply
-            layout_matches wan-test && gf_l3_off && native_off || return 2
-            reply=$(health) || return 2
-            control_matches || return 2
-            case "$reply" in healthy) return 0;; ready|upstream-down) return 1;; *) return 2;; esac
-        }
-        fo_wait_wan_trial;;
-    wan-indicator)
-        # Lightweight, read-only WAN connectivity probe WITHOUT ASIC scans or
-        # network lock requirement! Green means verified end-to-end Internet
-        # connectivity, never Ethernet link or GF3 auth alone.
-        if gf_journal_normal_or_absent "$DATA/journal" && control_matches && gf_l3_off && native_off; then
-            result=$(health) || { echo unknown; exit 0; }
-            rc=2
-            if [ "$result" = healthy ]; then rc=0; primary_forwarding || rc=$?; fi
-            control_matches || { echo unknown; exit 0; }
-            fo_wan_indicator primary "$(fo_signed_probe primary "$result" "$rc")"
-        elif gf_journal_is "$DATA/journal" stable:FAILOVER && gf_probe_available && native_off && owned_rules; then
-            if ! gf_l3_wan_active_load 2>/dev/null || [ -z "$GF_WAN_IP" ]; then
-                # Lease temporarily lost in dynamic DHCP mode -> upstream is down (orange).
-                if gf_l3_verify_lease_lost 2>/dev/null; then echo orange; else echo unknown; fi
-                exit 0
-            fi
-            gf_l3_verify || { echo unknown; exit 0; }
-            failed=0; result=unknown
-            for target in 1.1.1.1 8.8.8.8; do
-                gf_route_via_wan "$target" "$GF_WAN_IP" "" || { echo unknown; exit 0; }
-                if ping -I "$GF_WAN_IP" -c 1 -W 1 "$target" >/dev/null 2>&1; then
-                    result=healthy; break
-                else rc=$?; [ "$rc" -eq 1 ] || { echo unknown; exit 0; }; fi
-                failed=$((failed+1))
-            done
-            [ "$failed" -ne 2 ] || result=upstream-down
-            fo_wan_indicator fallback "$result"
-        else echo unknown
-        fi;;
-    verify-primary-wan-final)
-        layout_matches wan-test && gf_l3_off && native_off &&
-            [ "$(health)" = healthy ] && control_matches;;
-    verify-primary-forwarding) layout_matches primary && primary_forwarding;;
-    verify-writers-quiescent) ax53_vendor_quiescent;;
-    commission-token)
-        gf_commission_digest "$DATA" "$LIB" "";;
-    diagnostics)
-        printf 'offload_boot=%s\n' "$(gf_offload_boot_read "$DATA/offload-boot.conf" 2>/dev/null || echo invalid)"
-        printf 'native_l3_boot=%s\n' "$(gf_native_l3_boot_read "$DATA/native-l3-boot.conf" 2>/dev/null || echo invalid)"
-        if [ -e "$DATA/control.pending" ]; then echo control_transaction=pending; fi
-        if m=$(layout_state 2>/dev/null); then printf 'layout=%s\n' "$m"; fi
-        if offload_off 2>/dev/null; then echo offload=off; else echo offload=active-or-unverified; fi
-        if native_off 2>/dev/null; then echo native_services=off; else echo native_services=unverified; fi
-        if gf_l3_off 2>/dev/null; then echo l3_fallback=off; else echo l3_fallback=active-or-unverified; fi
-        if control_matches 2>/dev/null; then echo control=present; else echo control=unverified; fi;;
-    *) exit 2;;
-esac
+            if [ "$layout" = primary ] || [ "$layout" = fallback ] || [ "$layout" = fenced ]; then :
+            else echo unknown; return 0; fi
+            control_matches || { echo unknown; return 0; }
+            if result=$(health); then
+                rc=2
+                if [ "$layout" = primary ] && [ "$result" = healthy ]; then
+                    rc=0; primary_forwarding || rc=$?
+                fi
+                control_matches || { echo unknown; return 0; }
+                fo_signed_probe "$layout" "$result" "$rc"
+            elif [ "$layout" = primary ]; then
+                gf_probe_verify || { echo unknown; return 0; }
+                if ping -I "$GF_CONTROL_IP" -c 1 -W 1 "$GF_PEER_IP" >/dev/null 2>&1; then echo unknown; return 0
+                else rc=$?; [ "$rc" -eq 1 ] || { echo unknown; return 0; }; fi
+                if ping -I "$GF_LAN" -c 1 -W 1 "$GF_GW" >/dev/null 2>&1; then echo unknown
+                else rc=$?
+                    if [ "$rc" -eq 1 ] && layout_matches primary && control_matches; then echo down
+                    else echo unknown; fi
+                fi
+            else echo unknown
+            fi;;
+        verify-primary-ready-isolated)
+            layout_matches fallback fenced || return 1
+            result=$(health) || return 1
+            case "$result" in ready|healthy|upstream-down) return 0;; *) return 1;; esac;;
+        verify-primary-wan)
+            fo_wan_trial_pause() { gf_sleep_ms 500; }
+            fo_wan_trial_sample() {
+                local reply
+                reply=$(health) || return 2
+                case "$reply" in
+                    healthy)
+                        layout_matches wan-test && gf_l3_off && native_off && control_matches || return 2
+                        return 0;;
+                    ready|upstream-down) return 1;;
+                    *) return 2;;
+                esac
+            }
+            fo_wait_wan_trial;;
+        wan-indicator)
+            # Lightweight, read-only WAN connectivity probe WITHOUT ASIC scans or
+            # network lock requirement! Green means verified end-to-end Internet
+            # connectivity, never Ethernet link or GF3 auth alone.
+            if gf_journal_normal_or_absent "$DATA/journal" && control_matches && gf_l3_off && native_off; then
+                result=$(health) || { echo unknown; return 0; }
+                rc=2
+                if [ "$result" = healthy ]; then rc=0; primary_forwarding || rc=$?; fi
+                control_matches || { echo unknown; return 0; }
+                fo_wan_indicator primary "$(fo_signed_probe primary "$result" "$rc")"
+            elif gf_journal_is "$DATA/journal" stable:FAILOVER && gf_probe_available && native_off && owned_rules; then
+                if ! gf_l3_wan_active_load 2>/dev/null || [ -z "$GF_WAN_IP" ]; then
+                    # Lease temporarily lost in dynamic DHCP mode -> upstream is down (orange).
+                    if gf_l3_verify_lease_lost 2>/dev/null; then echo orange; else echo unknown; fi
+                    return 0
+                fi
+                gf_l3_verify || { echo unknown; return 0; }
+                failed=0; result=unknown
+                for target in 1.1.1.1 8.8.8.8; do
+                    gf_route_via_wan "$target" "$GF_WAN_IP" "" || { echo unknown; return 0; }
+                    if ping -I "$GF_WAN_IP" -c 1 -W 1 "$target" >/dev/null 2>&1; then
+                        result=healthy; break
+                    else rc=$?; [ "$rc" -eq 1 ] || { echo unknown; return 0; }; fi
+                    failed=$((failed+1))
+                done
+                [ "$failed" -ne 2 ] || result=upstream-down
+                fo_wan_indicator fallback "$result"
+            else echo unknown
+            fi;;
+        verify-primary-wan-final)
+            layout_matches wan-test && gf_l3_off && native_off &&
+                [ "$(health)" = healthy ] && control_matches;;
+        verify-primary-forwarding) layout_matches primary && primary_forwarding;;
+        verify-writers-quiescent) ax53_vendor_quiescent;;
+        commission-token)
+            gf_commission_digest "$DATA" "$LIB" "";;
+        diagnostics)
+            printf 'offload_boot=%s\n' "$(gf_offload_boot_read "$DATA/offload-boot.conf" 2>/dev/null || echo invalid)"
+            printf 'native_l3_boot=%s\n' "$(gf_native_l3_boot_read "$DATA/native-l3-boot.conf" 2>/dev/null || echo invalid)"
+            if [ -e "$DATA/control.pending" ]; then echo control_transaction=pending; fi
+            if m=$(layout_state 2>/dev/null); then printf 'layout=%s\n' "$m"; fi
+            if offload_off 2>/dev/null; then echo offload=off; else echo offload=active-or-unverified; fi
+            if native_off 2>/dev/null; then echo native_services=off; else echo native_services=unverified; fi
+            if gf_l3_off 2>/dev/null; then echo l3_fallback=off; else echo l3_fallback=active-or-unverified; fi
+            if control_matches 2>/dev/null; then echo control=present; else echo control=unverified; fi;;
+        *) return 2;;
+    esac
+}
+if [ "${GF_BOARD_QUAL_SOURCE:-0}" != 1 ]; then
+    gf_control_load "$DATA/board.conf" || bq_fail "missing/invalid board.conf"
+    gf_l3_load "$DATA/platform.conf" || bq_fail "missing/invalid platform.conf"
+    bq_dispatch "$@"
+    exit $?
+fi

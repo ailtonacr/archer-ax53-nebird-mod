@@ -23,7 +23,10 @@ gf_native_l3_boot_write() (
     current=$(gf_native_l3_boot_read "$file") || return 1
     case "$mode" in
         stock)
-            [ "$current" = stock ] || { rm "$file" && sync || return 1; }
+            if [ "$current" != stock ]; then
+                if command -v gf_durable_remove >/dev/null 2>&1; then gf_durable_remove "$file" || return 1
+                else rm "$file" && sync || return 1; fi
+            fi
             ;;
         l2-only)
             if [ "$current" != l2-only ]; then
@@ -31,7 +34,7 @@ gf_native_l3_boot_write() (
                 trap 'rm -f "${tmp:-}"' EXIT
                 trap 'exit 1' HUP INT TERM
                 printf '%s\n' mode=l2-only > "$tmp" &&
-                    sync && mv "$tmp" "$file" && sync || return 1
+                    if command -v gf_durable_install >/dev/null 2>&1; then gf_durable_install "$tmp" "$file"; else sync && mv "$tmp" "$file" && sync; fi || return 1
                 tmp=""
                 trap - EXIT HUP INT TERM
             fi

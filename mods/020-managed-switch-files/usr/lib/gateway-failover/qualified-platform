@@ -23,36 +23,139 @@ DRIVER=/proc/driver/rtl8367s
 
 fail() { echo "AX53 platform: $*" >&2; exit 1; }
 QUAL="$LIB/board-qualification"
+GF_TXN_ASIC_STATE=""
+GF_TXN_WAN_TRIAL_VERIFIED=0
+GF_BQ_CONFIG_LOADED=0
+GF_BQ_PREFLIGHT_LAYOUT=""
+
+# Source board-qualification in-process when it is the canonical sourceable
+# library; keep external execution when tests substitute a mock script.
+if [ -r "$QUAL" ] && [ ! -L "$QUAL" ]; then
+    # Read first 3 lines safely with head-free shell loop
+    _q_sourceable=0
+    {
+        IFS= read -r _q1 || :
+        IFS= read -r _q2 || :
+        IFS= read -r _q3 || :
+        case "$_q1
+$_q2
+$_q3" in *'AX53-QUAL-SOURCEABLE-V1'*) _q_sourceable=1;; esac
+    } < "$QUAL"
+    if [ "$_q_sourceable" = 1 ]; then
+        GF_BOARD_QUAL_SOURCE=1
+        . "$QUAL"
+        gf_qual() {
+            if [ "$GF_BQ_CONFIG_LOADED" = 0 ]; then
+                if [ "${1:-}" = diagnostics ]; then
+                    gf_control_load "$DATA/board.conf" >/dev/null 2>&1 || :
+                    gf_l3_load "$DATA/platform.conf" >/dev/null 2>&1 || :
+                else
+                    gf_control_load "$DATA/board.conf" || return 1
+                    gf_l3_load "$DATA/platform.conf" || return 1
+                    GF_BQ_CONFIG_LOADED=1
+                fi
+            fi
+            bq_dispatch "$@"
+        }
+        QUAL=gf_qual
+    fi
+fi
 
 preflight() {
-    [ -x "$QUAL" ] || return 1
-    "$QUAL" preflight || return 1
+    local state=""
+    [ "${QUAL}" = gf_qual ] || [ -x "$QUAL" ] || return 1
+    if [ "${QUAL}" = gf_qual ]; then
+        state=$(gf_qual preflight-classify) || return 1
+        GF_TXN_ASIC_STATE=$state
+        GF_BQ_PREFLIGHT_LAYOUT=$state
+    else
+        "$QUAL" preflight || return 1
+        GF_TXN_ASIC_STATE=""
+    fi
     gf_managed_profile_matches "${GF_DATA_ROOT:-/tp_data}/managed-switch/config" || return 1
     gf_control_load "$DATA/board.conf" || return 1
     control=$("$QUAL" control-vid) || return 1
     [ "$control" = "$GF_CONTROL_VID" ] || return 1
     gf_layout primary "$control" >/dev/null || return 1
     [ -w "$DRIVER/vlan" ] && [ -w "$DRIVER/port" ] || return 1
-    [ -x /usr/sbin/ip ] && [ -x /usr/sbin/dnsmasq ] && command -v iptables >/dev/null || return 1
+    { [ -x /usr/sbin/ip ] || command -v ip >/dev/null 2>&1; } &&
+        { [ -x /usr/sbin/dnsmasq ] || command -v dnsmasq >/dev/null 2>&1; } &&
+        command -v iptables >/dev/null 2>&1 || return 1
     gf_l3_load "$DATA/platform.conf" || return 1
+    GF_BQ_CONFIG_LOADED=1
+}
+
+rtl_invalidate_asic() {
+    GF_TXN_ASIC_STATE=""
+}
+
+rtl_classify() {
+    local state
+    GF_TXN_ASIC_STATE=""
+    if [ "$QUAL" = gf_qual ]; then
+        state=$(gf_qual classify-layout "$1") || return 1
+    else
+        state=$("$LIB/rtl-readback" classify "$1") || return 1
+    fi
+    GF_TXN_ASIC_STATE=$state
+    printf '%s\n' "$state"
+}
+
+rtl_verify_txn() {
+    local ctrl="$1" expected
+    shift
+    if [ -z "$GF_TXN_ASIC_STATE" ]; then
+        rtl_classify "$ctrl" >/dev/null || return 1
+    fi
+    for expected in "$@"; do
+        [ "$expected" != unarmed ] || expected=vid1-tagged
+        if [ "$GF_TXN_ASIC_STATE" = "$expected" ]; then
+            return 0
+        fi
+    done
+    GF_TXN_ASIC_STATE=""
+    return 1
+}
+
+rtl_verify_pre() {
+    rtl_verify_txn "$2" "$1" || { GF_TXN_ASIC_STATE=""; return 1; }
+    GF_TXN_ASIC_STATE=""
+    return 0
 }
 
 rtl_write() (
-    local node="$1" native_lock="$RUN/switch-set.lock" ownership_control
+    local node="$1" native_lock="$RUN/switch-set.lock" ownership_control t0="" t1="" dt_ms=0 rc=0
     shift
     case "$node" in vlan|port) ;; *) return 1;; esac
     gf_lock_owned_by_ancestor "$RUN/ax53-network.lock" || return 1
-    ownership_control=$("$QUAL" control-vid) || return 1
+    if [ -n "${control:-}" ]; then
+        ownership_control=$control
+    else
+        ownership_control=$("$QUAL" control-vid) || return 1
+    fi
     "$LIB/rtl-ownership" assert-transition "$ownership_control" || return 1
     [ -f "$native_lock" ] && [ ! -L "$native_lock" ] || return 1
     [ -e "$DRIVER/$node" ] && [ -w "$DRIVER/$node" ] || return 1
+    if command -v gf_mono_now_safe >/dev/null 2>&1; then t0=$(gf_mono_now_safe); fi
     exec 9<>"$native_lock"
     flock -n -x 9 || return 1
-    printf '%s\n' "$*" > "$DRIVER/$node"
+    printf '%s\n' "$*" > "$DRIVER/$node" || rc=$?
+    if command -v gf_telemetry_emit >/dev/null 2>&1; then
+        t1=$(gf_mono_now_safe)
+        dt_ms=$(gf_mono_diff_ms "$t0" "$t1")
+        gf_telemetry_emit asic write "rtl-write:$node" "$rc" "$dt_ms"
+    fi
+    return "$rc"
 )
 
 rtl_verify() {
-    "$QUAL" verify-layout "$1" "$2"
+    GF_TXN_ASIC_STATE=""
+    "$QUAL" verify-layout "$1" "$2" || return 1
+    if [ "$1" = unarmed ]; then
+        GF_TXN_ASIC_STATE=vid1-tagged
+    else
+        GF_TXN_ASIC_STATE=$1
+    fi
 }
 
 vid1_read() { "$LIB/rtl-readback" classify "$1"; }
@@ -176,10 +279,10 @@ require_intent() {
     gf_journal_is "$DATA/journal" "pending:$1" &&
         profile_matches && "$QUAL" verify-native-services-off || return 1
     case "$2" in
-        fence-primary|refence-primary) rtl_verify primary "$control" || return 1;;
-        enable-local-wan|prepare-firewall|restore-firewall|open-primary-wan-test|restore-local-wan|release-gateway) rtl_verify fenced "$control" || return 1;;
-        close-primary-wan-test|reconnect-primary) rtl_verify wan-test "$control" || return 1;;
-        *) rtl_verify fallback "$control" || return 1;;
+        fence-primary|refence-primary) rtl_verify_txn "$control" primary || return 1;;
+        enable-local-wan|prepare-firewall|restore-firewall|open-primary-wan-test|restore-local-wan|release-gateway) rtl_verify_txn "$control" fenced || return 1;;
+        close-primary-wan-test|reconnect-primary) rtl_verify_txn "$control" wan-test || return 1;;
+        *) rtl_verify_txn "$control" fallback || return 1;;
     esac
     record_step "$2"
 }
@@ -189,7 +292,7 @@ snapshot_profile() {
     gf_journal_is "$DATA/journal" pending:takeover || { echo "snapshot-profile: journal not pending:takeover" >&2; return 1; }
     rules=$(gf_rules_read) || { echo "snapshot-profile: ip rule read failed" >&2; return 1; }
     gf_policy_precedence "$rules" || { echo "snapshot-profile: ip policy precedence check failed" >&2; return 1; }
-    rtl_verify primary "$control" || { echo "snapshot-profile: ASIC layout not primary" >&2; return 1; }
+    rtl_verify_txn "$control" primary || { echo "snapshot-profile: ASIC layout not primary" >&2; return 1; }
     gf_l3_off || { echo "snapshot-profile: fallback L3 not off" >&2; return 1; }
     gf_probe_verify || { echo "snapshot-profile: primary probe rules/routes invalid" >&2; return 1; }
     "$QUAL" verify-native-services-off || { echo "snapshot-profile: native services not off" >&2; return 1; }
@@ -230,6 +333,7 @@ fallback_reset_rebuild() {
     fi
     if [ "$state" = reset ]; then
         record_step reset-direct-fallback || return 1
+        rtl_invalidate_asic
         rtl_write vlan set 1 0 0 &&
             rtl_write port ptype set 16 1 &&
             rtl_write port ptype set 1 1 &&
@@ -247,7 +351,7 @@ fallback_reset_rebuild() {
             gf_vid1_intent_rebind_boot "$DATA/vid1.pending" "$GF_CONTROL_VID" install primary "$digest" "$boot" 2>/dev/null || {
                 tmp_v=$(mktemp "$DATA/vid1.pending.tmp.XXXXXX") || return 1
                 if ! printf '%s install primary %s %s\n' "$GF_CONTROL_VID" "$digest" "$boot" > "$tmp_v" ||
-                    ! sync || ! mv "$tmp_v" "$DATA/vid1.pending" || ! sync; then
+                    ! gf_durable_install "$tmp_v" "$DATA/vid1.pending"; then
                     rm -f "$tmp_v"; return 1
                 fi
             }
@@ -291,7 +395,7 @@ fallback_reset_rebuild() {
 require_recovery() {
     export GF_RECOVERY_ACTIVE=1
     journal_pending && profile_matches &&
-        (rtl_verify fenced "$control" || rtl_verify fallback "$control" || rtl_verify primary "$control") &&
+        rtl_verify_txn "$control" fenced fallback primary &&
         "$QUAL" verify-recovery-ownership &&
         record_step "$1"
 }
@@ -377,21 +481,31 @@ case "${1:-}" in
         fi ;;
     diagnostics)
         printf '%s\n' 'Platform dispatcher present; qualification required.'
-        [ -x "$QUAL" ] || printf '%s\n' 'Missing qualified board readback/health contract.'
+        [ -x "$QUAL" ] || [ "$QUAL" = gf_qual ] || printf '%s\n' 'Missing qualified board readback/health contract.'
         [ -f "$DATA/platform.conf" ] || printf '%s\n' 'Missing explicit fallback network profile.'
         [ -f "$DATA/board.conf" ] || printf '%s\n' 'Missing control profile.'
-        [ ! -x "$QUAL" ] || "$QUAL" diagnostics || :
+        { [ ! -x "$QUAL" ] && [ "$QUAL" != gf_qual ]; } || "$QUAL" diagnostics || :
         exit 0;;
 esac
 
 preflight || fail "unqualified board"
 
 dispatch_step() {
+if ! command -v rtl_verify_txn >/dev/null 2>&1; then
+    rtl_invalidate_asic() { :; }
+    rtl_verify_txn() {
+        local _c="$1" _s
+        shift
+        for _s in "$@"; do rtl_verify "$_s" "$_c" && return 0; done
+        return 1
+    }
+fi
 case "$1" in
     rebuild-fallback-l3)
+        rtl_invalidate_asic
         if gf_lock_owned_by_ancestor "$RUN/ax53-network.lock" &&
             gf_journal_is "$DATA/journal" pending:takeover && profile_matches &&
-            rtl_verify fallback "$control" && gf_probe_available &&
+            rtl_verify_txn "$control" fallback && gf_probe_available &&
             gf_l3_verify && "$QUAL" verify-native-services-off &&
             "$QUAL" verify-l3-fallback; then
             return 0
@@ -401,30 +515,32 @@ case "$1" in
                 gf_journal_is "$DATA/journal" pending:takeover && profile_matches &&
                 gf_boot_id_changed "$DATA/transaction.boot" &&
                 [ "$(cat "$DATA/transaction.step" 2>/dev/null)" = "pending:takeover rebuild-fallback-l3" ] &&
-                rtl_verify fallback "$control" && gf_probe_available &&
+                rtl_verify_txn "$control" fallback && gf_probe_available &&
                 "$QUAL" verify-recovery-ownership &&
                 gf_fallback_dhcp_wait_ready &&
                 gf_l3_recover && fallback_boot_gate pending:takeover || return 1
         fi
         record_step rebuild-fallback-l3 &&
             gf_l3_prepare_firewall && gf_firewall_verify &&
-            rtl_verify fallback "$control" && gf_l3_claim &&
-            rtl_verify fallback "$control" && gf_l3_start_routing &&
-            rtl_verify fallback "$control" && gf_l3_start_dns &&
-            rtl_verify fallback "$control" && gf_l3_verify &&
+            rtl_verify_txn "$control" fallback && gf_l3_claim &&
+            rtl_invalidate_asic &&
+            rtl_verify_txn "$control" fallback && gf_l3_start_routing &&
+            gf_l3_start_dns &&
+            rtl_invalidate_asic &&
+            rtl_verify_txn "$control" fallback && gf_l3_verify &&
             "$QUAL" verify-l3-fallback;;
-    primary-layout) rtl_verify primary "$control" && gf_probe_verify;;
+    primary-layout) rtl_verify_txn "$control" primary && gf_probe_verify;;
     snapshot-profile) snapshot_profile;;
-    verify-isolated-layout) rtl_verify fenced "$control";;
+    verify-isolated-layout) rtl_verify_txn "$control" fenced;;
     verify-fenced)
-        rtl_verify fenced "$control" || rtl_verify fallback "$control";;
+        rtl_verify_txn "$control" fenced fallback;;
     local-services-off) gf_l3_off && "$QUAL" verify-native-services-off && "$QUAL" verify-l3-off;;
     probe-primary) "$QUAL" probe-primary;;
     verify-return)
         gf_l3_off && "$QUAL" verify-native-services-off && "$QUAL" verify-l3-off &&
-            rtl_verify primary "$control" && gf_probe_verify;;
+            rtl_verify_txn "$control" primary && gf_probe_verify;;
     verify-takeover)
-        profile_matches && rtl_verify fallback "$control" && gf_probe_available &&
+        profile_matches && rtl_verify_txn "$control" fallback && gf_probe_available &&
             { gf_l3_verify || {
                 # A stable fallback can degrade later. A pending takeover or
                 # compensation must not be committed without a working lease.
@@ -434,47 +550,54 @@ case "$1" in
     primary-ready-isolated) "$QUAL" verify-primary-ready-isolated;;
     verify-primary-forwarding) "$QUAL" verify-primary-forwarding;;
     verify-primary-wan)
-        rtl_verify wan-test "$control" && gf_l3_off &&
-            "$QUAL" verify-native-services-off && "$QUAL" verify-primary-wan;;
+        GF_TXN_WAN_TRIAL_VERIFIED=0
+        rtl_verify_txn "$control" wan-test && gf_l3_off &&
+            "$QUAL" verify-native-services-off && "$QUAL" verify-primary-wan ||
+            { rtl_invalidate_asic; return 1; }
+        GF_TXN_ASIC_STATE=wan-test
+        GF_TXN_WAN_TRIAL_VERIFIED=1;;
     open-primary-wan-test)
+        GF_TXN_WAN_TRIAL_VERIFIED=0
         require_intent return "$1" && gf_l3_off &&
             "$QUAL" verify-l3-off && rtl_open_wan_test "$control";;
     close-primary-wan-test)
+        GF_TXN_WAN_TRIAL_VERIFIED=0
         require_intent return "$1" && gf_l3_off && rtl_close_wan_test "$control";;
     normalize-fence)
         export GF_RECOVERY_ACTIVE=1
-        if rtl_verify fenced "$control" || rtl_verify fallback "$control" || rtl_verify wan-test "$control"; then return 0; fi
+        rtl_invalidate_asic
+        if rtl_verify_txn "$control" fenced fallback wan-test; then return 0; fi
         journal_pending && profile_matches || return 1
         # If interrupted while still in primary layout (e.g. failed before/during
         # fence-primary or partial WAN), clean owned L3 first, then fence primary!
-        if rtl_verify primary "$control"; then
+        if rtl_verify_txn "$control" primary; then
             "$QUAL" verify-recovery-ownership && gf_l3_recover &&
                 record_step normalize-fence && rtl_fence "$control"
             return $?
         fi
         "$QUAL" verify-recovery-ownership && gf_l3_recover &&
             "$QUAL" verify-native-services-off && "$QUAL" verify-l3-off &&
-            record_step normalize-fence && rtl_normalize_fence "$control";;
+            record_step normalize-fence && rtl_invalidate_asic && rtl_normalize_fence "$control";;
     close-wan-test-if-open)
         export GF_RECOVERY_ACTIVE=1
-        if rtl_verify wan-test "$control"; then
+        if rtl_verify_txn "$control" wan-test; then
             journal_pending && profile_matches &&
                 "$QUAL" verify-recovery-ownership && gf_l3_recover &&
                 "$QUAL" verify-l3-off && record_step close-primary-wan-test &&
                 rtl_close_wan_test "$control"
         else
-            rtl_verify fenced "$control" || rtl_verify fallback "$control"
+            rtl_verify_txn "$control" fenced fallback
         fi;;
     verify-return-source)
         # A lost WAN lease is a reason to return to a recovered primary,
         # not a reason to block failback. Keep the same isolation and
         # ownership proofs; takeover/compensation still require full L3.
         gf_journal_is "$DATA/journal" pending:return &&
-            profile_matches && rtl_verify fallback "$control" && gf_probe_available &&
+            profile_matches && rtl_verify_txn "$control" fallback && gf_probe_available &&
             { gf_l3_verify || gf_l3_verify_lease_lost; } &&
             "$QUAL" verify-native-services-off && "$QUAL" verify-l3-fallback;;
     verify-local-gateway)
-        profile_matches && rtl_verify fallback "$control" && gf_probe_available &&
+        profile_matches && rtl_verify_txn "$control" fallback && gf_probe_available &&
             gf_l3_verify && "$QUAL" verify-native-services-off && "$QUAL" verify-l3-fallback;;
     fence-primary) require_intent takeover "$1" && rtl_fence "$control";;
     enable-local-wan)
@@ -482,41 +605,50 @@ case "$1" in
             rtl_enable_local_wan "$control";;
     prepare-firewall)
         require_intent takeover "$1" && gf_l3_off && gf_l3_prepare_firewall && gf_firewall_verify;;
-    claim-gateway) require_intent takeover "$1" && gf_probe_remove && gf_l3_claim;;
+    claim-gateway)
+        require_intent takeover "$1" && gf_probe_remove || return 1
+        rtl_invalidate_asic
+        gf_l3_claim || { rtl_invalidate_asic; return 1; };;
     start-routing) require_intent takeover "$1" && gf_l3_start_routing;;
-    start-dns-dhcp) require_intent takeover "$1" && gf_l3_start_dns;;
+    start-dns-dhcp) require_intent takeover "$1" && gf_l3_start_dns && rtl_invalidate_asic;;
     stop-dns-dhcp)
         # Stop WAN udhcpc FIRST on failback so no renewal callback arrives mid-return!
         export GF_RECOVERY_ACTIVE=1
         gf_journal_is "$DATA/journal" pending:return && profile_matches &&
-            rtl_verify fallback "$control" && "$QUAL" verify-recovery-ownership &&
+            rtl_verify_txn "$control" fallback && "$QUAL" verify-recovery-ownership &&
             record_step "$1" && gf_l3_wan_dhcp_stop && gf_l3_stop_dns;;
     stop-routing)
         export GF_RECOVERY_ACTIVE=1
         gf_journal_is "$DATA/journal" pending:return && profile_matches &&
-            rtl_verify fallback "$control" && "$QUAL" verify-recovery-ownership &&
+            rtl_verify_txn "$control" fallback && "$QUAL" verify-recovery-ownership &&
             record_step "$1" && gf_l3_stop_routing;;
     release-gateway)
         export GF_RECOVERY_ACTIVE=1
         gf_journal_is "$DATA/journal" pending:return && profile_matches &&
-            rtl_verify fenced "$control" && "$QUAL" verify-recovery-ownership &&
+            rtl_verify_txn "$control" fenced && "$QUAL" verify-recovery-ownership &&
             record_step "$1" && gf_l3_release && gf_probe_restore;;
     disable-local-wan)
         export GF_RECOVERY_ACTIVE=1
         gf_journal_is "$DATA/journal" pending:return && profile_matches &&
-            rtl_verify fallback "$control" && "$QUAL" verify-recovery-ownership &&
+            rtl_verify_txn "$control" fallback && "$QUAL" verify-recovery-ownership &&
             record_step "$1" && gf_l3_routing_dns_off && rtl_disable_local_wan "$control";;
     refence-primary)
         require_intent return "$1" && gf_l3_off && "$QUAL" verify-l3-off && rtl_fence "$control";;
     recover-return-fence)
         export GF_RECOVERY_ACTIVE=1
+        GF_TXN_WAN_TRIAL_VERIFIED=0
+        rtl_invalidate_asic
         gf_journal_is "$DATA/journal" pending:return && profile_matches &&
             gf_l3_off && "$QUAL" verify-native-services-off &&
             "$QUAL" verify-l3-off && record_step recover-return-fence || return 1
-        if rtl_verify fenced "$control"; then return 0
-        elif rtl_verify primary "$control"; then rtl_fence "$control"
-        elif rtl_verify wan-test "$control"; then rtl_close_wan_test "$control"
-        else rtl_normalize_fence "$control"; fi || return 1
+        local cur_state
+        cur_state=$(rtl_classify "$control") || return 1
+        case "$cur_state" in
+            fenced) return 0;;
+            primary) rtl_fence "$control";;
+            wan-test) rtl_close_wan_test "$control";;
+            *) rtl_normalize_fence "$control";;
+        esac || return 1
         rtl_verify fenced "$control";;
     restore-local-wan)
         export GF_RECOVERY_ACTIVE=1
@@ -527,25 +659,39 @@ case "$1" in
         require_intent return "$1" && gf_l3_off && gf_l3_prepare_firewall && gf_firewall_verify;;
     restore-gateway)
         export GF_RECOVERY_ACTIVE=1
-        require_intent return "$1" && gf_probe_remove && gf_l3_claim;;
+        require_intent return "$1" && gf_probe_remove || return 1
+        rtl_invalidate_asic
+        gf_l3_claim || { rtl_invalidate_asic; return 1; };;
     restore-routing)
         export GF_RECOVERY_ACTIVE=1
         require_intent return "$1" && gf_l3_start_routing;;
     restore-dns-dhcp)
         export GF_RECOVERY_ACTIVE=1
-        require_intent return "$1" && gf_l3_start_dns;;
-    recover-l3) require_recovery "$1" && rtl_verify fenced "$control" && gf_l3_recover && gf_probe_restore;;
+        require_intent return "$1" && gf_l3_start_dns && rtl_invalidate_asic;;
+    recover-l3)
+        require_recovery "$1" && rtl_verify_txn "$control" fenced || return 1
+        rtl_invalidate_asic
+        gf_l3_recover && gf_probe_restore;;
     recover-local-wan)
         require_recovery "$1" || return 1
         # Stop udhcpc BEFORE detaching local WAN on recovery so no callback races!
+        rtl_invalidate_asic
         gf_l3_wan_dhcp_stop || return 1
-        if rtl_verify fenced "$control"; then return 0; fi
+        if rtl_verify_txn "$control" fenced; then return 0; fi
         rtl_disable_local_wan "$control";;
     reconnect-primary)
         export GF_RECOVERY_ACTIVE=1
         require_intent return "$1" && gf_l3_off &&
             "$QUAL" verify-native-services-off && "$QUAL" verify-l3-off &&
-            gf_probe_verify && "$QUAL" verify-primary-wan-final && rtl_reconnect "$control";;
+            gf_probe_verify || return 1
+        if [ "${GF_TXN_WAN_TRIAL_VERIFIED:-0}" = 1 ]; then
+            GF_TXN_WAN_TRIAL_VERIFIED=0
+            rtl_verify_txn "$control" wan-test && "$QUAL" verify-control "$control" || return 1
+        else
+            "$QUAL" verify-primary-wan-final || return 1
+        fi
+        rtl_reconnect "$control" || return 1
+        gf_ip -4 neigh del "$GF_GW" dev "$GF_LAN" >/dev/null 2>&1 || :;;
     *) echo "AX53 platform: unknown platform operation" >&2; return 1;;
 esac
 }

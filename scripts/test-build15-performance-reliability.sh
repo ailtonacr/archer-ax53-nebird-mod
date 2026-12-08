@@ -1,0 +1,662 @@
+#!/bin/sh
+# Regression suite for Build15 performance and reliability optimizations:
+#   - Checklist 01: monotonic sub-second telemetry & persistent last-timing
+#   - Checklist 02: ASIC single-capture classification, in-process qualification,
+#                 mutation-invalidated state tracking & drift detection
+#   - Checklist 03: targeted fsync durability + fail-safe global sync fallback
+#   - Checklist 04/07: zero-fork DHCP events, dual GARP (-U/-A), EDNS0 dnsmasq,
+#                     2-call gf_l3_off
+#   - Checklist 06: evidence-based cold-boot ARP pool sweep & dhcp.leases seeding
+set -eu
+
+ROOT=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
+LIB="$ROOT/mods/020-managed-switch-files/usr/lib/gateway-failover"
+CLI="$ROOT/mods/020-managed-switch-files/usr/sbin/ax53-failover"
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT HUP INT TERM
+
+fail() { echo "FAIL: $*" >&2; exit 1; }
+reject() { if "$@"; then fail "unexpected success: $*"; fi; }
+
+###############################################################################
+# 1. Checklist 01: Monotonic telemetry & ax53-failover timing summaries
+###############################################################################
+(
+    . "$LIB/telemetry.sh"
+    export GF_RUN_ROOT="$tmp/t1-run"
+    export GF_CLOCK_FILE="$tmp/t1-clock"
+    mkdir -p "$GF_RUN_ROOT"
+    printf '100.25 50.00\n' > "$GF_CLOCK_FILE"
+    [ "$(gf_mono_now)" = "100.25" ] || fail "gf_mono_now centiseconds"
+    [ "$(gf_mono_diff_ms 100.25 101.00)" = "750" ] || fail "gf_mono_diff_ms 750"
+    [ "$(gf_mono_diff_ms 1234.05 1234.08)" = "30" ] || fail "gf_mono_diff_ms 30"
+    [ "$(gf_mono_diff_ms 100.00 99.00)" = "0" ] || fail "gf_mono_diff_ms clamp"
+    [ "$(gf_mono_diff_ms 10000000.50 10000001.75)" = "1250" ] || fail "gf_mono_diff_ms large uptime"
+
+    # gf_step emits telemetry for both success and failure.
+    . "$LIB/transition.sh"
+    platform() {
+        case "$1" in
+            fail-here)
+                printf '101.50 50.00\n' > "$GF_CLOCK_FILE"
+                return 1;;
+            *)
+                printf '100.60 50.00\n' > "$GF_CLOCK_FILE"
+                return 0;;
+        esac
+    }
+    gf_txn_begin_telemetry
+    gf_step takeover primary-layout
+    printf '101.00 50.00\n' > "$GF_CLOCK_FILE"
+    reject gf_step takeover fail-here 2>/dev/null
+    gf_txn_end_telemetry 1 || :
+    grep -q 'op=takeover phase=prep step=primary-layout rc=0 elapsed_ms=350' "$GF_RUN_ROOT/gateway-failover.telemetry" || fail "missing success step telemetry"
+    grep -q 'op=takeover phase=other step=fail-here rc=1 elapsed_ms=500' "$GF_RUN_ROOT/gateway-failover.telemetry" || fail "missing failure step telemetry"
+
+    # Trim keeps telemetry log bounded below 256 lines.
+    i=1
+    while [ "$i" -le 270 ]; do
+        printf 'ts=1 op=test phase=other step=s%s rc=0 elapsed_ms=1\n' "$i" >> "$GF_RUN_ROOT/gateway-failover.telemetry"
+        i=$((i + 1))
+    done
+    gf_telemetry_trim "$GF_RUN_ROOT/gateway-failover.telemetry"
+    [ "$(wc -l < "$GF_RUN_ROOT/gateway-failover.telemetry")" -eq 192 ] || fail "telemetry trim failed"
+)
+
+# End-to-end ax53-failover telemetry across success, RC=42 compensation, and failure.
+(
+    export GF_ETC_ROOT="$ROOT/mods/020-managed-switch-files/etc"
+    export GF_DATA_ROOT="$tmp/cli-data"
+    export GF_RUN_ROOT="$tmp/cli-run"
+    export GF_LIB_ROOT="$tmp/cli-lib"
+    export GF_CLOCK_FILE="$tmp/cli-clock"
+    mkdir -p "$GF_DATA_ROOT/gateway-failover" "$GF_DATA_ROOT/managed-switch" "$GF_RUN_ROOT" "$GF_LIB_ROOT"
+    cp -R "$LIB/"* "$GF_LIB_ROOT/"
+    printf 'enabled=1\n' > "$GF_DATA_ROOT/managed-switch/config"
+    printf 'deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef\n' > "$GF_DATA_ROOT/gateway-failover/control.key"
+    chmod 0600 "$GF_DATA_ROOT/gateway-failover/control.key"
+    printf '50.00 10.00\n' > "$GF_CLOCK_FILE"
+
+    cat > "$GF_LIB_ROOT/board-adapter" <<'MOCK'
+#!/bin/sh
+. "$GF_LIB_ROOT/telemetry.sh"
+case "$1" in
+    preflight|verify-takeover|verify-writers-quiescent) exit 0;;
+    verify-return) [ ! -f "$GF_DATA_ROOT/fail1" ];;
+    diagnostics) echo "mock-diagnostics"; exit 0;;
+    probe-primary) cat "$GF_DATA_ROOT/probe";;
+    commission-token) printf '%064d\n' 0;;
+    takeover)
+        gf_telemetry_phase_reset
+        gf_telemetry_phase_add prep 40
+        gf_telemetry_phase_add fence 120
+        gf_telemetry_phase_add cutover 300
+        gf_telemetry_phase_add verify 80
+        gf_telemetry_phases_save
+        printf '51.20 10.00\n' > "$GF_CLOCK_FILE"
+        exit 0;;
+    return)
+        if [ -f "$GF_DATA_ROOT/comp42" ]; then
+            gf_telemetry_phase_reset
+            gf_telemetry_phase_add prep 20
+            gf_telemetry_phase_add cutover 200
+            gf_telemetry_phase_add compensate 150
+            gf_telemetry_phases_save
+            printf '52.00 10.00\n' > "$GF_CLOCK_FILE"
+            exit 42
+        elif [ -f "$GF_DATA_ROOT/fail1" ]; then
+            exit 1
+        fi
+        gf_telemetry_phase_reset
+        gf_telemetry_phase_add prep 30
+        gf_telemetry_phase_add cutover 250
+        gf_telemetry_phase_add verify 70
+        gf_telemetry_phases_save
+        printf '53.00 10.00\n' > "$GF_CLOCK_FILE"
+        exit 0;;
+    recover-isolated)
+        gf_telemetry_phase_reset
+        gf_telemetry_phase_add restore 110
+        gf_telemetry_phase_add verify 30
+        gf_telemetry_phases_save
+        printf '53.50 10.00\n' > "$GF_CLOCK_FILE"
+        exit 0;;
+    recover-primary)
+        gf_telemetry_phase_reset
+        gf_telemetry_phase_add restore 220
+        gf_telemetry_phase_add cutover 90
+        gf_telemetry_phases_save
+        rm -f "$GF_DATA_ROOT/fail1"
+        printf '54.00 10.00\n' > "$GF_CLOCK_FILE"
+        exit 0;;
+    verify-isolated) exit 0;;
+    *) exit 1;;
+esac
+MOCK
+    chmod +x "$GF_LIB_ROOT/board-adapter"
+    sh "$CLI" init
+    printf 'healthy\n' > "$GF_DATA_ROOT/probe"
+    sh "$CLI" set-lab --confirmed-local-lab
+    sh "$CLI" manual-takeover --confirmed-local-lab >/dev/null
+    grep -q '^op=takeover rc=0 ' "$GF_RUN_ROOT/gateway-failover.last-timing" || fail "takeover last-timing missing"
+    grep -q 'outage_ms=420 ' "$GF_RUN_ROOT/gateway-failover.last-timing" || fail "takeover outage_ms mismatch"
+
+    printf 'ready\n' > "$GF_DATA_ROOT/probe"
+    : > "$GF_DATA_ROOT/comp42"
+    rc=0
+    sh "$CLI" manual-return --confirmed-local-lab >/dev/null || rc=$?
+    [ "$rc" -eq 42 ] || fail "expected rc 42"
+    grep -q '^op=return rc=42 ' "$GF_RUN_ROOT/gateway-failover.last-timing" || fail "comp42 last-timing missing"
+    grep -q 'compensate_ms=150 ' "$GF_RUN_ROOT/gateway-failover.last-timing" || fail "comp42 compensate_ms missing"
+
+    rm "$GF_DATA_ROOT/comp42"
+    : > "$GF_DATA_ROOT/fail1"
+    reject sh "$CLI" manual-return --confirmed-local-lab >/dev/null 2>&1
+    grep -q '^op=return rc=1 ' "$GF_RUN_ROOT/gateway-failover.last-timing" || fail "fail1 last-timing missing"
+    diag=$(sh "$CLI" diagnostics)
+    printf '%s\n' "$diag" | grep -q '^last_transition_timing=op=return rc=1 ' || fail "diagnostics missing last_transition_timing"
+    sh "$CLI" recover-normal --confirmed-local-lab >/dev/null
+    grep -q '^op=recover-normal rc=0 ' "$GF_RUN_ROOT/gateway-failover.last-timing" || fail "recover-normal last-timing missing"
+    grep -q 'outage_ms=90 ' "$GF_RUN_ROOT/gateway-failover.last-timing" || fail "recover-normal outage_ms mismatch"
+    grep -q 'restore_ms=330' "$GF_RUN_ROOT/gateway-failover.last-timing" || fail "recover-normal restore_ms mismatch"
+    sh "$CLI" manual-takeover --confirmed-local-lab >/dev/null
+    cat > "$GF_LIB_ROOT/board-adapter.tmp" <<'MOCK2'
+#!/bin/sh
+# AX53-ADAPTER-SELF-PREFLIGHT-V1
+. "$GF_LIB_ROOT/telemetry.sh"
+case "$1" in
+    preflight|verify-takeover|verify-return|verify-writers-quiescent) exit 0;;
+    probe-primary) cat "$GF_DATA_ROOT/probe";;
+    commission-token) printf '53.99 10.00\n' > "$GF_CLOCK_FILE"; printf '%064d\n' 0;;
+    return)
+        gf_telemetry_phase_reset
+        gf_telemetry_phase_add prep 30
+        gf_telemetry_phase_add cutover 250
+        gf_telemetry_phase_add verify 70
+        gf_telemetry_phases_save
+        printf '53.20 10.00\n' > "$GF_CLOCK_FILE"
+        exit 0;;
+    *) exit 1;;
+esac
+MOCK2
+    mv "$GF_LIB_ROOT/board-adapter.tmp" "$GF_LIB_ROOT/board-adapter"
+    chmod +x "$GF_LIB_ROOT/board-adapter"
+    printf 'ready\n' > "$GF_DATA_ROOT/probe"
+    sh "$CLI" manual-return --confirmed-local-lab >/dev/null
+    grep -q '^op=return rc=0 .*verify_ms=70 ' "$GF_RUN_ROOT/gateway-failover.last-timing" || fail "post-commit latency bled into verify_ms"
+    if printf '%s\n' "$diag" | grep -Fq 'deadbeef'; then fail "secret leaked in diagnostics"; fi
+    if grep -Fq 'deadbeef' "$GF_RUN_ROOT/gateway-failover.telemetry" "$GF_RUN_ROOT/gateway-failover.last-timing"; then
+        fail "secret leaked in telemetry"
+    fi
+)
+echo "OK: Checklist 01 monotonic telemetry, success/RC42/failure summaries, zero secret leakage"
+
+###############################################################################
+# 2. Checklist 02: ASIC scan reduction, single-capture & drift invalidation
+###############################################################################
+(
+    export GF_LIB_ROOT="$tmp/qp-lib"
+    export GF_DATA_ROOT="$tmp/qp-data"
+    export GF_RUN_ROOT="$tmp/qp-run"
+    export GF_CLOCK_FILE="$tmp/qp-clock"
+    mkdir -p "$GF_LIB_ROOT" "$GF_DATA_ROOT/gateway-failover" "$GF_DATA_ROOT/managed-switch" "$GF_RUN_ROOT" "$tmp/qp-driver" "$tmp/qp-bin"
+    cp -R "$LIB/"* "$GF_LIB_ROOT/"
+    printf '100.00 50.00\n' > "$GF_CLOCK_FILE"
+
+    # Point DRIVER in private qualified-platform copy to temp dir; keep all logic identical.
+    sed -i "s|DRIVER=/proc/driver/rtl8367s|DRIVER=\"$tmp/qp-driver\"|" "$GF_LIB_ROOT/qualified-platform"
+    : > "$tmp/qp-driver/vlan"
+    : > "$tmp/qp-driver/port"
+
+    cat > "$GF_DATA_ROOT/gateway-failover/board.conf" <<'EOF'
+control_vid=99
+control_ip=192.168.250.1
+peer_ip=192.168.250.2
+board_abi=ax53-v1-rtl8367s-1
+EOF
+    cp "$GF_DATA_ROOT/gateway-failover/board.conf" "$GF_DATA_ROOT/gateway-failover/control.profile"
+    cat > "$GF_DATA_ROOT/gateway-failover/platform.conf" <<'EOF'
+wan_ip=192.168.0.250
+wan_prefix=24
+upstream_gateway=192.168.0.1
+primary_wan_observed=192.168.0.21
+primary_dhcp_start=172.24.0.100
+primary_dhcp_end=172.24.0.249
+dhcp_start=172.24.0.60
+dhcp_end=172.24.0.89
+dns1=1.1.1.1
+dns2=8.8.8.8
+legacy_dns_alias=none
+EOF
+    cat > "$GF_DATA_ROOT/managed-switch/config" <<'EOF'
+enabled=1
+profile=router-on-a-stick
+wan_vid=4094
+lan_vid=2
+trunk_port=1
+access_ports="2 3 4"
+cpu_lan=1
+cpu_wan=0
+EOF
+    printf 'mode=lab\ninterval=5\nfail_samples=6\nrecovery_samples=24\nauto_return=0\n' > "$GF_DATA_ROOT/gateway-failover/config"
+    printf 'deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef\n' > "$GF_DATA_ROOT/gateway-failover/control.key"
+    chmod 0600 "$GF_DATA_ROOT/gateway-failover/control.key"
+    : > "$GF_RUN_ROOT/switch-set.lock"
+    printf 'stable:NORMAL\n' > "$GF_DATA_ROOT/gateway-failover/journal"
+
+    . "$GF_LIB_ROOT/process-lock.sh"
+    . "$GF_LIB_ROOT/transaction-profile.sh"
+    . "$GF_LIB_ROOT/vid1-transition.sh"
+    boot_id=$(gf_boot_id_current)
+    digest=$(gf_vid1_profile_digest "$GF_DATA_ROOT/gateway-failover")
+    printf '99 install primary %s %s\n' "$digest" "$boot_id" > "$GF_DATA_ROOT/gateway-failover/vid1.owner"
+
+    # Counting rtl-readback & rtl-ownership stub that drives state from real rtl_write.
+    cat > "$GF_LIB_ROOT/rtl-readback" <<'MOCK'
+#!/bin/sh
+printf 'readback %s %s\n' "$1" "$2" >> "$GF_DATA_ROOT/events.log"
+n=$(cat "$GF_DATA_ROOT/readback.count" 2>/dev/null || echo 0)
+echo $((n + 1)) > "$GF_DATA_ROOT/readback.count"
+state=$(cat "$GF_DATA_ROOT/asic.state")
+case "$1" in
+    classify) printf '%s\n' "$state";;
+    *) [ "$state" = "$1" ];;
+esac
+MOCK
+    chmod +x "$GF_LIB_ROOT/rtl-readback"
+    cat > "$GF_LIB_ROOT/rtl-ownership" <<'MOCK'
+#!/bin/sh
+case "$1" in
+    assert-transition) exit 0;;
+    recover-isolated)
+        gf_telemetry_phase_reset
+        gf_telemetry_phase_add restore 110
+        gf_telemetry_phase_add verify 30
+        gf_telemetry_phases_save
+        printf '53.50 10.00\n' > "$GF_CLOCK_FILE"
+        exit 0;;
+    recover-primary)
+        gf_telemetry_phase_reset
+        gf_telemetry_phase_add restore 220
+        gf_telemetry_phase_add cutover 90
+        gf_telemetry_phases_save
+        rm -f "$GF_DATA_ROOT/fail1"
+        printf '54.00 10.00\n' > "$GF_CLOCK_FILE"
+        exit 0;;
+    verify-isolated) exit 0;;
+    *) exit 1;;
+esac
+MOCK
+    chmod +x "$GF_LIB_ROOT/rtl-ownership"
+
+    # Wrap board-qualification's non-ASIC hardware boundary checks (sysfs/proc/iptables/ip/health)
+    # while keeping bq_dispatch, layout_state, layout_matches, fo_wait_wan_trial 100% real!
+    cat >> "$GF_LIB_ROOT/board-qualification" <<'PATCH'
+firmware_matches() { return 0; }
+control_matches() { return 0; }
+native_off() { return 0; }
+offload_off() { return 0; }
+primary_forwarding() { return 0; }
+health() { printf '%s\n' "${MOCK_HEALTH:-healthy}"; }
+gf_probe_verify() { return 0; }
+gf_probe_available() { return 0; }
+gf_probe_partial_owned() { return 0; }
+gf_probe_install() { return 0; }
+gf_probe_remove() { return 0; }
+gf_probe_restore() { return 0; }
+gf_l3_off() { return 0; }
+gf_l3_addresses_services_off() { return 0; }
+gf_l3_prepare_firewall() { return 0; }
+gf_firewall_verify() { return 0; }
+gf_l3_claim() {
+    if [ -n "${DRIFT_ON_CLAIM:-}" ]; then
+        printf '%s\n' "$DRIFT_ON_CLAIM" > "$GF_DATA_ROOT/asic.state"
+    fi
+    return 0
+}
+gf_l3_start_routing() { return 0; }
+gf_l3_start_dns() { return 0; }
+gf_l3_stop_dns() { return 0; }
+gf_l3_wan_dhcp_stop() { return 0; }
+gf_l3_stop_routing() { return 0; }
+gf_l3_release() { return 0; }
+gf_l3_routing_dns_off() { return 0; }
+gf_l3_verify() { return 0; }
+gf_l3_verify_lease_lost() { return 1; }
+gf_l3_recover() { return 0; }
+gf_rules_read() { printf '0: from all lookup local\n32766: from all lookup main\n'; }
+gf_ip() { return 0; }
+PATCH
+
+    # Intercept rtl_write via driver file watch? Better: in a tiny wrapper script around qualified-platform
+    # that sources qualified-platform? No, qualified-platform executes rtl_write directly!
+    # We can wrap `flock` in PATH to synchronize and update asic.state when DRIVER/vlan or DRIVER/port changes,
+    # OR inspect what rtl_write writes to $tmp/qp-driver/{vlan,port} inside rtl_verify!
+    cat > "$tmp/qp-bin/flock" <<'FLOCK'
+#!/bin/sh
+exit 0
+FLOCK
+    for tool in ip iptables arping dnsmasq sysctl wget; do
+        printf '#!/bin/sh\nexit 0\n' > "$tmp/qp-bin/$tool"
+    done
+    chmod +x "$tmp/qp-bin/"*
+    # Wrap rtl_write inside a private copy of qualified-platform? No, keep real rtl_write and have
+    # rtl-ownership assert-transition record pre-write, and a small shim in PATH? Wait: rtl_write runs
+    # printf '%s\n' "$*" > "$DRIVER/$node" — that truncates and writes the exact command into $DRIVER/vlan or $DRIVER/port!
+    # Let's make rtl-readback apply the pending driver command from $DRIVER/{vlan,port} if non-empty,
+    # OR let's override rtl_write ONLY via a 3-line hook at the end of rtl_write? No — better:
+    # make $tmp/qp-driver/vlan and port FIFOs? No, regular files! Check their contents in rtl-readback!
+    cat > "$GF_LIB_ROOT/rtl-readback" <<'MOCK'
+#!/bin/sh
+d="$GF_DATA_ROOT"
+drv="$GF_TEST_DRIVER"
+for node in vlan port; do
+    if [ -s "$drv/$node" ]; then
+        cmd=$(cat "$drv/$node")
+        : > "$drv/$node"
+        printf 'write %s: %s\n' "$node" "$cmd" >> "$d/events.log"
+        state=$(cat "$d/asic.state")
+        case "$state:$node:$cmd" in
+            'primary:vlan:set 4094 1 1') state=wan-fenced;;
+            'wan-fenced:vlan:set 2 65564 28') state=lan-fenced;;
+            'lan-fenced:port:pvid set 1 99 0') state=fenced;;
+            'fenced:vlan:set 4094 65537 1') state=fallback;;
+            'fallback:vlan:set 4094 1 1') state=fenced;;
+            'fenced:vlan:set 4094 3 1') state=wan-test;;
+            'wan-test:vlan:set 4094 1 1') state=fenced;;
+            'wan-test:port:pvid set 1 2 0') state=wan-test-pvid;;
+            'wan-test-pvid:vlan:set 2 65566 28') state=primary;;
+            *) echo "invalid asic transition $state -> $node:$cmd" >&2; exit 1;;
+        esac
+        printf '%s\n' "$state" > "$d/asic.state"
+    fi
+done
+printf 'readback %s %s\n' "$1" "$2" >> "$d/events.log"
+n=$(cat "$d/readback.count" 2>/dev/null || echo 0)
+echo $((n + 1)) > "$d/readback.count"
+state=$(cat "$d/asic.state")
+case "$1" in
+    classify) printf '%s\n' "$state";;
+    *) [ "$state" = "$1" ];;
+esac
+MOCK
+    chmod +x "$GF_LIB_ROOT/rtl-readback"
+    export GF_TEST_DRIVER="$tmp/qp-driver"
+
+    # Run real takeover under network lock and count readbacks!
+    gf_lock_acquire "$GF_RUN_ROOT/ax53-network.lock" "$GF_RUN_ROOT/maint"
+    printf 'primary\n' > "$GF_DATA_ROOT/asic.state"
+    printf 'pending:takeover\n' > "$GF_DATA_ROOT/gateway-failover/journal"
+    echo 0 > "$GF_DATA_ROOT/readback.count"
+    : > "$GF_DATA_ROOT/events.log"
+    PATH="$tmp/qp-bin:$PATH" "$GF_LIB_ROOT/qualified-platform" takeover
+    takeover_reads=$(cat "$GF_DATA_ROOT/readback.count")
+    [ "$takeover_reads" -le 8 ] || fail "takeover used $takeover_reads ASIC readbacks (expected <= 8)"
+    [ "$(cat "$GF_DATA_ROOT/asic.state")" = fallback ] || fail "takeover final state not fallback"
+    # Verify every write was followed immediately by a readback!
+    awk '
+        /^write / { if (pending) exit 1; pending=1; next }
+        /^readback / { pending=0; next }
+        END { if (pending) exit 1 }
+    ' "$GF_DATA_ROOT/events.log" || fail "missing post-setter readback in takeover"
+
+    # Single-capture verify-fenced in fallback must take 1 readback, not 2!
+    echo 0 > "$GF_DATA_ROOT/readback.count"
+    PATH="$tmp/qp-bin:$PATH" "$GF_LIB_ROOT/qualified-platform" verify-fenced
+    [ "$(cat "$GF_DATA_ROOT/readback.count")" -eq 1 ] || fail "verify-fenced took != 1 readback"
+
+    # Run real return under network lock and count readbacks!
+    printf 'pending:return\n' > "$GF_DATA_ROOT/gateway-failover/journal"
+    echo 0 > "$GF_DATA_ROOT/readback.count"
+    : > "$GF_DATA_ROOT/events.log"
+    PATH="$tmp/qp-bin:$PATH" "$GF_LIB_ROOT/qualified-platform" return
+    return_reads=$(cat "$GF_DATA_ROOT/readback.count")
+    [ "$return_reads" -le 8 ] || fail "return used $return_reads ASIC readbacks (expected <= 8)"
+    [ "$(cat "$GF_DATA_ROOT/asic.state")" = primary ] || fail "return final state not primary"
+    awk '
+        /^write / { if (pending) exit 1; pending=1; next }
+        /^readback / { pending=0; next }
+        END { if (pending) exit 1 }
+    ' "$GF_DATA_ROOT/events.log" || fail "missing post-setter readback in return"
+
+    # External drift during gf_l3_claim (DHCP wait) MUST be caught by start-routing!
+    printf 'primary\n' > "$GF_DATA_ROOT/asic.state"
+    printf 'pending:takeover\n' > "$GF_DATA_ROOT/gateway-failover/journal"
+    rm -f "$GF_DATA_ROOT/gateway-failover/transaction.seal" "$GF_DATA_ROOT/gateway-failover/transaction.boot" \
+          "$GF_DATA_ROOT/gateway-failover/transaction.profile" "$GF_DATA_ROOT/gateway-failover/transaction.board" \
+          "$GF_DATA_ROOT/gateway-failover/transaction.managed" "$GF_DATA_ROOT/gateway-failover/transaction.step"
+    DRIFT_ON_CLAIM=fenced PATH="$tmp/qp-bin:$PATH" reject "$GF_LIB_ROOT/qualified-platform" takeover
+    [ "$(cat "$GF_DATA_ROOT/asic.state")" = fenced ] || fail "drift not observed"
+
+    # Single-capture rtl_normalize_fence from wan-fenced (1 classify + 2 post-write verify = 3 reads).
+    (
+        . "$GF_LIB_ROOT/layout.sh"
+        . "$GF_LIB_ROOT/rtl8367s.sh"
+        echo 0 > "$GF_DATA_ROOT/norm.reads"
+        rtl_classify() {
+            local n
+            n=$(cat "$GF_DATA_ROOT/norm.reads")
+            echo $((n + 1)) > "$GF_DATA_ROOT/norm.reads"
+            cat "$GF_DATA_ROOT/asic.state"
+        }
+        rtl_write() {
+            local s
+            s=$(cat "$GF_DATA_ROOT/asic.state")
+            case "$s:$*" in
+                'wan-fenced:vlan set 2 65564 28') echo lan-fenced > "$GF_DATA_ROOT/asic.state";;
+                'lan-fenced:port pvid set 1 99 0') echo fenced > "$GF_DATA_ROOT/asic.state";;
+                *) return 1;;
+            esac
+        }
+        rtl_verify() {
+            local n
+            n=$(cat "$GF_DATA_ROOT/norm.reads")
+            echo $((n + 1)) > "$GF_DATA_ROOT/norm.reads"
+            [ "$(cat "$GF_DATA_ROOT/asic.state")" = "$1" ]
+        }
+        printf 'wan-fenced\n' > "$GF_DATA_ROOT/asic.state"
+        rtl_normalize_fence 99
+        reads=$(cat "$GF_DATA_ROOT/norm.reads")
+        [ "$reads" -eq 3 ] || fail "rtl_normalize_fence took $reads reads (expected 3)"
+    )
+
+    gf_lock_release "$GF_RUN_ROOT/ax53-network.lock"
+    echo "OK: Checklist 02 takeover=$takeover_reads reads, return=$return_reads reads, single-capture & drift detection"
+)
+
+###############################################################################
+# 3. Checklist 03: Targeted fsync durability & fail-safe global sync fallback
+###############################################################################
+(
+    mkdir -p "$tmp/dur-bin" "$tmp/dur-data/gateway-failover" "$tmp/dur-data/managed-switch"
+    printf 'wan_ip=192.168.0.250\n' > "$tmp/dur-data/gateway-failover/platform.conf"
+    printf 'control_vid=99\n' > "$tmp/dur-data/gateway-failover/board.conf"
+    printf 'enabled=1\n' > "$tmp/dur-data/managed-switch/config"
+
+    cat > "$tmp/dur-bin/fsync" <<'FSYNC'
+#!/bin/sh
+printf '%s\n' "$1" >> "$GF_FSYNC_LOG"
+[ "${GF_FSYNC_FAIL_DIR:-0}" = 1 ] && [ -d "$1" ] && exit 1
+exit 0
+FSYNC
+    chmod +x "$tmp/dur-bin/fsync"
+
+    export GF_FSYNC_LOG="$tmp/fsync.log"
+    export GF_CLOCK_FILE="$tmp/dur-clock"
+    printf '10.00 5.00\n' > "$GF_CLOCK_FILE"
+    . "$LIB/process-lock.sh"
+    . "$LIB/transaction-profile.sh"
+
+    sync_calls=0
+    sync() { sync_calls=$((sync_calls + 1)); }
+    gf_boot_id_current() { echo 12345678-1234-1234-1234-123456789abc; }
+
+    : > "$GF_FSYNC_LOG"
+    PATH="$tmp/dur-bin:$PATH" gf_journal_write "$tmp/dur-data/gateway-failover/journal" pending:takeover
+    [ "$sync_calls" -eq 0 ] || fail "global sync called when targeted fsync succeeded"
+    grep -q '/journal.tmp\.' "$GF_FSYNC_LOG" || fail "missing file fsync before rename"
+    grep -qx "$tmp/dur-data/gateway-failover" "$GF_FSYNC_LOG" || fail "missing dir fsync after rename"
+
+    : > "$GF_FSYNC_LOG"
+    PATH="$tmp/dur-bin:$PATH" gf_transaction_snapshot "$tmp/dur-data/gateway-failover"
+    [ "$sync_calls" -eq 0 ] || fail "global sync called in snapshot"
+    gf_transaction_matches "$tmp/dur-data/gateway-failover" || fail "snapshot verification failed"
+
+    # Fail-safe fallback to global sync when fsync fails on directory.
+    GF_FSYNC_FAIL_DIR=1 PATH="$tmp/dur-bin:$PATH" gf_journal_write "$tmp/dur-data/gateway-failover/journal" stable:FAILOVER
+    [ "$sync_calls" -ge 1 ] || fail "missing fail-safe fallback to global sync"
+)
+echo "OK: Checklist 03 targeted fsync (file + dir) and fail-safe global sync fallback"
+
+###############################################################################
+# 4. Checklist 04 & 07: Zero-fork DHCP events, GARP -U/-A, EDNS0 dnsmasq, 2-call gf_l3_off
+###############################################################################
+(
+    . "$LIB/process-lock.sh"
+    . "$LIB/platform-l3.sh"
+    mkdir -p "$tmp/l3-run/dhcp-events" "$tmp/l3-bin"
+    GF_RUN="$tmp/l3-run"
+    GF_CLOCK_FILE="$tmp/l3-clock"
+    printf '50.00 10.00\n' > "$GF_CLOCK_FILE"
+    GF_WAN_MODE=dhcp GF_POOL_START=172.24.0.60 GF_POOL_END=172.24.0.89 GF_DNS1=1.1.1.1 GF_DNS2=8.8.8.8 GF_LEGACY_DNS=172.24.0.53
+    dns_cfg=$(gf_dns_config)
+    printf '%s\n' "$dns_cfg" | grep -qx 'edns-packet-max=1232' || fail "missing edns-packet-max=1232"
+    printf '%s\n' "$dns_cfg" | grep -qx 'cache-size=500' || fail "missing cache-size=500"
+
+    cat > "$tmp/l3-bin/arping" <<'ARP'
+#!/bin/sh
+printf '%s\n' "$*" >> "$GF_ARP_CALLS"
+exit 0
+ARP
+    chmod +x "$tmp/l3-bin/arping"
+    GF_ARP_CALLS="$tmp/arp.calls" PATH="$tmp/l3-bin:$PATH" gf_gateway_announce
+    grep -q '^-U -I br-lan -c 1 172.24.0.1$' "$tmp/arp.calls" || fail "missing -U GARP"
+    grep -q '^-A -I br-lan -c 1 172.24.0.1$' "$tmp/arp.calls" || fail "missing -A GARP"
+
+    # gf_l3_off uses exactly 2 gf_ipt calls (-t filter -S and -t nat -S).
+    gf_l3_addresses_services_off() { return 0; }
+    : > "$tmp/ipt.calls"
+    gf_ipt() {
+        printf '%s\n' "$*" >> "$tmp/ipt.calls"
+        case "$*" in
+            '-t filter -S') printf '%s\n' '-P INPUT ACCEPT' '-P FORWARD DROP';;
+            '-t nat -S') printf '%s\n' '-P POSTROUTING ACCEPT';;
+            *) return 99;;
+        esac
+    }
+    gf_l3_off || fail "gf_l3_off clean rejected"
+    ipt_calls=$(wc -l < "$tmp/ipt.calls")
+    [ "$ipt_calls" -eq 2 ] || fail "gf_l3_off expected 2 iptables -S calls, got $ipt_calls"
+    gf_ipt() {
+        case "$*" in
+            '-t filter -S') printf '%s\n' '-P INPUT ACCEPT' '-A INPUT -j AX53GF_IN';;
+            '-t nat -S') printf '%s\n' '-P POSTROUTING ACCEPT';;
+        esac
+    }
+    reject gf_l3_off
+)
+echo "OK: Checklist 04/07 EDNS0 dnsmasq, dual -U/-A GARP, 2-call gf_l3_off"
+
+###############################################################################
+# 5. Checklist 06: Evidence-based cold-boot ARP pool readiness & dhcp.leases seeding
+###############################################################################
+(
+    . "$LIB/process-lock.sh"
+    . "$LIB/platform-l3.sh"
+    mkdir -p "$tmp/cb-run" "$tmp/cb-sys/br-lan" "$tmp/cb-bin"
+    GF_RUN="$tmp/cb-run"
+    GF_SYS_NET="$tmp/cb-sys"
+    GF_ARP_FILE="$tmp/cb-arp"
+    GF_CLOCK_FILE="$tmp/cb-clock"
+    GF_POOL_START=172.24.0.60
+    GF_POOL_END=172.24.0.65
+
+    cat > "$tmp/cb-bin/arping" <<'ARP'
+#!/bin/sh
+printf '%s\n' "$*" >> "$GF_CB_ARP_LOG"
+eval "target=\${$#}"
+printf 'ARPING to %s from 172.24.0.2 via br-lan\n' "$target"
+case "$target" in
+    172.24.0.60)
+        printf 'Unicast reply from 172.24.0.60 [00:11:22:33:44:60]  0.312ms\nSent 1 probe(s) (1 broadcast(s))\nReceived 1 repl(s)\n'
+        exit 0;;
+    *)
+        printf 'Sent 1 probe(s) (1 broadcast(s))\nReceived 0 repl(s)\n'
+        exit 1;;
+esac
+ARP
+    chmod +x "$tmp/cb-bin/arping"
+    export GF_CB_ARP_LOG="$tmp/cb-arp.log"
+
+    printf 'up\n' > "$tmp/cb-sys/br-lan/operstate"
+    printf '1\n' > "$tmp/cb-sys/br-lan/carrier"
+    cat > "$GF_ARP_FILE" <<'ARP'
+IP address       HW type     Flags       HW address            Mask     Device
+172.24.0.61      0x1         0x2         aa:bb:cc:dd:ee:01     *        br-lan
+172.24.0.64      0x1         0x0         00:00:00:00:00:00     *        br-lan
+172.24.0.65      0x1         0x2         AA:BB:CC:DD:EE:05     *        br-lan
+172.24.0.100     0x1         0x2         aa:bb:cc:dd:ee:99     *        br-lan
+ARP
+
+    # Uptime < 15s waits.
+    printf '10.00 5.00\n' > "$GF_CLOCK_FILE"
+    PATH="$tmp/cb-bin:$PATH" reject gf_fallback_dhcp_wait_ready "$GF_CLOCK_FILE"
+
+    # Uptime >= 15s sweeps pool: parses live arping reply (.60 even absent from
+    # /proc/net/arp under arp_accept=0) AND merges complete 0x2 /proc/net/arp entries.
+    printf '25.00 10.00\n' > "$GF_CLOCK_FILE"
+    : > "$GF_CB_ARP_LOG"
+    PATH="$tmp/cb-bin:$PATH" gf_fallback_dhcp_wait_ready "$GF_CLOCK_FILE"
+    [ "$(wc -l < "$GF_CB_ARP_LOG")" -eq 6 ] || fail "expected 6 arping probes for .60-.65"
+    grep -q ' 00:11:22:33:44:60 172.24.0.60 \* \*$' "$GF_RUN/dhcp.leases" || fail "missing live arping reply lease .60"
+    grep -q ' aa:bb:cc:dd:ee:01 172.24.0.61 \* \*$' "$GF_RUN/dhcp.leases" || fail "missing seeded lease .61"
+    grep -q ' aa:bb:cc:dd:ee:05 172.24.0.65 \* \*$' "$GF_RUN/dhcp.leases" || fail "missing seeded lease .65"
+    if grep -q '172.24.0.64\|172.24.0.100' "$GF_RUN/dhcp.leases"; then fail "unexpected incomplete/out-of-pool lease seeded"; fi
+
+    # Second check in same boot reuses dhcp-pool.probed (zero extra arping probes).
+    : > "$GF_CB_ARP_LOG"
+    PATH="$tmp/cb-bin:$PATH" gf_fallback_dhcp_wait_ready "$GF_CLOCK_FILE"
+    [ ! -s "$GF_CB_ARP_LOG" ] || fail "re-probed unnecessarily within same boot"
+
+    # Deleted dhcp.leases invalidates fast-path cache and forces re-sweep.
+    rm -f "$GF_RUN/dhcp.leases"
+    PATH="$tmp/cb-bin:$PATH" gf_fallback_dhcp_wait_ready "$GF_CLOCK_FILE"
+    [ "$(wc -l < "$GF_CB_ARP_LOG")" -eq 6 ] || fail "deleted dhcp.leases did not invalidate probe cache"
+
+    # Different boot UUID invalidates probe cache and re-sweeps.
+    : > "$GF_CB_ARP_LOG"
+    printf '00000000-0000-0000-0000-000000000099 172.24.0.60-172.24.0.65 2\n' > "$GF_RUN/dhcp-pool.probed"
+    PATH="$tmp/cb-bin:$PATH" gf_fallback_dhcp_wait_ready "$GF_CLOCK_FILE"
+    [ "$(wc -l < "$GF_CB_ARP_LOG")" -eq 6 ] || fail "stale boot probe cache not refreshed"
+
+    # Non-numeric count in dhcp-pool.probed invalidates fast-path cache.
+    : > "$GF_CB_ARP_LOG"
+    sed 's/ [0-9]*$/ bad/' "$GF_RUN/dhcp-pool.probed" > "$GF_RUN/dhcp-pool.probed.tmp" &&
+        mv "$GF_RUN/dhcp-pool.probed.tmp" "$GF_RUN/dhcp-pool.probed"
+    PATH="$tmp/cb-bin:$PATH" gf_fallback_dhcp_wait_ready "$GF_CLOCK_FILE"
+    [ "$(wc -l < "$GF_CB_ARP_LOG")" -eq 6 ] || fail "malformed probe count accepted"
+
+    # Missing sysfs carrier fails closed (< 360s).
+    rm -f "$GF_RUN/dhcp-pool.probed" "$tmp/cb-sys/br-lan/carrier"
+    printf '120.00 50.00\n' > "$GF_CLOCK_FILE"
+    PATH="$tmp/cb-bin:$PATH" reject gf_fallback_dhcp_wait_ready "$GF_CLOCK_FILE"
+    printf '1\n' > "$tmp/cb-sys/br-lan/carrier"
+
+    # Fatal arping error (stderr + missing Received) fails closed (< 360s).
+    cat > "$tmp/cb-bin/arping" <<'ARP'
+#!/bin/sh
+echo "arping: no IP address configured" >&2
+exit 1
+ARP
+    chmod +x "$tmp/cb-bin/arping"
+    PATH="$tmp/cb-bin:$PATH" reject gf_fallback_dhcp_wait_ready "$GF_CLOCK_FILE"
+
+    # Carrier down fails closed (< 360s) and falls back to 360s window.
+    rm -f "$GF_RUN/dhcp-pool.probed"
+    printf '0\n' > "$tmp/cb-sys/br-lan/carrier"
+    printf '120.00 50.00\n' > "$GF_CLOCK_FILE"
+    PATH="$tmp/cb-bin:$PATH" reject gf_fallback_dhcp_wait_ready "$GF_CLOCK_FILE"
+    printf '360.00 100.00\n' > "$GF_CLOCK_FILE"
+    PATH="$tmp/cb-bin:$PATH" gf_fallback_dhcp_wait_ready "$GF_CLOCK_FILE"
+)
+echo "OK: Checklist 06 evidence-based cold-boot ARP readiness and fail-closed 360s fallback"

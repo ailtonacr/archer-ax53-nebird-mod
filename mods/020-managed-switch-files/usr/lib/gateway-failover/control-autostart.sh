@@ -16,7 +16,7 @@ gf_control_autostart_write() (
     tmp=$(mktemp "$f.tmp.XXXXXX") || return 1
     trap 'rm -f "${tmp:-}"' EXIT
     trap 'exit 1' HUP INT TERM
-    printf '%s\n' "$mode" > "$tmp" && sync && mv "$tmp" "$f" && sync && {
+    printf '%s\n' "$mode" > "$tmp" && gf_durable_install "$tmp" "$f" && {
         tmp=""
         trap - EXIT HUP INT TERM
         [ "$(gf_control_autostart_read "$f")" = "$mode" ]
@@ -52,14 +52,14 @@ gf_control_migrate_board_abi() (
     trap 'exit 1' HUP INT TERM
     if [ ! -e "$backup" ] && [ ! -L "$backup" ]; then
         tmp=$(mktemp "$backup.tmp.XXXXXX") || return 1
-        cp "$file" "$tmp" && chmod 600 "$tmp" && sync && mv "$tmp" "$backup" && sync || return 1
+        cp "$file" "$tmp" && chmod 600 "$tmp" && gf_durable_install "$tmp" "$backup" || return 1
         tmp=""
     fi
     [ -f "$backup" ] && [ ! -L "$backup" ] && cmp -s "$backup" "$file" || return 1
     tmp=$(mktemp "$file.tmp.XXXXXX") || return 1
     sed 's/^firmware_sha256=.*/board_abi=ax53-v1-rtl8367s-1/' "$file" > "$tmp" &&
         gf_control_load "$tmp" && [ "$GF_BOARD_ABI" = ax53-v1-rtl8367s-1 ] &&
-        sync && mv "$tmp" "$file" && sync && {
+        gf_durable_install "$tmp" "$file" && {
         tmp=""
         trap - EXIT HUP INT TERM
     }
@@ -143,7 +143,7 @@ gf_control_boot_intent_write() (
     trap 'rm -f "${tmp:-}"' EXIT
     trap 'exit 1' HUP INT TERM
     printf '%s %s\n' "$digest" "$boot" > "$tmp" &&
-        sync && mv "$tmp" "$file" && sync && {
+        gf_durable_install "$tmp" "$file" && {
         tmp=""
         trap - EXIT HUP INT TERM
         [ "$(gf_control_boot_intent_read "$file")" = "$digest $boot" ]
@@ -186,13 +186,13 @@ gf_normal_boot_policy_stage() (
         gf_normal_boot_policy_valid "$desired" && cmp -s "$desired" "$d/config" || return 1
     else
         tmp=$(mktemp "$desired.tmp.XXXXXX") || return 1
-        cp "$d/config" "$tmp" && sync && mv "$tmp" "$desired" && sync || return 1
+        cp "$d/config" "$tmp" && gf_durable_install "$tmp" "$desired" || return 1
         tmp=""
     fi
     gf_normal_boot_policy_valid "$desired" && cmp -s "$desired" "$d/config" || return 1
     tmp=$(mktemp "$d/config.tmp.XXXXXX") || return 1
     sed 's/^mode=.*/mode=observe/' "$desired" > "$tmp" &&
-        sync && mv "$tmp" "$d/config" && sync && {
+        gf_durable_install "$tmp" "$d/config" && {
         tmp=""
         trap - EXIT HUP INT TERM
     }

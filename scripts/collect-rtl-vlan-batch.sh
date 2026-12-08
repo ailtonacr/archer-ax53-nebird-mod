@@ -64,9 +64,9 @@ trap 'exit 1' HUP INT TERM
 uptime_seconds() { awk 'NR==1 && $1~/^[0-9]+\.[0-9]+$/{print $1;ok=1}END{exit !ok}' /proc/uptime; }
 within_budget() {
     [ "$full" = 1 ] || return 0
-    local now
-    now=$(uptime_seconds) || return 1
-    awk -v now="$now" -v start="$start" -v limit="$deadline" 'BEGIN{exit !(now>=start&&now-start<limit)}' </dev/null
+    awk -v start="$start" -v limit="$deadline" '
+        NR==1 && $1~/^[0-9]+\.[0-9]+$/ { ok=($1>=start && ($1-start)<limit); exit !ok }
+        END { if (NR<1) exit 1 }' /proc/uptime
 }
 # Only the already documented read-only getter grammar is permitted.
 # One correlated response per port/register, no guessed or derived register writes.

@@ -1,5 +1,59 @@
 # Shared runtime locks. A dead owner does not prove its children or vendor
 # writers are quiescent; never automatically reclaim a network lock.
+gf_durable_sync() {
+    local t0="" t1="" dt_ms=0 p rc=0 fallback=0
+    if command -v gf_mono_now_safe >/dev/null 2>&1; then
+        t0=$(gf_mono_now_safe)
+    fi
+    if [ "${GF_FORCE_GLOBAL_SYNC:-0}" != 1 ] && command -v fsync >/dev/null 2>&1; then
+        for p in "$@"; do
+            [ -e "$p" ] && [ ! -L "$p" ] || { rc=1; break; }
+            fsync "$p" 2>/dev/null || { rc=1; break; }
+        done
+        if [ "$rc" -ne 0 ]; then
+            fallback=1
+            sync || return 1
+        fi
+    else
+        fallback=1
+        sync || return 1
+    fi
+    if command -v gf_telemetry_emit >/dev/null 2>&1; then
+        t1=$(gf_mono_now_safe)
+        dt_ms=$(gf_mono_diff_ms "$t0" "$t1")
+        gf_telemetry_emit durability fsync durable-sync 0 "$dt_ms" "targets=$# fallback=$fallback"
+    fi
+}
+
+gf_durable_install() {
+    local tmp="$1" target="$2" dir
+    dir=${target%/*}
+    [ "$dir" != "$target" ] || dir=.
+    gf_durable_sync "$tmp" && mv "$tmp" "$target" && gf_durable_sync "$dir"
+}
+
+gf_durable_remove() {
+    local target="$1" dir
+    dir=${target%/*}
+    [ "$dir" != "$target" ] || dir=.
+    rm -f "$target" && gf_durable_sync "$dir"
+}
+
+gf_sleep_ms() {
+    local ms="${1:-100}" sec
+    case "$ms" in ''|*[!0-9]*) ms=100;; esac
+    if [ "$ms" -le 0 ]; then return 0; fi
+    if command -v usleep >/dev/null 2>&1; then
+        usleep $((ms * 1000)) 2>/dev/null && return 0
+    fi
+    case "$(command -v sleep 2>/dev/null || :)" in
+        /*)
+            sec=$(LC_ALL=C awk -v ms="$ms" 'BEGIN{printf "%.3f\n", ms/1000}' </dev/null 2>/dev/null || echo 1)
+            sleep "$sec" 2>/dev/null && return 0;;
+    esac
+    sleep 1
+}
+
 gf_proc_start() {
     local pid="$1" line start
     case "$pid" in ''|*[!0-9]*) return 1;; esac
@@ -167,17 +221,25 @@ gf_journal_stable() {
     case "$value" in stable:NORMAL|stable:FAILOVER) return 0;; *) return 1;; esac
 }
 gf_journal_write() {
-    local file="$1" value="$2" tmp
+    local file="$1" value="$2" tmp t0="" t1="" dt_ms=0 rc=0
     case "$value" in stable:NORMAL|stable:FAILOVER|pending:takeover|pending:return) ;; *) return 1;; esac
+    if command -v gf_mono_now_safe >/dev/null 2>&1; then t0=$(gf_mono_now_safe); fi
     # Preserve corrupt evidence for manual investigation.
     gf_journal_read "$file" >/dev/null || return 1
     tmp=$(mktemp "$file.tmp.XXXXXX") || return 1
-    if ! chmod 0600 "$tmp" || ! printf '%s\n' "$value" > "$tmp" || ! sync ||
-        ! mv "$tmp" "$file"; then
+    if ! chmod 0600 "$tmp" || ! printf '%s\n' "$value" > "$tmp" ||
+        ! gf_durable_install "$tmp" "$file"; then
         rm -f "$tmp"
-        return 1
+        rc=1
+    else
+        gf_journal_is "$file" "$value" || rc=1
     fi
-    sync && gf_journal_is "$file" "$value"
+    if command -v gf_telemetry_emit >/dev/null 2>&1; then
+        t1=$(gf_mono_now_safe)
+        dt_ms=$(gf_mono_diff_ms "$t0" "$t1")
+        gf_telemetry_emit durability journal "journal-write:$value" "$rc" "$dt_ms"
+    fi
+    return "$rc"
 }
 
 # Boot identity: verify exact canonical kernel UUID, not an uptime guess.
@@ -205,10 +267,10 @@ gf_boot_id_record() {
     [ ! -L "$file" ] || return 1
     [ ! -e "$file" ] || [ -f "$file" ] || return 1
     tmp=$(mktemp "$file.tmp.XXXXXX") || return 1
-    if ! chmod 0600 "$tmp" || ! printf '%s\n' "$value" > "$tmp" || ! sync || ! mv "$tmp" "$file"; then
+    if ! chmod 0600 "$tmp" || ! printf '%s\n' "$value" > "$tmp" || ! gf_durable_install "$tmp" "$file"; then
         rm -f "$tmp"; return 1
     fi
-    sync && [ "$(gf_boot_id_read "$file")" = "$value" ]
+    [ "$(gf_boot_id_read "$file")" = "$value" ]
 }
 
 # Initialize the shared native lock inode only when absent.

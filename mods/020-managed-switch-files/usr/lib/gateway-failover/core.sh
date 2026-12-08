@@ -52,7 +52,11 @@ fo_wait_wan_trial() {
         fo_wan_trial_sample || rc=$?
         case "$rc" in 0) return 0;; 1) ;; *) return 1;; esac
         [ "$attempt" -lt 5 ] || return 1
-        sleep 2 || return 1
+        if command -v fo_wan_trial_pause >/dev/null 2>&1; then
+            fo_wan_trial_pause "$attempt" || return 1
+        else
+            sleep 2 || return 1
+        fi
         attempt=$((attempt+1))
     done
     return 1

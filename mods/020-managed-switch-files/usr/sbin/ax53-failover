@@ -15,6 +15,7 @@ LOCK="$RUN/ax53-network.lock"
 SWITCH_PENDING="$DATA/managed-switch/transition.pending"
 CLOCK="${GF_CLOCK_FILE:-/proc/uptime}"
 ADAPTER="$LIB/board-adapter"
+[ ! -r "$LIB/telemetry.sh" ] || . "$LIB/telemetry.sh"
 . "$LIB/core.sh"
 . "$LIB/process-lock.sh"
 . "$LIB/commission-profile.sh"
@@ -34,6 +35,15 @@ say() { logger -t ax53-failover "$*" 2>/dev/null || :; echo "$*"; }
 atomic() {
     target=$1; shift
     printf '%s\n' "$*" > "$target.tmp.$$" && mv "$target.tmp.$$" "$target"
+}
+durable_atomic() {
+    local target="$1" tmp
+    shift
+    tmp=$(mktemp "$target.tmp.XXXXXX") || return 1
+    if ! chmod 0600 "$tmp" || ! printf '%s\n' "$*" > "$tmp" || ! gf_durable_install "$tmp" "$target"; then
+        rm -f "$tmp"
+        return 1
+    fi
 }
 init() {
     mkdir -p "$DATA/gateway-failover" "$RUN"
@@ -75,7 +85,8 @@ read_conf() {
     [ "$fail_samples" -ge 2 ] && [ "$recovery_samples" -ge 2 ] || die "insufficient hysteresis"
 }
 acquire() {
-    local admin_wait="" admin_id="" attempts=0 rc=0 background=0
+    local admin_wait="" admin_id="" attempts=0 rc=0 background=0 t0="" t1="" dt_ms=0
+    if command -v gf_mono_now_safe >/dev/null 2>&1; then t0=$(gf_mono_now_safe); fi
     mkdir -p "$RUN"
     case "${requested_command:-}:${requested_argument:-}" in
         tick-observe:supervised|tick-auto:supervised|wan-led-refresh:supervised|process-dhcp-events:supervised|boot-fallback-pending:supervised|boot-fallback-l3:supervised|boot-check:supervised|clear-lab-recover-request:supervised) background=1;;
@@ -101,12 +112,12 @@ acquire() {
             # A dead owner may leave live network-mutating descendants behind.
             # Only the separately guarded, operator-confirmed recover-locks
             # path may remove a stale lock after independent quiescence checks.
-            if [ -n "$admin_wait" ] && [ "$rc" -eq 75 ] && [ "$attempts" -lt 45 ] &&
+            if [ -n "$admin_wait" ] && [ "$rc" -eq 75 ] && [ "$attempts" -lt 180 ] &&
                 [ ! -e "$MAINTENANCE" ] && [ ! -L "$MAINTENANCE" ]; then
                 case "$(gf_lock_state "$LOCK")" in
                     live|absent|unknown)
                         attempts=$((attempts + 1))
-                        sleep 1
+                        gf_sleep_ms 250
                         continue;;
                 esac
             fi
@@ -117,6 +128,13 @@ acquire() {
     if [ -n "$admin_wait" ]; then rm -f "$admin_wait"; admin_wait=""; fi
     trap 'gf_lock_release "$LOCK" || :' EXIT
     trap 'exit 1' HUP INT TERM PIPE
+    if command -v gf_telemetry_emit >/dev/null 2>&1; then
+        t1=$(gf_mono_now_safe)
+        dt_ms=$(gf_mono_diff_ms "$t0" "$t1")
+        if [ "$attempts" -gt 0 ] || [ "$dt_ms" -ge 50 ]; then
+            gf_telemetry_emit lock acquire "lock-acquire:${requested_command:-cmd}" 0 "$dt_ms" "retries=$attempts"
+        fi
+    fi
     if [ "$background" -eq 1 ] && gf_admin_waiting_present "$RUN"; then exit 75; fi
     # Do not invalidate the desired-state seal of an interrupted automatic
     # enrollment. Status, stop and explicit recovery remain available.
@@ -142,6 +160,19 @@ bounded_adapter() {
     # qualified adapter must not leave asynchronous hardware writers behind.
     command -v timeout >/dev/null 2>&1 || return 1
     timeout -k 2 "$limit" "$ADAPTER" "$@"
+}
+adapter_self_preflights() {
+    local l1 l2 l3
+    [ -x "$ADAPTER" ] && [ ! -L "$ADAPTER" ] || return 1
+    {
+        IFS= read -r l1 || :
+        IFS= read -r l2 || :
+        IFS= read -r l3 || :
+        case "$l1
+$l2
+$l3" in *'AX53-ADAPTER-SELF-PREFLIGHT-V1'*) return 0;; esac
+    } < "$ADAPTER"
+    return 1
 }
 adapter_ok() {
     [ -x "$ADAPTER" ] && bounded_adapter 15 preflight >/dev/null 2>&1
@@ -171,8 +202,7 @@ auto_reset_allowed() {
         [ "$(gf_commission_receipt_read "$LAB_RECEIPT")" = "$token" ]
 }
 save_policy() {
-    atomic "$CONF" "$(printf 'mode=%s\ninterval=%s\nfail_samples=%s\nrecovery_samples=%s\nauto_return=%s' "$mode" "$interval" "$fail_samples" "$recovery_samples" "$auto_return")"
-    sync
+    durable_atomic "$CONF" "$(printf 'mode=%s\ninterval=%s\nfail_samples=%s\nrecovery_samples=%s\nauto_return=%s' "$mode" "$interval" "$fail_samples" "$recovery_samples" "$auto_return")" || die "cannot persist policy"
     rm -f "$STATE" "$RUN/ax53-wan-led.state"
     case "$mode" in disabled|lab) rm -f "$MONITOR_REQUEST";; esac
 }
@@ -193,14 +223,18 @@ freeze_writers() {
     trap 'exit 1' HUP INT TERM PIPE
     n=0
     until writers_quiescent "${1:-qualification}"; do
-        [ "$n" -lt 4 ] || die "vendor writers not quiescent or qualification unavailable"
-        n=$((n+1)); sleep 1
+        [ "$n" -lt 20 ] || die "vendor writers not quiescent or qualification unavailable"
+        n=$((n+1)); gf_sleep_ms 200
     done
 }
 verified_normal() {
     [ ! -f "$SWITCH_PENDING" ] || return 1
     gf_journal_normal_or_absent "$JOURNAL" || return 1
-    adapter_ok && bounded_adapter 20 verify-return
+    if adapter_self_preflights; then
+        bounded_adapter 20 verify-return
+    else
+        adapter_ok && bounded_adapter 20 verify-return
+    fi
 }
 monotonic_now() {
     value=$(awk 'NR == 1 && $1 ~ /^[0-9]+([.][0-9]+)?$/ {sub(/[.].*/, "", $1); print $1; exit}' "$CLOCK")
@@ -244,36 +278,51 @@ load_state() {
     fi
 }
 probe_primary() {
-    if adapter_ok; then
+    if adapter_self_preflights; then
+        if result=$(bounded_adapter 20 probe-primary 2>/dev/null); then
+            case "$result" in healthy|ready|down|unknown|upstream-down) echo "$result";; *) echo unknown;; esac
+            return 0
+        fi
+    elif adapter_ok; then
         result=$(bounded_adapter 20 probe-primary 2>/dev/null) || result=unknown
         case "$result" in healthy|ready|down|unknown|upstream-down) echo "$result";; *) echo unknown;; esac
+        return 0
+    fi
+    # ICMP alone is not a qualified health check. No takeover on this.
+    # BusyBox ping has its own reply deadline; do not confuse an absent
+    # timeout applet or unsupported options with a failed gateway.
+    command -v ping >/dev/null 2>&1 || { echo unknown; return; }
+    if ping -c 1 -W 1 172.24.0.1 >/dev/null 2>&1; then
+        echo local-reachable
     else
-        # ICMP alone is not a qualified health check. No takeover on this.
-        # BusyBox ping has its own reply deadline; do not confuse an absent
-        # timeout applet or unsupported options with a failed gateway.
-        command -v ping >/dev/null 2>&1 || { echo unknown; return; }
-        if ping -c 1 -W 1 172.24.0.1 >/dev/null 2>&1; then
-            echo local-reachable
-        else
-            rc=$?
-            case "$rc" in 1) echo local-unreachable;; *) echo unknown;; esac
-        fi
+        rc=$?
+        case "$rc" in 1) echo local-unreachable;; *) echo unknown;; esac
     fi
 }
 transition() {
     direction=$1
+    local t_start="" t_prep="" t_exec0="" t_exec1="" t_post0="" t_end=""
+    local outer_prep_ms=0 outer_verify_ms=0 total_ms=0 prep_ms=0 outage_ms=0 verify_ms=0 comp_ms=0 self_pf=0
+    if command -v gf_mono_now_safe >/dev/null 2>&1; then t_start=$(gf_mono_now_safe); fi
+    adapter_self_preflights && self_pf=1 || self_pf=0
     case "$mode" in
         auto) auto_allowed || die "board commissioning invalid";;
         lab) ;;
         *) die "transition requires lab or auto ownership";;
     esac
-    adapter_ok || die "board adapter not qualified"
-    rm -f "$RUN/ax53-wan-led.state" "$RUN/gateway-failover.last-error" || :
+    if [ "$self_pf" -eq 0 ]; then
+        adapter_ok || die "board adapter not qualified"
+    fi
+    rm -f "$RUN/ax53-wan-led.state" "$RUN/gateway-failover.last-error" "$RUN/gateway-failover.txn-phases" || :
     # Durable intent precedes any hardware mutation. Interrupted transitions
     # require explicit reconciliation; boot must never blindly retry.
     gf_journal_write "$JOURNAL" "pending:$direction" || die "cannot persist journal"
-    sync || die "cannot sync transition intent"
     t0=$(monotonic_now)
+    if command -v gf_mono_now_safe >/dev/null 2>&1; then
+        t_prep=$(gf_mono_now_safe)
+        outer_prep_ms=$(gf_mono_diff_ms "$t_start" "$t_prep")
+        t_exec0=$t_prep
+    fi
     diag_tmp=$(mktemp "$RUN/gateway-failover.diag.XXXXXX") || diag_tmp=""
     result=0
     if [ -n "$diag_tmp" ]; then
@@ -281,31 +330,64 @@ transition() {
     else
         bounded_adapter 180 "$direction" || result=$?
     fi
+    if command -v gf_mono_now_safe >/dev/null 2>&1; then t_exec1=$(gf_mono_now_safe); fi
     if [ "$result" -eq 42 ] && [ "$direction" = return ] && bounded_adapter 25 verify-takeover; then
+        if command -v gf_mono_now_safe >/dev/null 2>&1; then
+            t_post0=$(gf_mono_now_safe)
+            outer_verify_ms=$(gf_mono_diff_ms "$t_exec1" "$t_post0")
+        fi
         [ -z "$diag_tmp" ] || rm -f "$diag_tmp"
         gf_journal_write "$JOURNAL" stable:FAILOVER || die "cannot persist journal"
-        sync || die "cannot sync compensated transition"
         phase=FAILOVER; reset_samples; save_state
+        if command -v gf_telemetry_summary >/dev/null 2>&1; then
+            t_end=$(gf_mono_now_safe)
+            total_ms=$(gf_mono_diff_ms "$t_start" "$t_end")
+            gf_telemetry_phases_load || :
+            prep_ms=$((outer_prep_ms + GF_TM_PREP_MS))
+            outage_ms=$((GF_TM_FENCE_MS + GF_TM_CUTOVER_MS))
+            verify_ms=$((GF_TM_VERIFY_MS + outer_verify_ms))
+            comp_ms=$GF_TM_COMP_MS
+            gf_telemetry_summary "$direction" 42 "$total_ms" "$prep_ms" "$outage_ms" "$verify_ms" "$comp_ms" "compensated=1"
+        fi
         say "primary WAN trial failed; verified AX53 contingency restored"
         return 42
     fi
     verify_rc=0
-    if [ "$result" -eq 0 ]; then
+    if [ "$result" -eq 0 ] && [ "$self_pf" -eq 0 ]; then
         if [ -n "$diag_tmp" ]; then
             bounded_adapter 25 "verify-$direction" 2>>"$diag_tmp" || verify_rc=$?
         else
             bounded_adapter 25 "verify-$direction" || verify_rc=$?
+        fi
+        if command -v gf_mono_now_safe >/dev/null 2>&1; then
+            t_post0=$(gf_mono_now_safe)
+            outer_verify_ms=$(gf_mono_diff_ms "$t_exec1" "$t_post0")
         fi
     fi
     if [ "$result" -eq 0 ] && [ "$verify_rc" -eq 0 ]; then
         [ -z "$diag_tmp" ] || rm -f "$diag_tmp"
         case "$direction" in takeover) next=FAILOVER;; return) next=NORMAL;; esac
         gf_journal_write "$JOURNAL" "stable:$next" || die "cannot persist journal"
-        sync || die "cannot sync transition completion"
         phase=$next; reset_samples; save_state
         if [ "$mode" = lab ] && [ "$direction" = return ]; then
             token=$(commission_token) || die "lab completed but token unavailable"
             gf_commission_receipt_write "$LAB_RECEIPT" "$token" || die "cannot persist lab receipt"
+        fi
+        if command -v gf_telemetry_summary >/dev/null 2>&1; then
+            t_end=$(gf_mono_now_safe)
+            total_ms=$(gf_mono_diff_ms "$t_start" "$t_end")
+            if gf_telemetry_phases_load; then
+                prep_ms=$((outer_prep_ms + GF_TM_PREP_MS))
+                outage_ms=$((GF_TM_FENCE_MS + GF_TM_CUTOVER_MS))
+                verify_ms=$((GF_TM_VERIFY_MS + outer_verify_ms))
+                comp_ms=$GF_TM_COMP_MS
+            else
+                prep_ms=$outer_prep_ms
+                outage_ms=$(gf_mono_diff_ms "$t_exec0" "$t_exec1")
+                verify_ms=$outer_verify_ms
+                comp_ms=0
+            fi
+            gf_telemetry_summary "$direction" 0 "$total_ms" "$prep_ms" "$outage_ms" "$verify_ms" "$comp_ms" "next=$next"
         fi
         say "transition verified: $next"
     else
@@ -321,6 +403,16 @@ transition() {
         summary="direction=$direction rc=$result verify_rc=$verify_rc elapsed_s=$dt journal=pending:$direction detail=${detail:-none}"
         atomic "$RUN/gateway-failover.last-error" "$summary" || :
         phase=ERROR; reset_samples; action=blocked; save_state
+        if command -v gf_telemetry_summary >/dev/null 2>&1; then
+            t_end=$(gf_mono_now_safe)
+            total_ms=$(gf_mono_diff_ms "$t_start" "$t_end")
+            gf_telemetry_phases_load || :
+            prep_ms=$((outer_prep_ms + GF_TM_PREP_MS))
+            outage_ms=$((GF_TM_FENCE_MS + GF_TM_CUTOVER_MS))
+            verify_ms=$((GF_TM_VERIFY_MS + outer_verify_ms))
+            comp_ms=$GF_TM_COMP_MS
+            gf_telemetry_summary "$direction" 1 "$total_ms" "$prep_ms" "$outage_ms" "$verify_ms" "$comp_ms" "rc=$result verify_rc=$verify_rc"
+        fi
         say "transition failed ($summary); pending journal retained, manual reconciliation required"
         return 1
     fi
@@ -340,7 +432,9 @@ reconcile() {
     if [ "$mode" = auto ] || [ "$mode" = lab ]; then
         [ ! -f "$SWITCH_PENDING" ] || block "switch transition pending"
         if [ "$mode" = auto ]; then auto_allowed || die "auto refused: commissioning invalid"; fi
-        adapter_ok || die "board qualification invalid"
+        if ! adapter_self_preflights; then
+            adapter_ok || die "board qualification invalid"
+        fi
         # Verify layout, NOT reachability of the failed gateway. Adapter
         # verification must be defined to succeed for a fenced/down primary.
         bounded_adapter 25 "$verify" || block "physical layout not reconciled"
@@ -518,8 +612,9 @@ controller_identity() {
     printf '%s %s\n' "$pid" "$birth"
 }
 controller_submit() {
-    local epoch="$1" queue="$RUN/gateway-failover.queue" stage job arg rc
+    local epoch="$1" queue="$RUN/gateway-failover.queue" stage job arg rc t0="" t1="" dt_ms=0
     shift
+    if command -v gf_mono_now_safe >/dev/null 2>&1; then t0=$(gf_mono_now_safe); fi
     mkdir -p "$queue" || return 1
     stage=$(mktemp -d "$queue/.submit.XXXXXX") || return 1
     job="$queue/request.$$.${stage##*.}"
@@ -541,13 +636,18 @@ controller_submit() {
             echo "controller restarted; inspect status/journal before retrying" >&2
             return 75
         fi
-        sleep 1
+        gf_sleep_ms 100
     done
     rc=$(cat "$job/result") || return 1
     case "$rc" in ''|*[!0-9]*) return 1;; esac
     cat "$job/stdout" || return 1
     cat "$job/stderr" >&2 || return 1
     rm -rf "$job" || :
+    if command -v gf_telemetry_emit >/dev/null 2>&1; then
+        t1=$(gf_mono_now_safe)
+        dt_ms=$(gf_mono_diff_ms "$t0" "$t1")
+        gf_telemetry_emit queue submit "queue-wait:${1:-cmd}" "$rc" "$dt_ms"
+    fi
     return "$rc"
 }
 controller_has_requests() {
@@ -596,7 +696,10 @@ controller_dispatch_one() {
     return 1
 }
 controller_pause() {
-    local remaining="$1" now
+    local remaining="$1" now slice=0 fast_sleep=0
+    if command -v usleep >/dev/null 2>&1; then
+        case "$(command -v sleep 2>/dev/null || :)" in /*) fast_sleep=1;; esac
+    fi
     while [ "$remaining" -gt 0 ]; do
         controller_has_requests && return 0
         # Use a supervisor-lifetime clock, not a counter reset on each pause.
@@ -608,7 +711,16 @@ controller_pause() {
                 "$0" process-dhcp-events supervised >/dev/null 2>&1 || :
             fi
         fi
-        sleep 1
+        if [ "$fast_sleep" -eq 1 ]; then
+            slice=0
+            while [ "$slice" -lt 5 ]; do
+                controller_has_requests && return 0
+                usleep 200000 2>/dev/null || { sleep 1; break; }
+                slice=$((slice + 1))
+            done
+        else
+            sleep 1
+        fi
         remaining=$((remaining-1))
     done
 }
@@ -701,7 +813,7 @@ supervise() {
                 rc=0
                 "$0" boot-fallback-l3 supervised || rc=$?
                 if [ "$rc" -eq 75 ]; then
-                    controller_pause 10; continue
+                    controller_pause 3; continue
                 elif [ "$rc" -eq 0 ]; then
                     "$0" clear-lab-recover-request supervised >/dev/null 2>&1 || :
                     controller_led_refresh
@@ -737,7 +849,7 @@ supervise() {
                 rc=0
                 "$0" boot-fallback-l3 supervised || rc=$?
                 if [ "$rc" -eq 75 ]; then
-                    controller_pause 10; continue
+                    controller_pause 3; continue
                 elif [ "$rc" -ne 0 ]; then
                     logger -t ax53-failover "supervised fallback boot L3 blocked (rc=$rc)" 2>/dev/null || :
                     controller_pause 15; continue
@@ -878,15 +990,14 @@ case "${1:-}" in
         f="$DATA/gateway-failover/wan-led.conf"
         gf_led_bridge_policy "$f" >/dev/null || die "invalid existing WAN LED policy"
         rm -f "$RUN/ax53-wan-led.state" || die "cannot clear volatile LED state"
-        sync || die "cannot sync"
         if [ "$2" = managed ]; then
             tmp=$(mktemp "$f.tmp.XXXXXX") || die "cannot stage policy"
             trap 'rm -f "${tmp:-}"; gf_lock_release "$LOCK" || :' EXIT
-            printf 'enabled\n' > "$tmp" && sync && mv "$tmp" "$f" && sync || die "cannot save LED policy"
+            printf 'enabled\n' > "$tmp" && gf_durable_install "$tmp" "$f" || die "cannot save LED policy"
             tmp=""
             trap 'gf_lock_release "$LOCK" || :' EXIT
         else
-            rm -f "$f" && sync || die "cannot restore stock LED policy"
+            gf_durable_remove "$f" || die "cannot restore stock LED policy"
         fi
         gf_led_bridge_policy "$f"
         ;;
@@ -961,7 +1072,7 @@ case "${1:-}" in
         fi
         gf_offload_boot_read "$DATA/gateway-failover/offload-boot.conf" >/dev/null || die "invalid existing boot policy"
         rm -f "$LAB_RECEIPT" "$RECEIPT" "$STATE" || die "cannot invalidate prior qualification"
-        sync && gf_offload_boot_write "$DATA/gateway-failover/offload-boot.conf" "$2" || die "cannot save boot policy"
+        gf_durable_sync "$DATA/gateway-failover" && gf_offload_boot_write "$DATA/gateway-failover/offload-boot.conf" "$2" || die "cannot save boot policy"
         say "policy saved; effect requires planned cold boot; no service restarted"
         ;;
     native-l3-boot-policy)
@@ -993,7 +1104,7 @@ case "${1:-}" in
         fi
         gf_native_l3_boot_read "$DATA/gateway-failover/native-l3-boot.conf" >/dev/null || die "invalid existing native L3 boot policy"
         rm -f "$LAB_RECEIPT" "$RECEIPT" "$STATE" || die "cannot invalidate prior qualification"
-        sync && gf_native_l3_boot_write "$DATA/gateway-failover/native-l3-boot.conf" "$2" || die "cannot save native L3 boot policy"
+        gf_durable_sync "$DATA/gateway-failover" && gf_native_l3_boot_write "$DATA/gateway-failover/native-l3-boot.conf" "$2" || die "cannot save native L3 boot policy"
         gf_native_l3_apply_runtime "$2" || die "policy saved, but runtime L3 transition failed"
         say "native L3 policy saved and applied: $2"
         ;;
@@ -1037,7 +1148,7 @@ case "${1:-}" in
         gf_l3_load "$tmp_profile" || die "invalid or overlapping network profile"
         gf_l3_profile_print > "$tmp_profile" || die "cannot canonicalize profile"
         rm -f "$STATE" || die "cannot clear volatile state"
-        sync && mv "$tmp_profile" "$profile" && sync || die "cannot persist profile"
+        gf_durable_install "$tmp_profile" "$profile" || die "cannot persist profile"
         revision=$(network_revision "$profile") || die "cannot read profile revision"
         printf "configured=yes\nrevision=%s\n" "$revision"
         gf_l3_profile_print
@@ -1124,7 +1235,7 @@ case "${1:-}" in
         if [ "$mode" = auto ]; then auto_reset_allowed || die "commissioning changed during writer freeze"; fi
         if adapter_ok && gf_vid1_owner_current "$d/vid1.owner" "$GF_CONTROL_VID" "$(gf_vid1_profile_digest "$d")" && bounded_adapter 20 verify-fenced; then
             if ! gf_journal_is "$JOURNAL" pending:takeover; then
-                gf_journal_write "$JOURNAL" pending:takeover && sync || die "cannot persist fallback boot intent"
+                gf_journal_write "$JOURNAL" pending:takeover || die "cannot persist fallback boot intent"
             fi
         else
             bounded_adapter 360 rebuild-fallback-reset-prephy ||
@@ -1162,6 +1273,7 @@ case "${1:-}" in
             [ "$(cat "$MONITOR_REQUEST" 2>/dev/null)" = "$expected_request" ] || exit 75
         fi
         d="$DATA/gateway-failover"
+        . "$LIB/control-profile.sh"
         . "$LIB/platform-l3.sh"
         . "$LIB/transaction-profile.sh"
         gf_control_boot_ready "$RUN" || die "control/PHY boot incomplete"
@@ -1172,7 +1284,7 @@ case "${1:-}" in
         if gf_journal_is "$JOURNAL" stable:FAILOVER; then
             bounded_adapter 25 verify-takeover || die "fallback marked stable but live verification failed"
             if gf_boot_id_changed "$d/transaction.boot"; then
-                gf_boot_id_record "$d/transaction.boot" && sync || die "cannot finalize transaction boot identity"
+                gf_boot_id_record "$d/transaction.boot" || die "cannot finalize transaction boot identity"
             fi
             policy="$mode:$interval:$fail_samples:$recovery_samples:$auto_return"
             phase=FAILOVER; reset_samples; save_state
@@ -1181,14 +1293,19 @@ case "${1:-}" in
         gf_journal_is "$JOURNAL" pending:takeover || die "pending:takeover journal required"
         gf_boot_id_changed "$d/transaction.boot" || die "prior-boot transaction required"
         # Distinguish already-applied L3 (interrupted before journal commit)
-        # from clean-off or partial owned L3 that must respect the 360s wait.
+        # from clean-off or partial owned L3 that must pass DHCP safety checks.
         if ! bounded_adapter 25 verify-takeover >/dev/null 2>&1; then
+            GF_CONTROL_IP=""
+            if [ -f "$d/board.conf" ] && [ ! -L "$d/board.conf" ]; then
+                gf_control_load "$d/board.conf" >/dev/null 2>&1 || :
+            fi
+            gf_l3_load "$d/platform.conf" || die "invalid platform profile"
             gf_fallback_dhcp_wait_ready "$CLOCK" || exit 75
             bounded_adapter 180 rebuild-fallback-l3 && bounded_adapter 25 verify-takeover ||
                 die "automatic fallback L3 rebuild failed; pending journal retained"
         fi
-        gf_journal_write "$JOURNAL" stable:FAILOVER && sync || die "cannot persist verified fallback"
-        gf_boot_id_record "$d/transaction.boot" && sync || die "cannot finalize transaction boot identity"
+        gf_journal_write "$JOURNAL" stable:FAILOVER || die "cannot persist verified fallback"
+        gf_boot_id_record "$d/transaction.boot" || die "cannot finalize transaction boot identity"
         policy="$mode:$interval:$fail_samples:$recovery_samples:$auto_return"
         phase=FAILOVER; reset_samples; save_state
         say "automatic fallback L3 and DHCP restored; monitoring ready"
@@ -1234,7 +1351,7 @@ case "${1:-}" in
             freeze_writers diagnostic
             verified_normal || die "restored NORMAL layout not qualified"
             if [ "$mode" = auto ]; then auto_reset_allowed && auto_allowed || die "saved auto authorization invalid"; fi
-            rm "$desired" && sync || die "cannot finish restored policy"
+            gf_durable_remove "$desired" || die "cannot finish restored policy"
             exit 0
         fi
         gf_normal_boot_policy_matches "$d" || die "effective policy differs from saved desired policy"
@@ -1247,8 +1364,8 @@ case "${1:-}" in
             auto_reset_allowed && auto_allowed ||
                 die "saved auto policy retained; live qualification or authorization missing"
         fi
-        atomic "$CONF" "$(cat "$desired")" && sync || die "cannot restore desired policy"
-        rm "$desired" && sync || die "cannot finish desired policy"
+        durable_atomic "$CONF" "$(cat "$desired")" || die "cannot restore desired policy"
+        gf_durable_remove "$desired" || die "cannot finish desired policy"
         say "previous NORMAL gateway policy restored"
         ;;
     boot-control)
@@ -1315,7 +1432,7 @@ case "${1:-}" in
         if [ "$desired" = legacy ]; then
             if ! gf_led_bridge_enabled "$d/wan-led.conf"; then
                 [ "$(gf_led_bridge_policy "$d/wan-led.conf")" = stock ] || die "invalid LED policy"
-                atomic "$d/wan-led.conf" enabled && sync || die "cannot persist LED policy"
+                durable_atomic "$d/wan-led.conf" enabled || die "cannot persist LED policy"
             fi
             mode=observe; save_policy
             gf_control_autostart_write "$d/control-autostart.conf" managed || die "cannot persist enrollment"
@@ -1329,7 +1446,7 @@ case "${1:-}" in
                 if [ "$intent" != none ]; then
                     gf_control_boot_intent_matches "$d" "$intent" "$(gf_boot_id_current)" ||
                         die "automatic intent does not match current ownership"
-                    rm -f "$d/control-boot.intent" && sync || die "cannot finish automatic control intent"
+                    gf_durable_remove "$d/control-boot.intent" || die "cannot finish automatic control intent"
                 fi
                 say "persistent control already restored"
                 exit 0
@@ -1344,7 +1461,7 @@ case "${1:-}" in
         bounded_adapter 90 install-vid1 || die "automatic VLAN control install incomplete"
         gf_boot_mark S99zphyport:prepare-control-linux:start
         bounded_adapter 90 prepare-control-linux || die "automatic Linux control setup incomplete"
-        rm -f "$d/control-boot.intent" && sync || die "cannot finish automatic control intent"
+        gf_durable_remove "$d/control-boot.intent" || die "cannot finish automatic control intent"
         gf_boot_mark S99zphyport:boot-control:done
         say "persistent control enrollment restored; routing failover remains disarmed"
         ;;
@@ -1406,7 +1523,7 @@ case "${1:-}" in
         done
         freeze_writers diagnostic
         rm -f "$LAB_RECEIPT" "$RECEIPT" "$STATE" || die "cannot invalidate old qualification"
-        sync
+        gf_durable_sync "$DATA/gateway-failover"
         bounded_adapter 90 "$1" || die "VID1 maintenance incomplete; inspect vid1.pending and authoritative reader"
         say "ASIC migration verified; Linux control lifecycle separate"
         ;;
@@ -1418,7 +1535,7 @@ case "${1:-}" in
         gf_journal_normal_or_absent "$JOURNAL" || die "gateway transition pending or invalid"
         freeze_writers
         # Invalidate receipts before mutation, including an interrupted attempt.
-        rm -f "$LAB_RECEIPT" "$RECEIPT"; sync
+        rm -f "$LAB_RECEIPT" "$RECEIPT"; gf_durable_sync "$DATA/gateway-failover"
         bounded_adapter 90 "$1" || die "control Linux lifecycle incomplete; inspect control.pending"
         say "Linux control resources verified; physical membership unchanged"
         ;;
@@ -1468,8 +1585,8 @@ case "${1:-}" in
         fi
         bounded_adapter 180 rebuild-fallback-l3 && bounded_adapter 25 verify-takeover ||
             die "fallback boot repair incomplete; pending journal retained"
-        gf_journal_write "$JOURNAL" stable:FAILOVER && sync || die "cannot persist verified fallback"
-        gf_boot_id_record "$DATA/gateway-failover/transaction.boot" && sync || die "cannot finalize transaction boot identity"
+        gf_journal_write "$JOURNAL" stable:FAILOVER || die "cannot persist verified fallback"
+        gf_boot_id_record "$DATA/gateway-failover/transaction.boot" || die "cannot finalize transaction boot identity"
         policy="$mode:$interval:$fail_samples:$recovery_samples:$auto_return"
         phase=FAILOVER; reset_samples; save_state
         say "fallback services reconstructed without reconnecting primary"
@@ -1481,7 +1598,7 @@ case "${1:-}" in
         [ ! -f "$SWITCH_PENDING" ] && [ ! -e "$ARM" ] || die "unresolved network transition"
         gf_journal_normal_or_absent "$JOURNAL" || die "gateway transition pending or invalid"
         # Invalidate receipts before the native service may change state.
-        rm -f "$LAB_RECEIPT" "$RECEIPT"; sync
+        rm -f "$LAB_RECEIPT" "$RECEIPT"; gf_durable_sync "$DATA/gateway-failover"
         bounded_adapter 45 prepare-ecm || die "native offload stop incomplete; inspect diagnostics (no forced unload)"
         freeze_writers diagnostic
         bounded_adapter 15 verify-offload-off || die "offload restarted or remains unverified"
@@ -1497,7 +1614,7 @@ case "${1:-}" in
         rm -f "$LAB_RECEIPT" "$RECEIPT"
         gf_journal_write "$JOURNAL" stable:NORMAL || die "cannot persist journal"
         mode=lab; auto_return=0; save_policy
-        rm -f "$DATA/gateway-failover/boot-desired.conf" && sync
+        gf_durable_remove "$DATA/gateway-failover/boot-desired.conf"
         say "local manual lab mode; automatic transitions disabled"
         ;;
     authorize-auto)
@@ -1524,7 +1641,7 @@ case "${1:-}" in
             die "primary verification failed"
         gf_journal_write "$JOURNAL" stable:NORMAL || die "cannot persist journal"
         mode=auto; save_policy
-        rm -f "$DATA/gateway-failover/boot-desired.conf" && sync
+        gf_durable_remove "$DATA/gateway-failover/boot-desired.conf"
         ;;
     set-auto-return)
         [ "$#" -eq 2 ] || die "set-auto-return 0|1"
@@ -1553,10 +1670,9 @@ case "${1:-}" in
         esac
         # Explicit operator choice cancels a saved desired mode BEFORE
         # publication: a power loss must not revive an abandoned auto policy.
-        rm -f "$DATA/gateway-failover/boot-desired.conf" && sync
+        gf_durable_remove "$DATA/gateway-failover/boot-desired.conf"
         # Only policy/volatile state; no L2/L3 mutation and no auto activation.
-        atomic "$CONF" "$(printf 'mode=%s\ninterval=%s\nfail_samples=%s\nrecovery_samples=%s\nauto_return=%s' "$mode" "$interval" "$fail_samples" "$recovery_samples" "$auto_return")"
-        sync
+        durable_atomic "$CONF" "$(printf 'mode=%s\ninterval=%s\nfail_samples=%s\nrecovery_samples=%s\nauto_return=%s' "$mode" "$interval" "$fail_samples" "$recovery_samples" "$auto_return")" || die "cannot save policy"
         rm -f "$STATE" "$RUN/ax53-wan-led.state"
         if [ "$mode" = disabled ]; then rm -f "$MONITOR_REQUEST"; fi
         ;;
@@ -1596,10 +1712,11 @@ case "${1:-}" in
         bounded_adapter 15 "$verification" || die "physical reconciliation failed"
         policy="$mode:$interval:$fail_samples:$recovery_samples:$auto_return"
         gf_journal_write "$JOURNAL" "stable:$phase" || die "cannot persist journal"
-        sync
         reset_samples; save_state
         ;;
     recover-isolated|recover-primary|recover-normal)
+        rec_t0="" rec_t1="" rec_ms=0
+        if command -v gf_mono_now_safe >/dev/null 2>&1; then rec_t0=$(gf_mono_now_safe); fi
         if [ "$1" = recover-normal ]; then
             [ "$#" -eq 2 ] && [ "$2" = --confirmed-local-lab ] || die "local recovery access required"
         fi
@@ -1608,6 +1725,7 @@ case "${1:-}" in
             [ "$mode" = auto ] || [ "$mode" = lab ] || die "recovery requires owned policy"
         fi
         [ ! -f "$SWITCH_PENDING" ] || die "managed-switch transition pending"
+        rm -f "$RUN/gateway-failover.txn-phases" || :
         if [ "$1" = recover-normal ]; then
             # Normal operator recovery handles pending:*, stable:FAILOVER, or stable:NORMAL
             # without requiring the system to already be recovered or manually locked into lab mode.
@@ -1616,12 +1734,17 @@ case "${1:-}" in
             if [ "$mode" = disabled ] || [ "$mode" = observe ]; then
                 freeze_writers diagnostic
             fi
-            if adapter_ok && bounded_adapter 25 verify-return; then
+            if { adapter_self_preflights || adapter_ok; } && bounded_adapter 25 verify-return; then
                 if [ "$journal_now" != none ] && [ "$journal_now" != stable:NORMAL ]; then
                     gf_journal_write "$JOURNAL" stable:NORMAL || die "cannot persist journal"
                 fi
                 policy="$mode:$interval:$fail_samples:$recovery_samples:$auto_return"
                 phase=NORMAL; reset_samples; save_state
+                if command -v gf_telemetry_summary >/dev/null 2>&1; then
+                    rec_t1=$(gf_mono_now_safe)
+                    rec_ms=$(gf_mono_diff_ms "$rec_t0" "$rec_t1")
+                    gf_telemetry_summary "$1" 0 "$rec_ms" "$rec_ms" 0 0 0 "already_normal=1"
+                fi
                 say "verified primary already normal"
                 exit 0
             fi
@@ -1634,14 +1757,26 @@ case "${1:-}" in
             gf_journal_pending "$JOURNAL" || die "journal not pending or invalid"
             if [ "$mode" = auto ]; then auto_allowed || die "invalid commissioning"; fi
         fi
+        base_prep=0; base_fence=0; base_cutover=0; base_restore=0; base_verify=0; base_comp=0
         if [ "$1" = recover-isolated ] || [ "$1" = recover-normal ]; then
-            bounded_adapter 90 recover-isolated && bounded_adapter 25 verify-isolated ||
-                die "isolated recovery incomplete; journal retained"
+            if adapter_self_preflights; then
+                bounded_adapter 90 recover-isolated ||
+                    die "isolated recovery incomplete; journal retained"
+            else
+                bounded_adapter 90 recover-isolated && bounded_adapter 25 verify-isolated ||
+                    die "isolated recovery incomplete; journal retained"
+            fi
+            if [ "$1" = recover-normal ] && command -v gf_telemetry_phases_load >/dev/null 2>&1 &&
+                gf_telemetry_phases_load; then
+                base_prep=$GF_TM_PREP_MS; base_fence=$GF_TM_FENCE_MS
+                base_cutover=$GF_TM_CUTOVER_MS; base_restore=$GF_TM_RESTORE_MS
+                base_verify=$GF_TM_VERIFY_MS; base_comp=$GF_TM_COMP_MS
+            fi
             say "verified isolated state; journal retained, primary not reconnected"
         fi
         if [ "$1" != recover-isolated ]; then
             if [ "$1" = recover-primary ]; then
-                adapter_ok || die "unqualified platform"
+                if ! adapter_self_preflights; then adapter_ok || die "unqualified platform"; fi
                 bounded_adapter 25 verify-isolated || die "recover-isolated required"
             fi
             gf_journal_write "$JOURNAL" "pending:return" || die "cannot persist journal"
@@ -1651,16 +1786,47 @@ case "${1:-}" in
                 gf_journal_write "$JOURNAL" stable:FAILOVER || die "cannot persist journal"
                 policy="$mode:$interval:$fail_samples:$recovery_samples:$auto_return"
                 phase=FAILOVER; reset_samples; save_state
+                if command -v gf_telemetry_summary >/dev/null 2>&1; then
+                    rec_t1=$(gf_mono_now_safe)
+                    rec_ms=$(gf_mono_diff_ms "$rec_t0" "$rec_t1")
+                    gf_telemetry_phases_load || :
+                    gf_telemetry_summary "$1" 42 "$rec_ms" \
+                        "$((base_prep + GF_TM_PREP_MS))" \
+                        "$((base_fence + base_cutover + GF_TM_FENCE_MS + GF_TM_CUTOVER_MS))" \
+                        "$((base_verify + GF_TM_VERIFY_MS))" \
+                        "$((base_comp + GF_TM_COMP_MS))" \
+                        "restore_ms=$((base_restore + GF_TM_RESTORE_MS)) compensated=1"
+                fi
                 say "primary recovery failed; verified AX53 contingency restored"
                 [ "$1" != recover-normal ] || exit 42
                 exit 0
             fi
-            [ "$result" -eq 0 ] && bounded_adapter 25 verify-return ||
+            if [ "$result" -eq 0 ] && { adapter_self_preflights || bounded_adapter 25 verify-return; }; then :
+            else
                 die "primary recovery incomplete; journal retained"
+            fi
             gf_journal_write "$JOURNAL" "stable:NORMAL" || die "cannot persist journal"
             policy="$mode:$interval:$fail_samples:$recovery_samples:$auto_return"
             phase=NORMAL; reset_samples; save_state
+            if command -v gf_telemetry_summary >/dev/null 2>&1; then
+                rec_t1=$(gf_mono_now_safe)
+                rec_ms=$(gf_mono_diff_ms "$rec_t0" "$rec_t1")
+                gf_telemetry_phases_load || :
+                gf_telemetry_summary "$1" 0 "$rec_ms" \
+                    "$((base_prep + GF_TM_PREP_MS))" \
+                    "$((base_fence + base_cutover + GF_TM_FENCE_MS + GF_TM_CUTOVER_MS))" \
+                    "$((base_verify + GF_TM_VERIFY_MS))" \
+                    "$((base_comp + GF_TM_COMP_MS))" \
+                    "restore_ms=$((base_restore + GF_TM_RESTORE_MS))"
+            fi
             say "verified primary recovered"
+        elif command -v gf_telemetry_summary >/dev/null 2>&1; then
+            rec_t1=$(gf_mono_now_safe)
+            rec_ms=$(gf_mono_diff_ms "$rec_t0" "$rec_t1")
+            gf_telemetry_phases_load || :
+            gf_telemetry_summary "$1" 0 "$rec_ms" \
+                "$GF_TM_PREP_MS" "$((GF_TM_FENCE_MS + GF_TM_CUTOVER_MS))" \
+                "$GF_TM_VERIFY_MS" "$GF_TM_COMP_MS" "restore_ms=$GF_TM_RESTORE_MS"
         fi
         ;;
     diagnose-full-layout|diagnose-vid1-state)
@@ -1743,6 +1909,13 @@ case "${1:-}" in
         if [ -f "$RUN/gateway-failover.last-error" ] && [ ! -L "$RUN/gateway-failover.last-error" ]; then
             printf 'last_transition_error=%s\n' "$(cat "$RUN/gateway-failover.last-error")"
         fi
+        if [ -f "$RUN/gateway-failover.last-timing" ] && [ ! -L "$RUN/gateway-failover.last-timing" ]; then
+            printf 'last_transition_timing=%s\n' "$(cat "$RUN/gateway-failover.last-timing")"
+        fi
+        if [ -f "$RUN/gateway-failover.telemetry" ] && [ ! -L "$RUN/gateway-failover.telemetry" ]; then
+            printf '%s\n' '--- transition telemetry (recent events, ms) ---'
+            tail -n 32 "$RUN/gateway-failover.telemetry"
+        fi
         if [ -f "$RUN/ax53-boot-timing.log" ] && [ ! -L "$RUN/ax53-boot-timing.log" ]; then
             printf '%s\n' '--- boot timing (monotonic seconds) ---'
             cat "$RUN/ax53-boot-timing.log"
@@ -1817,9 +1990,9 @@ case "${1:-}" in
         [ "$#" -eq 2 ] && [ "$2" = --confirmed-local-lab ] || die "local lab access required"
         acquire; read_conf
         case "$mode" in lab) ;; auto) auto_allowed || die "commissioning invalid";; *) die "owned policy required";; esac
-        verified_normal || die "verified normal required"
-        [ "$mode" != lab ] || rm -f "$LAB_RECEIPT"
+        [ ! -f "$SWITCH_PENDING" ] && gf_journal_normal_or_absent "$JOURNAL" || die "verified normal required"
         load_state; reconcile
+        [ "$mode" != lab ] || rm -f "$LAB_RECEIPT"
         transition takeover ;;
     manual-return)
         acquire; read_conf

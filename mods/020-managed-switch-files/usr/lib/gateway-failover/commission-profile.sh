@@ -7,7 +7,7 @@ gf_commission_paths() {
     # stock writer entrypoints — NOT to board.conf or platform.conf (so WAN IP,
     # DHCP mode, DNS, or gateway changes do not force full lab re-commissioning).
     printf '%s\n' "$data/../managed-switch/config"
-    for name in board-adapter qualified-platform board-qualification rtl-readback rtl-ownership rtl-readback.awk rtl-getter-probe rtl-full-diagnostic rtl-vlan-batch.awk rtl-snapshot.awk rtl-getter.awk rtl-log-delta.awk control-profile.sh control-contract.sh health-auth.sh core.sh layout.sh rtl8367s.sh vid1-transition.sh transition.sh vendor-guard.sh platform-l3.sh primary-probe.sh process-lock.sh transaction-profile.sh offload-policy.sh offload-boot.sh native-l3-boot.sh wan-led-bridge.sh led-shim/ledcli managed-profile.sh commission-profile.sh disarmed-boot.sh control-autostart.sh wan-dhcp.script; do
+    for name in board-adapter qualified-platform board-qualification rtl-readback rtl-ownership rtl-readback.awk rtl-getter-probe rtl-full-diagnostic rtl-vlan-batch.awk rtl-snapshot.awk rtl-getter.awk rtl-log-delta.awk control-profile.sh control-contract.sh health-auth.sh telemetry.sh core.sh layout.sh rtl8367s.sh vid1-transition.sh transition.sh vendor-guard.sh platform-l3.sh primary-probe.sh process-lock.sh transaction-profile.sh offload-policy.sh offload-boot.sh native-l3-boot.sh wan-led-bridge.sh led-shim/ledcli managed-profile.sh commission-profile.sh disarmed-boot.sh control-autostart.sh wan-dhcp.script; do
         printf '%s\n' "$lib/$name"
     done
     for name in etc/partition_config/soft-version etc/managed-switch-build \
@@ -34,16 +34,21 @@ gf_commission_paths() {
 }
 gf_commission_digest() (
     if (set -o pipefail) 2>/dev/null; then set -o pipefail; fi
-    local list digest policy native_l3_policy
+    local list digest policy native_l3_policy path
     policy=$(gf_offload_boot_read "$1/offload-boot.conf") || return 1
     native_l3_policy=$(gf_native_l3_boot_read "$1/native-l3-boot.conf") || return 1
     list=$(gf_commission_paths "$1" "$2" "$3") || return 1
+    set --
+    while IFS= read -r path; do
+        [ -f "$path" ] && [ ! -L "$path" ] && [ -s "$path" ] || return 1
+        set -- "$@" "$path"
+    done <<EOF
+$list
+EOF
+    [ "$#" -gt 0 ] || return 1
     digest=$(
         { printf '%s\n' AX53-COMMISSION-V7 "offload_boot=$policy" "native_l3_boot=$native_l3_policy" &&
-            printf '%s\n' "$list" | while IFS= read -r path; do
-                [ -f "$path" ] && [ ! -L "$path" ] && [ -s "$path" ] || exit 1
-                sha256sum "$path" || exit 1
-            done
+            sha256sum "$@"
         } | sha256sum
     ) || return 1
     digest=${digest%% *}
@@ -72,7 +77,7 @@ gf_commission_receipt_write() (
     trap 'rm -f "${tmp:-}"' EXIT
     trap 'exit 1' HUP INT TERM
     printf '%s\n' "$token" > "$tmp" &&
-        sync && mv "$tmp" "$file" && sync && {
+        if command -v gf_durable_install >/dev/null 2>&1; then gf_durable_install "$tmp" "$file"; else sync && mv "$tmp" "$file" && sync; fi && {
         tmp=""
         trap - EXIT HUP INT TERM
         [ "$(gf_commission_receipt_read "$file")" = "$token" ]

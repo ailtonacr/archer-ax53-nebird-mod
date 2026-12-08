@@ -127,14 +127,16 @@ gf_transaction_snapshot() (
         gf_txn_inputs_match "$d" "$stage" || return 1
     digest=$(gf_txn_digest "$stage") || return 1
     printf '%s\n' "$digest" > "$stage/transaction.seal" || return 1
-    sync && rm -f "$d/transaction.seal" && sync || return 1
+    gf_durable_sync "$stage/transaction.profile" "$stage/transaction.board" "$stage/transaction.managed" "$stage/transaction.seal" "$stage" || return 1
+    gf_durable_remove "$d/transaction.seal" || return 1
     for f in profile board managed; do
         mv "$stage/transaction.$f" "$d/transaction.$f" || return 1
     done
     gf_boot_id_record "$d/transaction.boot" &&
-        gf_txn_inputs_match "$d" "$d" && sync &&
-        mv "$stage/transaction.seal" "$d/transaction.seal" &&
-        sync && gf_transaction_matches "$d"
+        gf_txn_inputs_match "$d" "$d" &&
+        gf_durable_sync "$d/transaction.profile" "$d/transaction.board" "$d/transaction.managed" "$d" &&
+        gf_durable_install "$stage/transaction.seal" "$d/transaction.seal" &&
+        gf_transaction_matches "$d"
 )
 gf_transaction_step_record() (
     umask 077
@@ -151,7 +153,7 @@ gf_transaction_step_record() (
     trap 'rm -f "${tmp:-}"' EXIT
     trap 'exit 1' HUP INT TERM
     printf '%s %s\n' "$journal" "$step" > "$tmp" &&
-        sync && mv "$tmp" "$file" && sync && {
+        gf_durable_install "$tmp" "$file" && {
         tmp=""
         trap - EXIT HUP INT TERM
         [ "$(cat "$file")" = "$journal $step" ]
