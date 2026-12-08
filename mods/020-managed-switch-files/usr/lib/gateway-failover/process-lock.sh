@@ -376,7 +376,21 @@ gf_boot_mark() {
 }
 
 # Ephemeral lock-bound handoff (volatile RAM only, unlinked immediately on consume).
-# Never valid across lock owners, boot IDs, profile hashes, journals, or >3000ms.
+# Stores the original observation timestamp and original profile digest immutably;
+# only explicit journal-state promotion is permitted without extending TTL/digest.
+gf_txn_ctx_transition_valid() {
+    case "${1:-}:${2:-}:${3:-}" in
+        stable:NORMAL:stable:NORMAL:primary|\
+        stable:NORMAL:pending:takeover:primary|\
+        stable:FAILOVER:stable:FAILOVER:fallback|\
+        stable:FAILOVER:pending:return:fallback|\
+        pending:takeover:pending:takeover:fallback|\
+        pending:takeover:pending:return:fallback)
+            return 0;;
+        *) return 1;;
+    esac
+}
+
 gf_txn_ctx_digest() {
     local d="$1" sum f
     for f in "$d/gateway-failover/board.conf" "$d/gateway-failover/platform.conf" "$d/managed-switch/config"; do
@@ -392,6 +406,8 @@ gf_txn_ctx_digest() {
 gf_txn_ctx_write() {
     local file="$1" lock="$2" data="$3" journal="$4" state="$5"
     local dir owner_pid owner_start extra boot digest ts tmp
+    local observed_ts="${6:-}" observed_digest="${7:-}"
+    gf_txn_ctx_transition_valid "$journal" "$journal" "$state" || return 1
     dir=${file%/*}
     [ -n "$dir" ] && [ -d "$dir" ] && [ ! -L "$dir" ] || return 1
     [ ! -L "$file" ] || return 1
@@ -400,10 +416,14 @@ gf_txn_ctx_write() {
     [ -z "$extra" ] || return 1
     boot=$(gf_boot_id_current) || return 1
     digest=$(gf_txn_ctx_digest "$data") || return 1
-    ts=$(gf_poll_now) || return 1
+    # Require the original observation start and profile digest; no API
+    # exists to mint a new timestamp for already observed hardware.
+    [ "$#" -eq 7 ] && [ -n "$observed_ts" ] &&
+        [ "$observed_digest" = "$digest" ] && gf_poll_fresh "$observed_ts" 3000 || return 1
+    ts=$observed_ts
     tmp=$(mktemp "$file.tmp.XXXXXX" 2>/dev/null) || return 1
     if chmod 0600 "$tmp" 2>/dev/null &&
-        printf '%s %s %s %s %s %s %s\n' "$owner_pid" "$owner_start" "$boot" "$digest" "$journal" "$state" "$ts" > "$tmp" 2>/dev/null &&
+        printf '%s %s %s %s %s %s %s %s\n' "$owner_pid" "$owner_start" "$boot" "$digest" "$journal" "$journal" "$state" "$ts" > "$tmp" 2>/dev/null &&
         mv "$tmp" "$file" 2>/dev/null; then
         return 0
     fi
@@ -411,13 +431,47 @@ gf_txn_ctx_write() {
     return 1
 }
 
+gf_txn_ctx_promote_journal() {
+    local file="$1" lock="$2" data="$3" from_journal="$4" to_journal="$5" expected_asic="$6" max_age_ms="${7:-3000}"
+    local dir opid ostart cboot cdigest cobs_j cexp_j casic cts extra live_owner live_boot live_digest live_journal tmp
+    dir=${file%/*}
+    [ -n "$dir" ] && [ -d "$dir" ] && [ ! -L "$dir" ] || { rm -f "$file" 2>/dev/null || :; return 1; }
+    [ -f "$file" ] && [ ! -L "$file" ] || { rm -f "$file" 2>/dev/null || :; return 1; }
+    IFS=' ' read -r opid ostart cboot cdigest cobs_j cexp_j casic cts extra < "$file" 2>/dev/null || { rm -f "$file" 2>/dev/null || :; return 1; }
+    if [ -n "${extra:-}" ] || [ -z "$opid" ] || [ -z "$ostart" ] || [ -z "$cboot" ] || [ -z "$cdigest" ] ||
+        [ "$cobs_j" != "$from_journal" ] || [ "$cexp_j" != "$from_journal" ] || [ "$casic" != "$expected_asic" ] ||
+        [ -z "$cts" ] || ! gf_txn_ctx_transition_valid "$cobs_j" "$to_journal" "$casic"; then
+        rm -f "$file" 2>/dev/null || :
+        return 1
+    fi
+    if ! gf_lock_owned_by_ancestor "$lock" ||
+        ! IFS= read -r live_owner < "$lock/owner" 2>/dev/null || [ "$live_owner" != "$opid $ostart" ] ||
+        ! live_boot=$(gf_boot_id_current) || [ "$cboot" != "$live_boot" ] ||
+        ! live_journal=$(gf_journal_read "$data/gateway-failover/journal") || [ "$live_journal" != "$to_journal" ] ||
+        ! live_digest=$(gf_txn_ctx_digest "$data") || [ "$cdigest" != "$live_digest" ] ||
+        ! gf_poll_fresh "$cts" "$max_age_ms"; then
+        rm -f "$file" 2>/dev/null || :
+        return 1
+    fi
+    tmp=$(mktemp "$file.tmp.XXXXXX" 2>/dev/null) || { rm -f "$file" 2>/dev/null || :; return 1; }
+    if chmod 0600 "$tmp" 2>/dev/null &&
+        printf '%s %s %s %s %s %s %s %s\n' "$opid" "$ostart" "$cboot" "$cdigest" "$cobs_j" "$to_journal" "$casic" "$cts" > "$tmp" 2>/dev/null &&
+        mv "$tmp" "$file" 2>/dev/null; then
+        return 0
+    fi
+    rm -f "$tmp" "$file" 2>/dev/null || :
+    return 1
+}
+
 gf_txn_ctx_consume() {
     local file="$1" lock="$2" data="$3" expected_journal="$4" expected_asic="$5" max_age_ms="${6:-3000}"
-    local opid ostart cboot cdigest cjournal casic cts extra live_owner live_boot live_digest live_journal
+    local opid ostart cboot cdigest cobs_j cexp_j casic cts extra live_owner live_boot live_digest live_journal
     [ -f "$file" ] && [ ! -L "$file" ] || { rm -f "$file" 2>/dev/null || :; return 1; }
-    IFS=' ' read -r opid ostart cboot cdigest cjournal casic cts extra < "$file" 2>/dev/null || { rm -f "$file" 2>/dev/null || :; return 1; }
+    IFS=' ' read -r opid ostart cboot cdigest cobs_j cexp_j casic cts extra < "$file" 2>/dev/null || { rm -f "$file" 2>/dev/null || :; return 1; }
     rm -f "$file" 2>/dev/null || :
-    [ -z "${extra:-}" ] && [ -n "$opid" ] && [ -n "$ostart" ] && [ -n "$cboot" ] && [ -n "$cdigest" ] && [ "$cjournal" = "$expected_journal" ] && [ "$casic" = "$expected_asic" ] && [ -n "$cts" ] || return 1
+    [ -z "${extra:-}" ] && [ -n "$opid" ] && [ -n "$ostart" ] && [ -n "$cboot" ] && [ -n "$cdigest" ] &&
+        [ "$cexp_j" = "$expected_journal" ] && [ "$casic" = "$expected_asic" ] && [ -n "$cts" ] &&
+        gf_txn_ctx_transition_valid "$cobs_j" "$cexp_j" "$casic" || return 1
     gf_lock_owned_by_ancestor "$lock" || return 1
     IFS= read -r live_owner < "$lock/owner" 2>/dev/null || return 1
     [ "$live_owner" = "$opid $ostart" ] || return 1

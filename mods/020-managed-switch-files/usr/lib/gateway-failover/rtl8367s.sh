@@ -25,13 +25,13 @@ rtl_fence() {
     local control="$1"
     gf_layout fenced "$control" >/dev/null || return 1
     rtl_pre_verify primary "$control" || return 1
-    # Every intermediate step monotonically isolates OpenWrt while AX53 L3 is off
-    # and LAN1 accepts tagged control traffic only, so grouping under one full
-    # post-batch readback removes two intermediate ASIC scans without split-brain.
+    # Group ONLY W1+W2 (all 4 subsets are recognized isolated layouts: primary,
+    # wan-fenced, wan-test-pvid, lan-fenced), verify lan-fenced live, then write PVID.
     _rtl_emit_batch \
         vlan "set 4094 1 1" \
-        vlan "set 2 65564 28" \
-        port "pvid set 1 $control 0" || return 1
+        vlan "set 2 65564 28" || return 1
+    rtl_verify lan-fenced "$control" || return 1
+    rtl_write port pvid set 1 "$control" 0 || return 1
     rtl_verify fenced "$control"
 }
 rtl_enable_local_wan() {
@@ -66,11 +66,11 @@ rtl_reconnect() {
     local control="$1"
     gf_layout primary "$control" >/dev/null || return 1
     rtl_pre_verify wan-test "$control" || return 1
-    # Local services must already be off; CPU stays excluded from WAN and LAN1
-    # stays excluded from VID 2 until the final write completes.
-    _rtl_emit_batch \
-        port "pvid set 1 2 0" \
-        vlan "set 2 65566 28" || return 1
+    # Local services must already be off; verify PVID1=2 on hardware BEFORE
+    # reconnecting LAN VID2 so silent PVID write failure cannot cause split-brain.
+    rtl_write port pvid set 1 2 0 || return 1
+    rtl_verify wan-test-pvid "$control" || return 1
+    rtl_write vlan set 2 65566 28 || return 1
     rtl_verify primary "$control"
 }
 
@@ -85,38 +85,28 @@ rtl_normalize_fence() {
         case "$state" in
             fenced) return 0;;
             wan-test-pvid)
-                _rtl_emit_batch \
-                    vlan "set 4094 1 1" \
-                    port "pvid set 1 $control 0" || return 1
-                rtl_verify fenced "$control";;
+                rtl_write vlan set 4094 1 1 && rtl_verify lan-fenced "$control" &&
+                    rtl_write port pvid set 1 "$control" 0 && rtl_verify fenced "$control";;
             wan-fenced)
-                _rtl_emit_batch \
-                    vlan "set 2 65564 28" \
-                    port "pvid set 1 $control 0" || return 1
-                rtl_verify fenced "$control";;
+                rtl_write vlan set 2 65564 28 && rtl_verify lan-fenced "$control" &&
+                    rtl_write port pvid set 1 "$control" 0 && rtl_verify fenced "$control";;
             lan-fenced)
-                rtl_write port pvid set 1 "$control" 0 || return 1
-                rtl_verify fenced "$control";;
+                rtl_write port pvid set 1 "$control" 0 && rtl_verify fenced "$control";;
             *) return 1;;
         esac
         return $?
     fi
     if rtl_verify fenced "$control"; then return 0; fi
     if rtl_verify wan-test-pvid "$control"; then
-        _rtl_emit_batch \
-            vlan "set 4094 1 1" \
-            port "pvid set 1 $control 0" || return 1
-        rtl_verify fenced "$control"
+        rtl_write vlan set 4094 1 1 && rtl_verify lan-fenced "$control" &&
+            rtl_write port pvid set 1 "$control" 0 && rtl_verify fenced "$control"
         return $?
     fi
     if rtl_verify wan-fenced "$control"; then
-        _rtl_emit_batch \
-            vlan "set 2 65564 28" \
-            port "pvid set 1 $control 0" || return 1
-        rtl_verify fenced "$control"
+        rtl_write vlan set 2 65564 28 && rtl_verify lan-fenced "$control" &&
+            rtl_write port pvid set 1 "$control" 0 && rtl_verify fenced "$control"
         return $?
     fi
     rtl_verify lan-fenced "$control" || return 1
-    rtl_write port pvid set 1 "$control" 0 || return 1
-    rtl_verify fenced "$control"
+    rtl_write port pvid set 1 "$control" 0 && rtl_verify fenced "$control"
 }

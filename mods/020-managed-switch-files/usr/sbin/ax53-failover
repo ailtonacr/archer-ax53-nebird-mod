@@ -130,7 +130,8 @@ acquire() {
         done
     if [ -n "$admin_wait" ]; then rm -f "$admin_wait"; admin_wait=""; fi
     _GF_AUTO_ALLOWED_OWNER=""
-    _GF_VERIFIED_PHYSICAL=""
+    _GF_VERIFIED_JOURNAL=""
+    _GF_VERIFIED_STATE=""
     _GF_WORKER_T0="${t1:-${t0:-}}"
     rm -f "$RUN/gateway-failover.txn-ctx" 2>/dev/null || :
     trap 'rm -f "$RUN/gateway-failover.txn-ctx" 2>/dev/null || :; gf_lock_release "$LOCK" || :' EXIT
@@ -366,17 +367,15 @@ transition() {
     # Durable intent precedes any hardware mutation. Interrupted transitions
     # require explicit reconciliation; boot must never blindly retry.
     gf_journal_write "$JOURNAL" "pending:$direction" || die "cannot persist journal"
-    if [ "$self_pf" -eq 1 ] && [ -n "${_GF_VERIFIED_PHYSICAL:-}" ]; then
-        local _expected_state=""
-        case "$direction:$_GF_VERIFIED_PHYSICAL" in
-            takeover:NORMAL) _expected_state=primary;;
-            return:FAILOVER) _expected_state=fallback;;
-        esac
-        if [ -n "$_expected_state" ]; then
-            gf_txn_ctx_write "$RUN/gateway-failover.txn-ctx" "$LOCK" "$DATA" "pending:$direction" "$_expected_state" >/dev/null 2>&1 || :
-        fi
-        _GF_VERIFIED_PHYSICAL=""
+    if [ "$self_pf" -eq 1 ] && [ -n "${_GF_VERIFIED_JOURNAL:-}" ] && [ -n "${_GF_VERIFIED_STATE:-}" ]; then
+        gf_txn_ctx_promote_journal "$RUN/gateway-failover.txn-ctx" "$LOCK" "$DATA" \
+            "$_GF_VERIFIED_JOURNAL" "pending:$direction" "$_GF_VERIFIED_STATE" 3000 >/dev/null 2>&1 ||
+            rm -f "$RUN/gateway-failover.txn-ctx" 2>/dev/null || :
+    else
+        rm -f "$RUN/gateway-failover.txn-ctx" 2>/dev/null || :
     fi
+    _GF_VERIFIED_JOURNAL=""
+    _GF_VERIFIED_STATE=""
     t0=$(monotonic_now)
     if command -v gf_mono_now_safe >/dev/null 2>&1; then
         t_prep=$(gf_mono_now_safe)
@@ -492,6 +491,11 @@ cold_boot_dns_only_active() {
         bounded_adapter 25 verify-takeover-dns-only >/dev/null 2>&1
 }
 reconcile() {
+    local _ctx_observed_ts="" _ctx_observed_digest=""
+    if adapter_self_preflights && { [ "$mode" = auto ] || [ "$mode" = lab ]; }; then
+        _ctx_observed_ts=$(gf_poll_now 2>/dev/null) || _ctx_observed_ts=""
+        _ctx_observed_digest=$(gf_txn_ctx_digest "$DATA" 2>/dev/null) || _ctx_observed_digest=""
+    fi
     [ "$phase" != ERROR ] || die "manual reconciliation required"
     journal=$(gf_journal_read "$JOURNAL") || block "invalid durable journal"
     case "$journal" in
@@ -518,12 +522,18 @@ reconcile() {
         # Verify layout, NOT reachability of the failed gateway. Adapter
         # verification must be defined to succeed for a fenced/down primary.
         [ -z "$verify" ] || bounded_adapter 25 "$verify" || block "physical layout not reconciled"
-        _GF_VERIFIED_PHYSICAL=$physical
         if adapter_self_preflights; then
             local _ctx_state=""
             case "$physical" in NORMAL) _ctx_state=primary;; FAILOVER) _ctx_state=fallback;; esac
-            if [ -n "$_ctx_state" ]; then
-                gf_txn_ctx_write "$RUN/gateway-failover.txn-ctx" "$LOCK" "$DATA" "$journal" "$_ctx_state" >/dev/null 2>&1 || :
+            if [ -n "$_ctx_state" ] &&
+                gf_txn_ctx_write "$RUN/gateway-failover.txn-ctx" "$LOCK" "$DATA" "$journal" "$_ctx_state" \
+                    "$_ctx_observed_ts" "$_ctx_observed_digest" >/dev/null 2>&1; then
+                _GF_VERIFIED_JOURNAL=$journal
+                _GF_VERIFIED_STATE=$_ctx_state
+            else
+                rm -f "$RUN/gateway-failover.txn-ctx" 2>/dev/null || :
+                _GF_VERIFIED_JOURNAL=""
+                _GF_VERIFIED_STATE=""
             fi
         fi
     elif [ "$physical" = FAILOVER ]; then
@@ -624,12 +634,14 @@ tick() {
         return 0
     fi
     probe=$(probe_primary)
+    _GF_VERIFIED_JOURNAL=""; _GF_VERIFIED_STATE=""
     now=$(monotonic_now)
     # Do not count a long scheduling/probe gap or a reset of the boot clock
     # as continuous healthy/unhealthy time.
     if [ "$count" -gt 0 ] && { [ "$now" -lt "$last" ] || [ $((now-last)) -gt $((interval*3)) ]; }; then
         reset_samples
         probe=$(probe_primary)
+        _GF_VERIFIED_JOURNAL=""; _GF_VERIFIED_STATE=""
         now=$(monotonic_now)
     fi
     previous_count=$count
@@ -2203,6 +2215,7 @@ case "${1:-}" in
             load_state; reconcile
             gf_journal_is "$JOURNAL" stable:FAILOVER || cold_boot_dns_only_active || die "fallback not verified"
             [ "$(probe_primary)" = ready ] || die "primary not ready for isolated WAN trial"
+            _GF_VERIFIED_JOURNAL=""; _GF_VERIFIED_STATE=""
             transition return
             exit $?
         fi
@@ -2213,9 +2226,11 @@ case "${1:-}" in
         now=$(monotonic_now)
         [ "$now" -ge "$last" ] && [ $((now-last)) -le $((interval*3)) ] && [ $((now-since)) -ge $((interval*recovery_samples)) ] || die "recovery samples stale or insufficient"
         if [ "$(probe_primary)" != ready ]; then
+            _GF_VERIFIED_JOURNAL=""; _GF_VERIFIED_STATE=""
             phase=FAILOVER; reset_samples; save_state
             die "primary no longer ready for isolated WAN trial"
         fi
+        _GF_VERIFIED_JOURNAL=""; _GF_VERIFIED_STATE=""
         transition return ;;
     run|run-auto)
         wanted=observe; tick_cmd=tick-observe

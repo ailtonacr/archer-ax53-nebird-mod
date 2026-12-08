@@ -477,21 +477,24 @@ gf_ip() { return 0; }
 PATCH2
 
     # 4a. Lock-bound handoff negative security checks
+    test_ctx_observe() {
+        gf_txn_ctx_write "$@" "$(gf_poll_now)" "$(gf_txn_ctx_digest "$GF_DATA_ROOT")"
+    }
     gf_lock_acquire "$GF_RUN_ROOT/ax53-network.lock" "$GF_RUN_ROOT/maint"
     ctx="$GF_RUN_ROOT/test.txn-ctx"
-    gf_txn_ctx_write "$ctx" "$GF_RUN_ROOT/ax53-network.lock" "$GF_DATA_ROOT" stable:NORMAL primary
+    test_ctx_observe "$ctx" "$GF_RUN_ROOT/ax53-network.lock" "$GF_DATA_ROOT" stable:NORMAL primary
     gf_txn_ctx_consume "$ctx" "$GF_RUN_ROOT/ax53-network.lock" "$GF_DATA_ROOT" stable:NORMAL primary 3000 || fail "valid handoff rejected"
     [ ! -e "$ctx" ] || fail "consumed handoff not unlinked"
     reject gf_txn_ctx_consume "$ctx" "$GF_RUN_ROOT/ax53-network.lock" "$GF_DATA_ROOT" stable:NORMAL primary 3000
 
     # Replay / stale / mismatch rejections
-    gf_txn_ctx_write "$ctx" "$GF_RUN_ROOT/ax53-network.lock" "$GF_DATA_ROOT" stable:NORMAL primary
+    test_ctx_observe "$ctx" "$GF_RUN_ROOT/ax53-network.lock" "$GF_DATA_ROOT" stable:NORMAL primary
     reject gf_txn_ctx_consume "$ctx" "$GF_RUN_ROOT/ax53-network.lock" "$GF_DATA_ROOT" stable:NORMAL fallback 3000
-    gf_txn_ctx_write "$ctx" "$GF_RUN_ROOT/ax53-network.lock" "$GF_DATA_ROOT" stable:NORMAL primary
+    test_ctx_observe "$ctx" "$GF_RUN_ROOT/ax53-network.lock" "$GF_DATA_ROOT" stable:NORMAL primary
     printf '55.00 10.00\n' > "$GF_CLOCK_FILE"
     reject gf_txn_ctx_consume "$ctx" "$GF_RUN_ROOT/ax53-network.lock" "$GF_DATA_ROOT" stable:NORMAL primary 3000
     printf '50.00 10.00\n' > "$GF_CLOCK_FILE"
-    gf_txn_ctx_write "$ctx" "$GF_RUN_ROOT/ax53-network.lock" "$GF_DATA_ROOT" stable:NORMAL primary
+    test_ctx_observe "$ctx" "$GF_RUN_ROOT/ax53-network.lock" "$GF_DATA_ROOT" stable:NORMAL primary
     printf '#comment\n' >> "$GF_DATA_ROOT/gateway-failover/platform.conf"
     reject gf_txn_ctx_consume "$ctx" "$GF_RUN_ROOT/ax53-network.lock" "$GF_DATA_ROOT" stable:NORMAL primary 3000
     sed -i '/^#comment$/d' "$GF_DATA_ROOT/gateway-failover/platform.conf"
@@ -499,24 +502,70 @@ PATCH2
     reject gf_txn_ctx_consume "$ctx" "$GF_RUN_ROOT/ax53-network.lock" "$GF_DATA_ROOT" stable:NORMAL primary 3000
     rm -f "$ctx"
     # Journal mismatch, lock-owner mismatch, clock rollback, corrupt timestamp & missing clock
-    gf_txn_ctx_write "$ctx" "$GF_RUN_ROOT/ax53-network.lock" "$GF_DATA_ROOT" stable:NORMAL primary
+    test_ctx_observe "$ctx" "$GF_RUN_ROOT/ax53-network.lock" "$GF_DATA_ROOT" stable:NORMAL primary
     reject gf_txn_ctx_consume "$ctx" "$GF_RUN_ROOT/ax53-network.lock" "$GF_DATA_ROOT" pending:takeover primary 3000
-    gf_txn_ctx_write "$ctx" "$GF_RUN_ROOT/ax53-network.lock" "$GF_DATA_ROOT" stable:NORMAL primary
+    test_ctx_observe "$ctx" "$GF_RUN_ROOT/ax53-network.lock" "$GF_DATA_ROOT" stable:NORMAL primary
     printf '99999 1\n' > "$GF_RUN_ROOT/ax53-network.lock/owner"
     reject gf_txn_ctx_consume "$ctx" "$GF_RUN_ROOT/ax53-network.lock" "$GF_DATA_ROOT" stable:NORMAL primary 3000
     gf_identity "$$" > "$GF_RUN_ROOT/ax53-network.lock/owner"
-    gf_txn_ctx_write "$ctx" "$GF_RUN_ROOT/ax53-network.lock" "$GF_DATA_ROOT" stable:NORMAL primary
+    test_ctx_observe "$ctx" "$GF_RUN_ROOT/ax53-network.lock" "$GF_DATA_ROOT" stable:NORMAL primary
     sed -i 's/ 50\.00$/ bad.clock/' "$ctx"
     reject gf_txn_ctx_consume "$ctx" "$GF_RUN_ROOT/ax53-network.lock" "$GF_DATA_ROOT" stable:NORMAL primary 3000
-    gf_txn_ctx_write "$ctx" "$GF_RUN_ROOT/ax53-network.lock" "$GF_DATA_ROOT" stable:NORMAL primary
+    test_ctx_observe "$ctx" "$GF_RUN_ROOT/ax53-network.lock" "$GF_DATA_ROOT" stable:NORMAL primary
     printf '49.00 10.00\n' > "$GF_CLOCK_FILE"
     reject gf_txn_ctx_consume "$ctx" "$GF_RUN_ROOT/ax53-network.lock" "$GF_DATA_ROOT" stable:NORMAL primary 3000
     printf '50.00 10.00\n' > "$GF_CLOCK_FILE"
-    gf_txn_ctx_write "$ctx" "$GF_RUN_ROOT/ax53-network.lock" "$GF_DATA_ROOT" stable:NORMAL primary
+    test_ctx_observe "$ctx" "$GF_RUN_ROOT/ax53-network.lock" "$GF_DATA_ROOT" stable:NORMAL primary
+    # Journal promotion preserves original ts + digest and forbids invalid upgrades or renewal
+    test_ctx_observe "$ctx" "$GF_RUN_ROOT/ax53-network.lock" "$GF_DATA_ROOT" stable:NORMAL primary
+    orig_line=$(cat "$ctx")
+    orig_ts=${orig_line##* }
+    printf '51.50 10.00\n' > "$GF_CLOCK_FILE"
+    printf 'pending:takeover\n' > "$GF_DATA_ROOT/gateway-failover/journal"
+    gf_txn_ctx_promote_journal "$ctx" "$GF_RUN_ROOT/ax53-network.lock" "$GF_DATA_ROOT" stable:NORMAL pending:takeover primary 3000 || fail "valid promotion rejected"
+    prom_line=$(cat "$ctx")
+    [ "${prom_line##* }" = "$orig_ts" ] || fail "promotion artificially renewed original timestamp!"
+    reject gf_txn_ctx_promote_journal "$ctx" "$GF_RUN_ROOT/ax53-network.lock" "$GF_DATA_ROOT" stable:NORMAL pending:takeover primary 3000
+    test_ctx_observe "$ctx" "$GF_RUN_ROOT/ax53-network.lock" "$GF_DATA_ROOT" pending:takeover fallback
+    printf 'pending:return\n' > "$GF_DATA_ROOT/gateway-failover/journal"
+    printf 'stable:NORMAL\n' > "$GF_DATA_ROOT/gateway-failover/journal"
+    rm -f "$ctx"
+    printf '50.00 10.00\n' > "$GF_CLOCK_FILE"
+    # Invalid transition contract (stable:NORMAL -> pending:return) must fail & unlink!
+    test_ctx_observe "$ctx" "$GF_RUN_ROOT/ax53-network.lock" "$GF_DATA_ROOT" stable:NORMAL primary
+    printf 'pending:return\n' > "$GF_DATA_ROOT/gateway-failover/journal"
+    reject gf_txn_ctx_promote_journal "$ctx" "$GF_RUN_ROOT/ax53-network.lock" "$GF_DATA_ROOT" stable:NORMAL pending:return primary 3000
+    [ ! -e "$ctx" ] || fail "rejected promotion left txn-ctx on disk"
+    # Promotion must NEVER re-create an absent/consumed txn-ctx or pass after >3000ms from original ts!
+    reject gf_txn_ctx_promote_journal "$ctx" "$GF_RUN_ROOT/ax53-network.lock" "$GF_DATA_ROOT" stable:NORMAL pending:takeover primary 3000
+    [ ! -e "$ctx" ] || fail "promote re-created absent txn-ctx"
+    printf 'stable:NORMAL\n' > "$GF_DATA_ROOT/gateway-failover/journal"
+    test_ctx_observe "$ctx" "$GF_RUN_ROOT/ax53-network.lock" "$GF_DATA_ROOT" stable:NORMAL primary
+    printf 'pending:takeover\n' > "$GF_DATA_ROOT/gateway-failover/journal"
+    printf '53.50 10.00\n' > "$GF_CLOCK_FILE"
+    reject gf_txn_ctx_promote_journal "$ctx" "$GF_RUN_ROOT/ax53-network.lock" "$GF_DATA_ROOT" stable:NORMAL pending:takeover primary 3000
+    [ ! -e "$ctx" ] || fail "expired promote left txn-ctx"
+    printf 'stable:NORMAL\n' > "$GF_DATA_ROOT/gateway-failover/journal"
+    printf '50.00 10.00\n' > "$GF_CLOCK_FILE"
+
     GF_CLOCK_FILE="$tmp/nonexistent.clock" reject gf_txn_ctx_consume "$ctx" "$GF_RUN_ROOT/ax53-network.lock" "$GF_DATA_ROOT" stable:NORMAL primary 3000
     gf_lock_release "$GF_RUN_ROOT/ax53-network.lock"
 
-    # 4b. End-to-end manual-takeover: MUST be <= 5 ASIC readbacks (down from 8),
+    # A slow verification must not mint a fresh observation at publication.
+    gf_lock_acquire "$GF_RUN_ROOT/ax53-network.lock" "$GF_RUN_ROOT/maint"
+    obs_digest=$(gf_txn_ctx_digest "$GF_DATA_ROOT")
+    printf '54.00 10.00\n' > "$GF_CLOCK_FILE"
+    reject gf_txn_ctx_write "$ctx" "$GF_RUN_ROOT/ax53-network.lock" "$GF_DATA_ROOT" stable:NORMAL primary 50.00 "$obs_digest"
+    [ ! -e "$ctx" ] || fail "stale observation published"
+    printf '50.50 10.00\n' > "$GF_CLOCK_FILE"
+    reject gf_txn_ctx_write "$ctx" "$GF_RUN_ROOT/ax53-network.lock" "$GF_DATA_ROOT" stable:NORMAL primary 50.00 invalid
+    gf_txn_ctx_write "$ctx" "$GF_RUN_ROOT/ax53-network.lock" "$GF_DATA_ROOT" stable:NORMAL primary 50.00 "$obs_digest"
+    [ "$(awk '{print $NF}' "$ctx")" = 50.00 ] || fail "publication changed observation timestamp"
+    rm -f "$ctx"
+    printf '50.00 10.00\n' > "$GF_CLOCK_FILE"
+    gf_lock_release "$GF_RUN_ROOT/ax53-network.lock"
+
+    # 4b. End-to-end manual-takeover: subset-closed setter security keeps 6 ASIC readbacks (down from 8),
     #     run prepare-firewall in prep, pre-stage dnsmasq (staged=1), no flash txn.step cutover!
     echo 0 > "$GF_DATA_ROOT/readback.count"
     : > "$GF_DATA_ROOT/readback.trace"
@@ -524,7 +573,7 @@ PATCH2
     : > "$GF_DATA_ROOT/dm.tests"
     PATH="$tmp/e2e-bin:$PATH" sh "$CLI" manual-takeover --confirmed-local-lab >/dev/null
     tk_reads=$(cat "$GF_DATA_ROOT/readback.count")
-    [ "$tk_reads" -eq 5 ] || fail "manual-takeover expected 5 ASIC reads, got $tk_reads"
+    [ "$tk_reads" -eq 6 ] || fail "manual-takeover expected 6 ASIC reads, got $tk_reads"
     [ "$(cat "$GF_DATA_ROOT/gateway-failover/journal")" = stable:FAILOVER ] || fail "takeover journal != stable:FAILOVER"
     [ "$(cat "$GF_DATA_ROOT/gateway-failover/transaction.step")" = "pending:takeover snapshot-profile" ] || fail "cutover steps wrote unnecessarily to UBIFS transaction.step"
     grep -q 'step=prepare-firewall ' "$GF_TELEMETRY_LOG" &&
@@ -532,14 +581,15 @@ PATCH2
     grep -q 'step=dnsmasq-start-full .*staged=1' "$GF_TELEMETRY_LOG" || fail "pre-staged dnsmasq not reused"
     [ "$(wc -l < "$GF_DATA_ROOT/dm.tests")" -eq 1 ] || fail "dnsmasq --test ran more than once"
 
-    # 4c. End-to-end manual-return: MUST be <= 5 ASIC readbacks (down from 10),
+    # 4c. End-to-end manual-return: probe_primary consumes txn-ctx so transition() does NOT renew
+    #     and rtl_reconnect keeps intermediate wan-test-pvid verify -> 7 ASIC readbacks (down from 10),
     #     includes pre_txn_ms in summary, leaves no stale txn-ctx!
     echo 0 > "$GF_DATA_ROOT/readback.count"
     : > "$GF_DATA_ROOT/readback.trace"
     : > "$GF_TELEMETRY_LOG"
     PATH="$tmp/e2e-bin:$PATH" sh "$CLI" manual-return --confirmed-local-lab >/dev/null
     ret_reads=$(cat "$GF_DATA_ROOT/readback.count")
-    [ "$ret_reads" -eq 5 ] || fail "manual-return expected 5 ASIC reads, got $ret_reads"
+    [ "$ret_reads" -eq 7 ] || fail "manual-return expected 7 ASIC reads, got $ret_reads"
     [ "$(cat "$GF_DATA_ROOT/gateway-failover/journal")" = stable:NORMAL ] || fail "return journal != stable:NORMAL"
     [ ! -e "$GF_RUN_ROOT/gateway-failover.txn-ctx" ] || fail "stale txn-ctx lingered after CLI exit"
     grep -q 'op=return.*pre_txn_ms=' "$GF_TELEMETRY_LOG" || fail "missing pre_txn_ms in return telemetry"
@@ -586,6 +636,353 @@ PATCH2
     grep -q 'step=client-total:status .*worker_ms=1300' "$GF_TELEMETRY_LOG" || fail "missing client-total/worker_ms split"
 
     echo "OK: End-to-end Build16 takeover=$tk_reads reads (was 8), failback=$ret_reads reads (was 10), partial-write recovery & queue split"
+
+    # 4f. Point 1 end-to-end tests: >3000ms delay between reconcile() & transition(),
+    #     profile drift before transition(), and prior context consumption MUST force live classify!
+    # Create thin wrapper over ax53-failover functions so we test exact reconcile -> delay/drift -> transition flow.
+    e2e_p1="$tmp/e2e-p1.sh"
+    cat > "$e2e_p1" <<EOP1
+. "$GF_LIB_ROOT/telemetry.sh"
+. "$GF_LIB_ROOT/process-lock.sh"
+. "$GF_LIB_ROOT/platform-l3.sh"
+. "$GF_LIB_ROOT/control-profile.sh"
+. "$GF_LIB_ROOT/transaction-profile.sh"
+RUN="$GF_RUN_ROOT" DATA="$GF_DATA_ROOT" LIB="$GF_LIB_ROOT" CONF="$GF_DATA_ROOT/gateway-failover/config"
+STATE="$GF_RUN_ROOT/gateway-failover.state" JOURNAL="$GF_DATA_ROOT/gateway-failover/journal"
+CLOCK="$GF_CLOCK_FILE" LOCK="$GF_RUN_ROOT/ax53-network.lock" MAINTENANCE="$GF_RUN_ROOT/maint"
+ADAPTER="$GF_LIB_ROOT/board-adapter" LAB_RECEIPT="$GF_DATA_ROOT/gateway-failover/lab-return.digest"
+RECEIPT="$GF_DATA_ROOT/gateway-failover/commissioned.digest" SWITCH_PENDING="$GF_DATA_ROOT/managed-switch/transition.pending"
+die() { echo "\$*" >&2; exit 1; }
+say() { :; }
+read_conf() { mode=lab interval=5 fail_samples=6 recovery_samples=24 auto_return=0; }
+load_state() { phase=NORMAL count=0 probe=unknown action=none last=0 since=0; }
+save_state() { :; }
+reset_samples() { count=0; since=0; }
+monotonic_now() { echo 50; }
+read_conf
+load_state
+block() { die "\$*"; }
+adapter_self_preflights() { return 0; }
+bounded_adapter() { shift; GF_LIB_ROOT="$GF_LIB_ROOT" "\$ADAPTER" "\$@"; }
+commission_token() { printf '%064d\n' 0; }
+reconcile() {
+$(awk '/^reconcile\(\) \{/{on=1;next} /^publish_supervised_led_sample\(\) \{/{on=0} on{print}' "$CLI")
+transition() {
+$(awk '/^transition\(\) \{/{on=1;next} /^cold_boot_dns_only_active\(\) \{/{on=0} on{print}' "$CLI")
+EOP1
+    # Case 4f.1: >3000ms delay between reconcile and transition -> expired txn-ctx unlinked -> 7 reads on takeover!
+    printf 'primary\n' > "$GF_DATA_ROOT/asic.state"
+    printf 'stable:NORMAL\n' > "$GF_DATA_ROOT/gateway-failover/journal"
+    printf '50.00 10.00\n' > "$GF_CLOCK_FILE"
+    echo 0 > "$GF_DATA_ROOT/readback.count"
+    PATH="$tmp/e2e-bin:$PATH" sh -c '
+        set -eu
+        . "'"$e2e_p1"'"
+        gf_lock_acquire "$LOCK" "$MAINTENANCE"
+        reconcile
+        [ -f "$RUN/gateway-failover.txn-ctx" ] || exit 1
+        printf "54.00 10.00\n" > "$GF_CLOCK_FILE"
+        transition takeover >/dev/null
+        gf_lock_release "$LOCK"
+    '
+    [ "$(cat "$GF_DATA_ROOT/readback.count")" -eq 7 ] || fail "4f.1 expired reconcile->transition did not re-classify (reads=$(cat "$GF_DATA_ROOT/readback.count"))"
+    [ ! -e "$GF_RUN_ROOT/gateway-failover.txn-ctx" ] || fail "4f.1 left stale txn-ctx"
+
+    # Case 4f.2: Profile mutation between reconcile and transition -> digest mismatch forces live re-classify (7 reads)!
+    rm -f "$GF_RUN_ROOT/l3."* "$GF_RUN_ROOT/ax53-fallback/dnsmasq."*
+    printf 'primary\n' > "$GF_DATA_ROOT/asic.state"
+    printf 'stable:NORMAL\n' > "$GF_DATA_ROOT/gateway-failover/journal"
+    printf '50.00 10.00\n' > "$GF_CLOCK_FILE"
+    echo 0 > "$GF_DATA_ROOT/readback.count"
+    PATH="$tmp/e2e-bin:$PATH" sh -c '
+        set -eu
+        . "'"$e2e_p1"'"
+        gf_lock_acquire "$LOCK" "$MAINTENANCE"
+        reconcile
+        [ -f "$RUN/gateway-failover.txn-ctx" ] || exit 1
+        printf "#harmless-edit\n" >> "$GF_DATA_ROOT/gateway-failover/platform.conf"
+        transition takeover >/dev/null
+        gf_lock_release "$LOCK"
+    '
+    sed -i '/^#harmless-edit$/d' "$GF_DATA_ROOT/gateway-failover/platform.conf"
+    [ "$(cat "$GF_DATA_ROOT/readback.count")" -eq 7 ] || fail "4f.2 profile drift reconcile->transition did not re-classify"
+
+    # Case 4f.3: Context already consumed prior to transition -> transition refuses to mint new one -> live re-classify (7 reads)!
+    rm -f "$GF_RUN_ROOT/l3."* "$GF_RUN_ROOT/ax53-fallback/dnsmasq."*
+    printf 'primary\n' > "$GF_DATA_ROOT/asic.state"
+    printf 'stable:NORMAL\n' > "$GF_DATA_ROOT/gateway-failover/journal"
+    printf '50.00 10.00\n' > "$GF_CLOCK_FILE"
+    echo 0 > "$GF_DATA_ROOT/readback.count"
+    PATH="$tmp/e2e-bin:$PATH" sh -c '
+        set -eu
+        . "'"$e2e_p1"'"
+        gf_lock_acquire "$LOCK" "$MAINTENANCE"
+        reconcile
+        rm -f "$RUN/gateway-failover.txn-ctx"
+        transition takeover >/dev/null
+        gf_lock_release "$LOCK"
+    '
+    [ "$(cat "$GF_DATA_ROOT/readback.count")" -eq 7 ] || fail "4f.3 consumed txn-ctx before transition was renewed instead of re-classifying"
+
+    # 4g. Point 2: Subset-closed grouped setters under silent driver no-op failures & recovery
+    (
+        . "$GF_LIB_ROOT/layout.sh"
+        . "$GF_LIB_ROOT/rtl8367s.sh"
+        NOOP_CMD=""
+        : > "$tmp/4g.log"
+        rtl_write() {
+            local s
+            printf 'w:%s\n' "$*" >> "$tmp/4g.log"
+            if [ "$*" = "$NOOP_CMD" ]; then return 0; fi
+            s=$(cat "$GF_DATA_ROOT/asic.state")
+            case "$s:$*" in
+                'primary:vlan set 4094 1 1') s=wan-fenced;;
+                'primary:vlan set 2 65564 28') s=wan-test-pvid;;
+                'wan-fenced:vlan set 2 65564 28') s=lan-fenced;;
+                'wan-test-pvid:vlan set 4094 1 1') s=lan-fenced;;
+                'lan-fenced:port pvid set 1 99 0') s=fenced;;
+                'wan-test:port pvid set 1 2 0') s=wan-test-pvid;;
+                'wan-test-pvid:vlan set 2 65566 28') s=primary;;
+                *) return 1;;
+            esac
+            printf '%s\n' "$s" > "$GF_DATA_ROOT/asic.state"
+        }
+        rtl_classify() { cat "$GF_DATA_ROOT/asic.state"; }
+        rtl_verify() { printf 'v:%s\n' "$1" >> "$tmp/4g.log"; [ "$(cat "$GF_DATA_ROOT/asic.state")" = "$1" ]; }
+
+        # Silent no-op W1 -> W2 lands in wan-test-pvid -> verify lan-fenced blocks W3 -> normalize recovers to fenced
+        printf 'primary\n' > "$GF_DATA_ROOT/asic.state"; : > "$tmp/4g.log"
+        NOOP_CMD="vlan set 4094 1 1"
+        reject rtl_fence 99
+        ! grep -q '^w:port pvid set 1 99 0$' "$tmp/4g.log" || fail "W3 executed after silent W1 no-op!"
+        [ "$(cat "$GF_DATA_ROOT/asic.state")" = wan-test-pvid ] || fail "unexpected subset state on W1 no-op"
+        NOOP_CMD=""; rtl_normalize_fence 99 || fail "normalize_fence failed from wan-test-pvid"
+        [ "$(cat "$GF_DATA_ROOT/asic.state")" = fenced ] || fail "normalize_fence did not reach fenced"
+
+        # Silent no-op W2 -> W1 lands in wan-fenced -> verify lan-fenced blocks W3 -> normalize recovers to fenced
+        printf 'primary\n' > "$GF_DATA_ROOT/asic.state"; : > "$tmp/4g.log"
+        NOOP_CMD="vlan set 2 65564 28"
+        reject rtl_fence 99
+        ! grep -q '^w:port pvid set 1 99 0$' "$tmp/4g.log" || fail "W3 executed after silent W2 no-op!"
+        [ "$(cat "$GF_DATA_ROOT/asic.state")" = wan-fenced ] || fail "unexpected subset state on W2 no-op"
+        NOOP_CMD=""; rtl_normalize_fence 99 || fail "normalize_fence failed from wan-fenced"
+        [ "$(cat "$GF_DATA_ROOT/asic.state")" = fenced ] || fail "normalize_fence did not reach fenced"
+
+        # Silent no-op R1 in rtl_reconnect -> verify wan-test-pvid blocks R2 (no LAN split-brain!)
+        printf 'wan-test\n' > "$GF_DATA_ROOT/asic.state"; : > "$tmp/4g.log"
+        NOOP_CMD="port pvid set 1 2 0"
+        reject rtl_reconnect 99
+        ! grep -q '^w:vlan set 2 65566 28$' "$tmp/4g.log" || fail "R2 reconnected LAN after silent R1 PVID failure!"
+        [ "$(cat "$GF_DATA_ROOT/asic.state")" = wan-test ] || fail "rtl_reconnect partial state corrupted"
+    )
+    echo "OK: Point 1 non-renewable txn-ctx E2E & Point 2 silent no-op subset-closed setter proof"
+
+    # 4h. Point 3: Volatile record_step() interruption & warm/cold reboot recovery across ALL states + RC=42
+    rm -f "$GF_RUN_ROOT/l3."* "$GF_RUN_ROOT/ax53-fallback/dnsmasq."*
+    sed -n '/^case "${1:-}" in$/,/^preflight || fail /d; /^platform() { dispatch_step/{p;q}; p' \
+        "$GF_LIB_ROOT/qualified-platform" > "$GF_LIB_ROOT/qp-sourceable"
+    (
+        PATH="$tmp/e2e-bin:$PATH"
+        . "$GF_LIB_ROOT/qp-sourceable"
+        gf_lock_acquire "$GF_RUN_ROOT/ax53-network.lock" "$GF_RUN_ROOT/maint"
+        # Only physical Linux VLAN inventory is mocked; run the actual reset gate.
+        control_linux_absent() { return 0; }
+        ax53_vendor_quiescent() { return 0; }
+        # Snapshot baseline seal in boot B0 (simulate interrupted live takeover after snapshot-profile)
+        printf 'primary\n' > "$GF_DATA_ROOT/asic.state"
+        printf 'pending:takeover\n' > "$GF_DATA_ROOT/gateway-failover/journal"
+        rm -f "$GF_DATA_ROOT/gateway-failover/vid1.pending"
+        preflight >/dev/null
+        snapshot_profile
+        # Warm reboot from every non-reset ASIC state into B1, then simulate 2nd reboot B2 checking gf_fallback_pending_state_valid!
+        : > "$GF_RUN_ROOT/gateway-failover.arm.pending"
+        gf_identity "$$" > "$GF_RUN_ROOT/gateway-failover.arm.pending"
+        boot_old=$(gf_boot_id_current)
+        vid1_maintenance() {
+            local bdig cur_b
+            bdig=$(gf_vid1_profile_digest "$DATA")
+            cur_b=$(gf_boot_id_current)
+            printf '%s install primary %s %s\n' "$GF_CONTROL_VID" "$bdig" "$cur_b" > "$DATA/vid1.owner"
+            return 0
+        }
+        # Simulate new boot B1 != transaction.boot B0 via fake boot_id override
+        b1_id="11111111-1111-4111-8111-111111111111"
+        b2_id="22222222-2222-4222-8222-222222222222"
+        printf '%s\n' "$b1_id" > "$tmp/fake_boot_id"
+        gf_boot_id_current() { cat "$tmp/fake_boot_id"; }
+        for warm_state in primary wan-fenced lan-fenced fenced fallback wan-test wan-test-pvid; do
+            # Each iteration represents a new controller process after reboot.
+            rtl_invalidate_asic
+            printf '%s\n' "$warm_state" > "$GF_DATA_ROOT/asic.state"
+            printf 'pending:takeover\n' > "$GF_DATA_ROOT/gateway-failover/journal"
+            printf '%s\n' "$boot_old" > "$GF_DATA_ROOT/gateway-failover/transaction.boot"
+            printf '%s install primary %s %s\n' "$GF_CONTROL_VID" "$(gf_vid1_profile_digest "$DATA")" "$boot_old" > "$DATA/vid1.owner"
+            "$LIB/rtl-ownership" >/dev/null 2>&1 || :
+            cat > "$GF_LIB_ROOT/rtl-ownership" <<ROWNER
+#!/bin/sh
+if [ "\${1:-}" = audit-reset-state ]; then cat "$GF_DATA_ROOT/asic.state"; exit 0; fi
+exit 0
+ROWNER
+            chmod +x "$GF_LIB_ROOT/rtl-ownership"
+            printf '%s\n' "$b1_id" > "$tmp/fake_boot_id"
+            fallback_reset_rebuild l2-only || fail "4h warm reboot rebuild failed from $warm_state"
+            [ "$(cat "$GF_DATA_ROOT/asic.state")" = fallback ] || fail "4h did not reach fallback from $warm_state"
+            # Simulate immediate 2nd reboot B2 before boot-fallback-l3 updates transaction.boot:
+            printf '%s\n' "$b2_id" > "$tmp/fake_boot_id"
+            gf_fallback_pending_state_valid "$DATA" "$b2_id" post-phy || fail "4h 2nd-reboot validation failed after warm reboot from $warm_state (step=$(cat "$DATA/transaction.step"))"
+        done
+        # Also verify RC=42 WAN trial compensation (dns-only -> pending:takeover rebuild-fallback-l3-dns-only) survives next reboot!
+        printf 'pending:return\n' > "$DATA/journal"
+        printf '%s\n' "$boot_old" > "$DATA/transaction.boot"
+        printf '%s install primary %s %s\n' "$GF_CONTROL_VID" "$(gf_vid1_profile_digest "$DATA")" "$boot_old" > "$DATA/vid1.owner"
+        printf '%s\n' "$b1_id" > "$tmp/fake_boot_id"
+        gf_journal_write "$DATA/journal" pending:takeover
+        gf_transaction_step_record "$DATA" rebuild-fallback-l3-dns-only
+        gf_fallback_pending_state_valid "$DATA" "$b1_id" post-phy || fail "4h RC=42 dns-only compensation failed post-reboot validation"
+        rm -f "$GF_RUN_ROOT/gateway-failover.arm.pending"
+        gf_lock_release "$GF_RUN_ROOT/ax53-network.lock"
+    )
+    echo "OK: Point 3 volatile cutover step, RC=42 & warm-reboot recovery across all 7 non-reset states verified"
+)
+
+###############################################################################
+# 6. Point 4: Build15 (AX53-COMMISSION-V7) -> Build16 (AX53-COMMISSION-V8) upgrade compatibility
+###############################################################################
+(
+    u6="$tmp/upg"
+    if [ ! -f "$ROOT/rootfs/sbin/portspeed" ]; then
+        echo "NOTE: rootfs not mounted at $ROOT/rootfs; skipping Build15->Build16 commission upgrade test in host checkout" >&2
+        exit 0
+    fi
+    export GF_DATA_ROOT="$u6/data" GF_RUN_ROOT="$u6/run" GF_LIB_ROOT="$u6/lib" GF_ROOT="$u6/root" GF_CLOCK_FILE="$u6/clock"
+    mkdir -p "$GF_DATA_ROOT/gateway-failover" "$GF_DATA_ROOT/managed-switch" "$GF_RUN_ROOT" "$GF_LIB_ROOT" "$u6/bin"
+    cp -a "$ROOT/rootfs" "$GF_ROOT"
+    python3 "$ROOT/scripts/patch-gateway-vendor-guards.py" "$GF_ROOT" >/dev/null
+    cp "$LIB/"* "$GF_LIB_ROOT/" 2>/dev/null || :
+    cp "$ROOT/scripts/collect-rtl-vlan-batch.sh" "$GF_LIB_ROOT/rtl-full-diagnostic"
+    cp "$ROOT/scripts/rtl-vlan-batch.awk" "$GF_LIB_ROOT/rtl-vlan-batch.awk"
+    cp "$ROOT/scripts/rtl-snapshot.awk" "$GF_LIB_ROOT/rtl-snapshot.awk"
+    cp "$CLI" "$GF_ROOT/usr/sbin/ax53-failover"
+    cp "$ROOT/mods/020-managed-switch-files/usr/lib/gateway-failover/wan-dhcp.script" "$GF_LIB_ROOT/"
+    mkdir -p "$GF_LIB_ROOT/led-shim"
+    cp "$LIB/led-shim/ledcli" "$GF_LIB_ROOT/led-shim/ledcli"
+    for f in board.conf platform.conf offload-boot.conf native-l3-boot.conf control-autostart.conf; do :; done
+    # Populate Build15 persisted configs cleanly
+    printf 'control_vid=99\ncontrol_ip=192.168.250.1\npeer_ip=192.168.250.2\nboard_abi=ax53-v1-rtl8367s-1\n' > "$GF_DATA_ROOT/gateway-failover/board.conf"
+    cp "$GF_DATA_ROOT/gateway-failover/board.conf" "$GF_DATA_ROOT/gateway-failover/control.profile"
+    cat > "$GF_DATA_ROOT/gateway-failover/platform.conf" <<'P15'
+wan_ip=192.168.0.250
+wan_prefix=24
+upstream_gateway=192.168.0.1
+primary_wan_observed=192.168.0.21
+primary_dhcp_start=172.24.0.100
+primary_dhcp_end=172.24.0.249
+dhcp_start=172.24.0.60
+dhcp_end=172.24.0.89
+dns1=1.1.1.1
+dns2=8.8.8.8
+legacy_dns_alias=none
+P15
+    cat > "$GF_DATA_ROOT/managed-switch/config" <<'M15'
+enabled=1
+profile=router-on-a-stick
+wan_vid=4094
+lan_vid=2
+trunk_port=1
+access_ports="2 3 4"
+cpu_lan=1
+cpu_wan=0
+M15
+    printf 'mode=software-only\n' > "$GF_DATA_ROOT/gateway-failover/offload-boot.conf"
+    printf 'mode=l2-only\n' > "$GF_DATA_ROOT/gateway-failover/native-l3-boot.conf"
+    printf 'managed\n' > "$GF_DATA_ROOT/gateway-failover/control-autostart.conf"
+    printf 'stable:NORMAL\n' > "$GF_DATA_ROOT/gateway-failover/journal"
+    printf 'mode=observe\ninterval=5\nfail_samples=6\nrecovery_samples=24\nauto_return=0\n' > "$GF_DATA_ROOT/gateway-failover/config"
+    printf 'mode=auto\ninterval=5\nfail_samples=6\nrecovery_samples=24\nauto_return=0\n' > "$GF_DATA_ROOT/gateway-failover/boot-desired.conf"
+    # Verify Build15 persisted profiles pass Build16 validation directly
+    . "$GF_LIB_ROOT/control-profile.sh"
+    . "$GF_LIB_ROOT/platform-l3.sh"
+    . "$GF_LIB_ROOT/managed-profile.sh"
+    . "$GF_LIB_ROOT/commission-profile.sh"
+    . "$GF_LIB_ROOT/offload-boot.sh"
+    . "$GF_LIB_ROOT/native-l3-boot.sh"
+    gf_control_load "$GF_DATA_ROOT/gateway-failover/board.conf" || fail "Build15 board.conf rejected"
+    gf_l3_load "$GF_DATA_ROOT/gateway-failover/platform.conf" || fail "Build15 platform.conf rejected"
+    gf_managed_profile_matches "$GF_DATA_ROOT/managed-switch/config" || fail "Build15 managed config rejected"
+    . "$GF_LIB_ROOT/process-lock.sh"
+    # Verify Build15 AX53-COMMISSION-V7 digest differs from Build16 AX53-COMMISSION-V8 and is rejected without auto-granting!
+    # Populate remaining stub paths referenced by gf_commission_paths in mock GF_ROOT
+    for p in $(gf_commission_paths "$GF_DATA_ROOT/gateway-failover" "$GF_LIB_ROOT" "$GF_ROOT"); do
+        mkdir -p "$(dirname "$p")"
+        [ -s "$p" ] || printf 'stub\n' > "$p"
+    done
+    # End-to-end CLI upgrade gate verification: boot-policy-resume, authorize-auto & set-auto MUST reject V7
+    # without auto-granting mode=auto, and accept fresh Build16 V8 cycle!
+    printf 'deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef\n' > "$GF_DATA_ROOT/gateway-failover/control.key"
+    chmod 0600 "$GF_DATA_ROOT/gateway-failover/control.key"
+    printf '50.00 10.00\n' > "$GF_CLOCK_FILE"
+    sed -i "s|commission-token) gf_commission_digest .*|commission-token) gf_commission_digest \"\$DATA\" \"\$LIB\" \"$GF_ROOT\";;|" "$GF_LIB_ROOT/board-qualification" 2>/dev/null || :
+    cat > "$GF_LIB_ROOT/board-adapter" <<B6AD
+#!/bin/sh
+case "\${1:-}" in
+    commission-token)
+        . "$GF_LIB_ROOT/commission-profile.sh"
+        . "$GF_LIB_ROOT/offload-boot.sh"
+        . "$GF_LIB_ROOT/native-l3-boot.sh"
+        gf_commission_digest "$GF_DATA_ROOT/gateway-failover" "$GF_LIB_ROOT" "$GF_ROOT";;
+    probe-primary) echo healthy;;
+    verify-return|preflight) exit 0;;
+    *) exit 0;;
+esac
+B6AD
+    chmod +x "$GF_LIB_ROOT/board-adapter"
+    cat > "$GF_LIB_ROOT/vendor-guard.sh" <<'V6'
+ax53_vendor_quiescent() { return 0; }
+gf_native_switch_lock_init() { : > "$1"; }
+V6
+    printf '#!/bin/sh\n[ "${1:-}" = -u ] && { echo 0; exit 0; }\nexec /usr/bin/id "$@"\n' > "$u6/bin/id"
+    printf '#!/bin/sh\nexit 0\n' > "$u6/bin/flock"
+    chmod +x "$u6/bin/id" "$u6/bin/flock"
+    : > "$GF_RUN_ROOT/switch-set.lock"
+    gf_boot_id_record "$GF_RUN_ROOT/ax53-managed-switch.boot-ready"
+    gf_boot_id_record "$GF_RUN_ROOT/ax53-phy.boot-ready"
+    : > "$GF_RUN_ROOT/ax53-wan-up.ok"
+    # Replace commission check token helper inside ax53-failover copy so auto_reset_allowed uses $GF_ROOT
+    cp "$CLI" "$u6/ax53-failover-v8"
+    sed -i "s|gf_commission_digest \"\$DATA/gateway-failover\" \"\$LIB\" \"\"|gf_commission_digest \"\$DATA/gateway-failover\" \"\$LIB\" \"$GF_ROOT\"|" "$u6/ax53-failover-v8"
+    chmod +x "$u6/ax53-failover-v8"
+
+    v8_tok=$(gf_commission_digest "$GF_DATA_ROOT/gateway-failover" "$GF_LIB_ROOT" "$GF_ROOT") || fail "V8 digest computation failed"
+    # Synthesize a V7 token using the same file list with AX53-COMMISSION-V7 prefix
+    v7_list=$(gf_commission_paths "$GF_DATA_ROOT/gateway-failover" "$GF_LIB_ROOT" "$GF_ROOT")
+    set -- $v7_list
+    v7_tok=$({ printf '%s\n' AX53-COMMISSION-V7 "offload_boot=software-only" "native_l3_boot=l2-only" && sha256sum "$@"; } | sha256sum)
+    v7_tok=${v7_tok%% *}
+    [ "$v7_tok" != "$v8_tok" ] || fail "V7 and V8 commission tokens collapsed!"
+    gf_commission_receipt_write "$GF_DATA_ROOT/gateway-failover/commissioned.digest" "$v7_tok"
+    gf_commission_receipt_write "$GF_DATA_ROOT/gateway-failover/lab-return.digest" "$v7_tok"
+    # Stale V7 receipts must NEVER validate against V8 token
+    [ "$(gf_commission_receipt_read "$GF_DATA_ROOT/gateway-failover/commissioned.digest")" != "$v8_tok" ] || fail "V7 commissioned accepted as V8"
+    [ "$(gf_commission_receipt_read "$GF_DATA_ROOT/gateway-failover/lab-return.digest")" != "$v8_tok" ] || fail "V7 lab-return accepted as V8"
+
+    # 6a. boot-policy-resume with stale V7 receipts MUST fail & keep mode=observe (never auto-grant auto!)
+    PATH="$u6/bin:$PATH" reject sh "$u6/ax53-failover-v8" boot-policy-resume 2> "$u6/resume.err"
+    grep -q "saved auto policy retained; live qualification or authorization missing" "$u6/resume.err" || fail "boot-policy-resume failed for unrelated reason"
+    grep -qx 'mode=observe' "$GF_DATA_ROOT/gateway-failover/config" || fail "V7 upgrade unexpectedly promoted config away from observe"
+    [ -f "$GF_DATA_ROOT/gateway-failover/boot-desired.conf" ] || fail "boot-desired.conf discarded on V7 refusal"
+    # 6b. set-auto & authorize-auto MUST refuse V7 receipts
+    PATH="$u6/bin:$PATH" reject sh "$u6/ax53-failover-v8" set-auto 2> "$u6/auto.err"
+    grep -q "commissioning required" "$u6/auto.err" || fail "set-auto failed for unrelated reason"
+    sed -i 's/^mode=observe$/mode=lab/' "$GF_DATA_ROOT/gateway-failover/config"
+    PATH="$u6/bin:$PATH" reject sh "$u6/ax53-failover-v8" authorize-auto --validated-local-lab 2> "$u6/auth.err"
+    grep -q "verified manual takeover/return cycle required" "$u6/auth.err" || fail "authorize-auto failed for unrelated reason"
+    # 6c. Fresh V8 lab cycle (lab-return.digest = v8_tok) unlocks authorize-auto -> set-auto without auto-migration!
+    gf_commission_receipt_write "$GF_DATA_ROOT/gateway-failover/lab-return.digest" "$v8_tok"
+    PATH="$u6/bin:$PATH" sh "$u6/ax53-failover-v8" authorize-auto --validated-local-lab >/dev/null || fail "V8 authorize-auto failed"
+    [ "$(gf_commission_receipt_read "$GF_DATA_ROOT/gateway-failover/commissioned.digest")" = "$v8_tok" ] || fail "V8 commissioned.digest mismatch"
+    PATH="$u6/bin:$PATH" sh "$u6/ax53-failover-v8" set-auto >/dev/null || fail "V8 set-auto failed after re-commissioning"
+    grep -qx 'mode=auto' "$GF_DATA_ROOT/gateway-failover/config" || fail "V8 set-auto did not persist mode=auto"
+    echo "OK: Build15->Build16 profile compatibility, strict AX53-COMMISSION-V7 CLI rejection without auto-grant & V8 re-commission"
 )
 
 ###############################################################################

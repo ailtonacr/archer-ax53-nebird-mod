@@ -987,6 +987,8 @@ still requires B03 and authorized isolated recovery; production requires A–D.
 
 ## Build16 — Otimização avançada do ASIC e do caminho crítico (pós-`a6d5ffa`)
 
+> Histórico da primeira implementação `f364705`: as contagens 5/5 e projeções abaixo foram superadas pela revisão de segurança complementar descrita ao final desta seção. Não são o baseline atual nem resultados ARM.
+
 ### 1. Baseline físico medido no Build15 (`a6d5ffa`) e metas Build16
 
 | Métrica | Build15 físico medido | Meta Build16 | Projeção pós-Build16 (double-scan mantido) |
@@ -1072,3 +1074,22 @@ still requires B03 and authorized isolated recovery; production requires A–D.
      - Sondagem ICMP a cada 100 ms com timestamp (`ping -i 0.1 -D 1.1.1.1` ou `fping -l -p 100 -D 172.24.0.1 1.1.1.1`);
      - Sondagem DNS + handshake TCP periódicos a cada 200 ms para validar recuperação real de DNS (`@172.24.0.1`) e NAT/forwarding.
   3. Registrar no syslog/`gateway-failover.telemetry` do AX53 os campos `total_ms`, `prep_ms`, `pre_txn_ms`, `internal_outage_est_ms`, `verify_ms`, `queue-delay` e `client-total`/`worker_ms`, comparando a janela medida de pacotes perdidos na estação contra `internal_outage_est_ms` e as metas `<= 8 s` (takeover) / `<= 10 s` (failback).
+
+
+### 7. Revisão complementar de segurança Build16 (2026-12-08)
+
+- O handoff só pode nascer após verificação física sob lock. `reconcile` captura um limite conservador de idade e digest **antes** da verificação; `gf_txn_ctx_write` exige esses valores e recusa expiração ou drift. A promoção de journal preserva timestamp/digest originais, owner e boot; consumo único. `probe-primary` que já consumiu o handoff não permite recriá-lo em `transition`. Expiração, perfil alterado ou contexto ausente exigem nova leitura física.
+- `rtl_fence` agrupa apenas remoção de WAN e LAN (subconjuntos reconhecíveis); verifica `lan-fenced` antes de trocar PVID; verifica `fenced` após PVID. `rtl_reconnect` verifica `wan-test-pvid` antes de reconectar LAN e `primary` depois. `rtl_normalize_fence` conserva verificações intermediárias. Falha silenciosa de setter não pode justificar avançar. Double-scan permanece obrigatório; A12 continua aberto.
+- `fallback_reset_rebuild` persiste `reset-*` antes do rebind de `vid1.owner` também nos estados warm reboot não-reset; os passos transitórios ao vivo continuam voláteis. Teste sintético de sete layouts não-reset, segundo boot anterior à finalização de `transaction.boot`, e estado durável pós-compensação RC=42. A suíte Build15 cobre o fluxo de compensação operacional; este teste adicional valida o estado persistido, não perda elétrica real.
+- Compatibilidade de perfis Build15 e recusa de recibos V7: CLI real com adapter sintético, boot policy fica observe, `set-auto`/`authorize-auto` rejeitam recibos antigos pelos motivos esperados; fixture V8 de ciclo lab permite autorização explícita, não migração automática. A fixture usa recibos sintéticos, não autoriza produção nem prova o ASIC.
+
+| Métrica | Build15 físico | Build16 revisão final (mock nominal) |
+|---|---:|---:|
+| Classificações no takeover CLI | 8 | 6 |
+| Classificações no failback CLI | 10 | 7 |
+| Classificações no takeover com handoff expirado/alterado/consumido | — | 7 nos testes |
+| Capturas por classificação | 2 | 2 |
+
+A contagem 5/5 e projeções 13,0/14,2 s do primeiro commit não são metas garantidas da revisão final. Medir latência ARM e blackout de clientes; o custo do readback final depende também da validade do handoff. Os gates físicos permanecem inalterados. Build15 instalado e rollback preservado. Nenhuma imagem Build16 gerada.
+
+**Evidência final da revisão complementar:** suíte integral Docker offline (2 CPU/2 GiB, rootfs Build14 somente leitura) RC=0; teste CLI nominal 6/7, negativos de frescor e falha silenciosa, sete estados warm reboot e upgrade V7/V8 aprovados. Microbenchmark sintético x86 247,4 ms vs 26,5 ms; não é latência ARM. Log: /tmp/ax53-build16-resume.uBoaUe/final-suite.log. Revisão direta complementar ChatGPT; não houve novo subagente adversarial independente nesta rodada.

@@ -409,7 +409,7 @@ MOCK
     : > "$GF_DATA_ROOT/events.log"
     PATH="$tmp/qp-bin:$PATH" "$GF_LIB_ROOT/qualified-platform" takeover
     takeover_reads=$(cat "$GF_DATA_ROOT/readback.count")
-    [ "$takeover_reads" -le 5 ] || fail "takeover used $takeover_reads ASIC readbacks (expected <= 5)"
+    [ "$takeover_reads" -le 6 ] || fail "takeover used $takeover_reads ASIC readbacks (expected <= 6)"
     [ "$(cat "$GF_DATA_ROOT/asic.state")" = fallback ] || fail "takeover final state not fallback"
     # Verify every write or grouped batch was followed by a full readback!
     awk '
@@ -429,7 +429,7 @@ MOCK
     : > "$GF_DATA_ROOT/events.log"
     PATH="$tmp/qp-bin:$PATH" "$GF_LIB_ROOT/qualified-platform" return
     return_reads=$(cat "$GF_DATA_ROOT/readback.count")
-    [ "$return_reads" -le 5 ] || fail "return used $return_reads ASIC readbacks (expected <= 5)"
+    [ "$return_reads" -le 6 ] || fail "return used $return_reads ASIC readbacks (expected <= 6)"
     [ "$(cat "$GF_DATA_ROOT/asic.state")" = primary ] || fail "return final state not primary"
     awk '
         /^write / { pending=1; next }
@@ -473,7 +473,7 @@ MOCK
         if wan_trial_evidence_fresh "$control"; then echo "stale trial (>3000ms) accepted" >&2; exit 1; fi
         echo 0 > "$GF_DATA_ROOT/readback.count"
         dispatch_step reconnect-primary
-        [ "$(cat "$GF_DATA_ROOT/readback.count")" -eq 2 ] || { echo "expected 2 readbacks on stale reconnect-primary" >&2; exit 1; }
+        [ "$(cat "$GF_DATA_ROOT/readback.count")" -eq 3 ] || { echo "expected 3 readbacks on stale reconnect-primary" >&2; exit 1; }
         [ "$(cat "$GF_DATA_ROOT/asic.state")" = primary ] || exit 1
     '
 
@@ -486,7 +486,7 @@ MOCK
     DRIFT_ON_CLAIM=fenced PATH="$tmp/qp-bin:$PATH" reject "$GF_LIB_ROOT/qualified-platform" takeover
     [ "$(cat "$GF_DATA_ROOT/asic.state")" = fenced ] || fail "drift not observed"
 
-    # Grouped rtl_normalize_fence from wan-fenced (1 classify + 1 post-batch verify = 2 reads).
+    # Subset-closed rtl_normalize_fence from wan-fenced (1 classify + lan-fenced verify + fenced verify = 3 reads).
     (
         . "$GF_LIB_ROOT/layout.sh"
         . "$GF_LIB_ROOT/rtl8367s.sh"
@@ -515,7 +515,7 @@ MOCK
         printf 'wan-fenced\n' > "$GF_DATA_ROOT/asic.state"
         rtl_normalize_fence 99
         reads=$(cat "$GF_DATA_ROOT/norm.reads")
-        [ "$reads" -eq 2 ] || fail "rtl_normalize_fence took $reads reads (expected 2)"
+        [ "$reads" -eq 3 ] || fail "rtl_normalize_fence took $reads reads (expected 3)"
     )
 
     gf_lock_release "$GF_RUN_ROOT/ax53-network.lock"

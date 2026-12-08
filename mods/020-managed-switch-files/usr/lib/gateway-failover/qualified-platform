@@ -488,7 +488,10 @@ fallback_reset_rebuild() {
         stock|vid1-cleared|vid1-tagged|primary|wan-fenced|lan-fenced|fenced|fallback|wan-test|wan-test-pvid)
             case "$state" in
                 stock|vid1-cleared|vid1-tagged) record_step reset-vid1-start || return 1;;
-                fallback) record_step reset-enable-local-wan || return 1;;
+                wan-test) record_step reset-close-wan-test || return 1;;
+                wan-test-pvid|wan-fenced|lan-fenced) record_step reset-normalize-fence || return 1;;
+                primary) record_step reset-fence || return 1;;
+                fenced|fallback) record_step reset-enable-local-wan || return 1;;
             esac
             vid1_maintenance "$maint_op" || return 1;;
         *) return 1;;
