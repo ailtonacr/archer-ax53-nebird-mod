@@ -587,7 +587,7 @@ controller_dispatch_one() {
     return 1
 }
 controller_pause() {
-    local remaining="$1" elapsed=0
+    local remaining="$1" elapsed=1
     while [ "$remaining" -gt 0 ]; do
         controller_has_requests && return 0
         # A long monitoring interval must not delay DHCP renewals. The
@@ -616,6 +616,18 @@ controller_admit() {
     exit $?
 }
 
+# Only one independent LED sampler at a time; it never holds the network lock
+# or delays admission of an administrative job.
+controller_led_refresh() {
+    if [ -n "$led_worker" ] && [ -n "$led_identity" ] &&
+        [ "$(gf_identity "$led_worker" 2>/dev/null || :)" = "$led_identity" ]; then
+        return 0
+    fi
+    "$0" wan-led-refresh supervised >/dev/null 2>&1 &
+    led_worker=$!
+    led_identity=$(gf_identity "$led_worker" 2>/dev/null || :)
+}
+
 supervise() {
     # Only the stock init respawn entry is allowed to supervise. No service
     # invocation can create duplicate persistent supervisors.
@@ -626,6 +638,7 @@ supervise() {
     trap 'rm -f "$MONITOR_ACTIVE"' EXIT
     trap 'exit 0' HUP INT TERM
     selected=none
+    led_worker="" led_identity=""
     while :; do
         if controller_dispatch_one "$controller_epoch"; then continue; fi
         if gf_admin_waiting_present "$RUN"; then
@@ -643,11 +656,8 @@ supervise() {
                     snapshot=$("$0" runner-policy 2>/dev/null); then
                     set -- $snapshot
                     if [ "$1" = lab ]; then
-                        if gf_journal_is "$JOURNAL" stable:FAILOVER; then
-                            "$0" process-dhcp-events supervised >/dev/null 2>&1 || :
-                        fi
                         if [ -f "$DATA/gateway-failover/wan-led.conf" ]; then
-                            "$0" wan-led-refresh supervised >/dev/null 2>&1 || :
+                            controller_led_refresh
                         fi
                         controller_pause 5; continue
                     fi
@@ -680,7 +690,7 @@ supervise() {
                     controller_pause 10; continue
                 elif [ "$rc" -eq 0 ]; then
                     "$0" clear-lab-recover-request supervised >/dev/null 2>&1 || :
-                    "$0" wan-led-refresh supervised >/dev/null 2>&1 || :
+                    controller_led_refresh
                     controller_pause 2; continue
                 else
                     logger -t ax53-failover "supervised lab fallback boot L3 blocked (rc=$rc)" 2>/dev/null || :
@@ -883,12 +893,23 @@ case "${1:-}" in
         else
             gf_journal_normal_or_absent "$JOURNAL" && [ -x "$ADAPTER" ] && gf_led_daemon_uses_shim || exit 0
         fi
-        rm -f "$RUN/ax53-wan-led.state" || exit 0
+        # Sample against a single stable policy/journal. A late observation
+        # from before a transition must not label the new state.
+        sample_mode=$mode
+        journal=$(gf_journal_read "$JOURNAL" 2>/dev/null) || exit 0
+        boot=$(gf_boot_id_current 2>/dev/null) || exit 0
+        stamp=$(monotonic_now) || exit 0
         result=$(bounded_adapter 12 wan-indicator 2>/dev/null) || result=unknown
         case "$result" in green|orange) ;; *) exit 0;; esac
-        boot=$(gf_boot_id_current 2>/dev/null) || exit 0
-        journal=$(gf_journal_read "$JOURNAL" 2>/dev/null) || exit 0
-        gf_led_publish "$RUN/ax53-wan-led.state" "$boot" "$journal" "$(monotonic_now)" "$result" || exit 0
+        [ "$(gf_lock_state "$LOCK")" = absent ] || exit 0
+        [ "$(gf_journal_read "$JOURNAL" 2>/dev/null || :)" = "$journal" ] || exit 0
+        read_conf read-only
+        [ "$mode" = "$sample_mode" ] || exit 0
+        gf_led_bridge_enabled "$DATA/gateway-failover/wan-led.conf" || exit 0
+        if [ "$mode" != lab ]; then
+            [ "$(cat "$MONITOR_REQUEST" 2>/dev/null)" = "$mode" ] || exit 0
+        fi
+        gf_led_publish "$RUN/ax53-wan-led.state" "$boot" "$journal" "$stamp" "$result" || exit 0
         timeout -k 1 1 "$LIB/led-shim/ledcli" --refresh >/dev/null 2>&1 || { rm -f "$RUN/ax53-wan-led.state" || :; exit 0; }
         ;;
     process-dhcp-events)
