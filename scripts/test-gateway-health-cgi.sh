@@ -178,8 +178,13 @@ QUERY_STRING="proto=GF3&nonce=$nonce&mac=$mac&extra=1" deny
 QUERY_STRING="proto=GF3&nonce=$nonce&mac=$(printf '%064d' 0)" deny
 QUERY_STRING="proto=GF3&nonce=$nonce&nonce=$nonce&mac=$mac" deny
 QUERY_STRING="proto=GF3&nonce=$nonce&mac=$mac%0a" deny
-CONTROL=bad deny
-CONTROL=drift deny
+unavailable() {
+    serve_gf3 > "$fixture/response"
+    grep -q '^Status: 503 Service Unavailable' "$fixture/response"
+    [ -z "$(body "$fixture/response")" ]
+}
+CONTROL=bad unavailable
+CONTROL=drift unavailable
 unset CONTROL
 
 # Server-first rollout: the upgraded OpenWrt handler still verifies an old
@@ -198,13 +203,17 @@ QUERY_STRING="proto=GF3&nonce=$nonce&mac=$mac"
 (
     timeout() { shift 4; "$@"; }
     wget() {
-        [ "$1 $2 $3 $4" = "-Y off -q -O" ] || return 1
-        local output="$5"
-        QUERY_STRING=${6#*\?}
+        [ "$1 $2 $3" = "-Y off -O" ] || return 1
+        local output="$4"
+        QUERY_STRING=${5#*\?}
         serve_gf3 > "$fixture/cgi" || return 1
         grep -q '^Content-Type: text/plain' "$fixture/cgi" || return 1
         if grep -q '^Status: 403' "$fixture/cgi"; then
             echo "wget: server returned error: HTTP/1.1 403 Forbidden" >&2
+            return 1
+        fi
+        if grep -q '^Status: 503' "$fixture/cgi"; then
+            echo "wget: server returned error: HTTP/1.1 503 Service Unavailable" >&2
             return 1
         fi
         body "$fixture/cgi" > "$output"
@@ -212,6 +221,8 @@ QUERY_STRING="proto=GF3&nonce=$nonce&mac=$mac"
     [ "$(gf_health_fetch "$fixture/key" 192.168.250.2 "$peer_id")" = healthy ]
     rc=0; gf_health_fetch_ex "$fixture/wrong-key" 192.168.250.2 "$peer_id" "" 1 >/dev/null 2>&1 || rc=$?
     [ "$rc" -eq 10 ]
+    rc=0; CONTROL=bad gf_health_fetch_ex "$fixture/key" 192.168.250.2 "$peer_id" "" 1 >/dev/null 2>&1 || rc=$?
+    [ "$rc" -eq 12 ]
 )
 
 # Old GF2-only OpenWrt cannot force a GF3 client to downgrade on HTTP 403.
@@ -234,8 +245,8 @@ QUERY_STRING="proto=GF3&nonce=$nonce&mac=$mac"
     )
     timeout() { shift 4; "$@"; }
     wget() {
-        local output="$5"
-        QUERY_STRING=${6#*\?}
+        local output="$4"
+        QUERY_STRING=${5#*\?}
         serve_legacy_gf2 > "$fixture/cgi" || return 1
         if grep -q '^Status: 403' "$fixture/cgi"; then
             echo "HTTP/1.1 403 Forbidden" >&2
