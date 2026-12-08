@@ -290,9 +290,11 @@ preflight() {
     for cmd in ip iptables sysctl sha256sum awk ls timeout wget tr flock mktemp wc cat arping; do
         command -v "$cmd" >/dev/null || { reject "missing required runtime tool: $cmd"; return 1; }
     done
-    command -v hexdump >/dev/null || command -v od >/dev/null || { reject "missing hexdump/od nonce tool"; return 1; }
     control_profile_matches || { reject "control.profile missing or differs from board.conf"; return 1; }
-    gf_health_key_ok "$KEY" || { reject "control.key missing or invalid"; return 1; }
+    if [ "${1:-}" != local ]; then
+        command -v hexdump >/dev/null || command -v od >/dev/null || { reject "missing hexdump/od nonce tool"; return 1; }
+        gf_health_key_ok "$KEY" || { reject "control.key missing or invalid"; return 1; }
+    fi
     control_matches || { reject "control link/firewall/route verification failed"; return 1; }
     gf_journal_read "$DATA/journal" >/dev/null || { reject "invalid failover journal"; return 1; }
     if gf_journal_pending "$DATA/journal"; then
@@ -499,7 +501,7 @@ control_begin() {
 prepare_control_linux() {
     local operation="${1:-install}" target=primary
     control_maintenance_gate "$operation" || return 1
-    gf_health_key_ok "$KEY" && gf_hmac_selftest || return 1
+    # Installing the isolated transport does not authenticate its peer.
     command -v vconfig >/dev/null && command -v sysctl >/dev/null || return 1
     [ -d /sys/class/net/eth1 ] && control_linux_absent || return 1
     case "$operation" in
@@ -575,6 +577,7 @@ recover_control_linux() {
 
 case "${1:-}" in
     preflight) [ "$(control_intent)" = none ] && preflight;;
+    preflight-local) [ "$(control_intent)" = none ] && gf_journal_normal_or_absent "$DATA/journal" && preflight local && layout_matches primary && gf_l3_off;;
     verify-fallback-reset) fallback_reset_gate full;;
     verify-fallback-reset-l2) fallback_reset_gate l2-only;;
     control-plan) gf_control_manifest;;
