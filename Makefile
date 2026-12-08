@@ -43,6 +43,7 @@ test-firmware:
 	sh scripts/test-gateway-boot-identity.sh
 	sh scripts/test-disarmed-boot.sh
 	sh scripts/test-control-autostart.sh
+	sh scripts/test-controller-queue.sh
 	bash scripts/test-wan-dhcp-reconciliation.sh
 	bash scripts/test-transaction-profile.sh
 	bash scripts/test-commission-profile.sh
