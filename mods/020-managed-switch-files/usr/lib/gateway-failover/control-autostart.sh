@@ -22,15 +22,18 @@ gf_control_autostart_write() (
         [ "$(gf_control_autostart_read "$f")" = "$mode" ]
     }
 )
-gf_control_enrollment_ok() {
+gf_control_topology_ok() {
     local data="$1"
     [ -d "$data" ] && [ ! -L "$data" ] &&
         gf_managed_profile_matches "$data/../managed-switch/config" &&
         gf_control_load "$data/board.conf" &&
         gf_l3_load "$data/platform.conf" &&
-        gf_health_key_ok "$data/control.key" &&
         [ "$(gf_native_l3_boot_read "$data/native-l3-boot.conf")" = l2-only ] &&
         [ "$(gf_offload_boot_read "$data/offload-boot.conf")" = software-only ]
+}
+# Authentication is a separate requirement for arming, not for L2 boot.
+gf_control_enrollment_ok() {
+    gf_control_topology_ok "$1" && gf_health_key_ok "$1/control.key"
 }
 # Upgrade an already enrolled legacy board profile only while no live
 # ownership references its digest. The immutable legacy copy is retained.
@@ -89,14 +92,14 @@ gf_control_boot_ready() {
 }
 
 # Automatic enrollment recovery must bind the entire desired topology,
-# not just the narrower ASIC ownership identity. Never emit the key or its
-# standalone hash; only the composite digest is returned.
+# not just the narrower ASIC ownership identity. Authentication credentials
+# are independent of physical topology; the intent must survive key rotation.
 gf_control_boot_digest() (
     local d="$1" f h digest inputs
     inputs=$(
         {
-            printf '%s\n' AX53-CONTROL-BOOT-V3
-            for f in board.conf config native-l3-boot.conf offload-boot.conf control-autostart.conf control.key ../managed-switch/config; do
+            printf '%s\n' AX53-CONTROL-BOOT-V4
+            for f in board.conf config native-l3-boot.conf offload-boot.conf control-autostart.conf ../managed-switch/config; do
                 h=$(gf_txn_hash "$d/$f") || exit 1
                 printf '%s=%s\n' "$f" "$h"
             done
