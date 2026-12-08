@@ -27,7 +27,7 @@ d="$GF_DATA_ROOT/gateway-failover"
 . "$GF_LIB_ROOT/vid1-transition.sh"
 . "$GF_LIB_ROOT/transaction-profile.sh"
 case "$1" in
-    preflight)
+    preflight|preflight-local)
         [ -f "$d/control.profile" ] &&
             [ -f "$GF_RUN_ROOT/gateway-failover.arm.pending" ] ;;
     install-vid1)
@@ -103,11 +103,21 @@ cmp -s "$tmp/key-before" "$d/control.key"
 [ ! -e "$d/control-boot.intent" ] && [ ! -e "$GF_RUN_ROOT/gateway-failover.arm.pending" ]
 sh "$CLI" boot-control
 [ "$(wc -l < "$GF_DATA_ROOT/trace")" -eq 2 ]
+# The NORMAL L2 boot is independent of key validity, and a boot intent
+# must not become invalid just because the authentication key rotates.
+digest_before=$(gf_control_boot_digest "$d")
+mv "$d/control.key" "$tmp/key-held"
+sh "$CLI" boot-control
+[ "$(gf_control_boot_digest "$d")" = "$digest_before" ]
+[ "$(wc -l < "$GF_DATA_ROOT/trace")" -eq 2 ]
+[ ! -e "$d/control.key" ]
+mv "$tmp/key-held" "$d/control.key"
 # Observe must obtain and release the freeze for a real qualified sample.
 sh "$CLI" tick-observe
 grep -q 'healthy' "$GF_RUN_ROOT/gateway-failover.state"
 [ ! -e "$GF_RUN_ROOT/gateway-failover.arm.pending" ]
-sh "$CLI" status | grep -qx adapter=qualified
+sh "$CLI" status | grep -qx adapter=unverified
+sh "$CLI" status --verify | grep -qx adapter=qualified
 [ ! -e "$GF_RUN_ROOT/gateway-failover.arm.pending" ] && [ ! -e "$GF_RUN_ROOT/ax53-network.lock" ]
 # Explicit disabled and stock LED selections survive future starts.
 sh "$CLI" set-disabled
@@ -170,7 +180,7 @@ d="$GF_DATA_ROOT/gateway-failover"
 . "$GF_LIB_ROOT/vid1-transition.sh"
 . "$GF_LIB_ROOT/transaction-profile.sh"
 case "$1" in
-    preflight)
+    preflight|preflight-local)
         [ -f "$d/control.profile" ] && [ -f "$d/control-linux.marker" ] && [ -f "$d/fenced.marker" ] ;;
     rebuild-fallback-reset-prephy)
         [ -f "$GF_RUN_ROOT/gateway-failover.arm.pending" ] || exit 1
@@ -440,7 +450,7 @@ cat > "$GF_LIB_ROOT/board-adapter" <<'MOCK3'
 set -eu
 d="$GF_DATA_ROOT/gateway-failover"
 case "$1" in
-    preflight) [ -f "$d/clean.marker" ];;
+    preflight|preflight-local) [ -f "$d/clean.marker" ];;
     recover-isolated) : > "$d/clean.marker";;
     verify-isolated) [ -f "$d/clean.marker" ];;
     *) exit 1;;
@@ -564,7 +574,7 @@ d="$GF_DATA_ROOT/gateway-failover"
 gf_lock_owned_by_ancestor "$GF_RUN_ROOT/ax53-network.lock" || exit 1
 [ ! -e "$GF_RUN_ROOT/gateway-failover.monitor-request" ] || exit 1
 case "$1" in
-    preflight) exit 0;;
+    preflight|preflight-local) exit 0;;
     verify-return) [ -f "$d/recovered-primary" ];;
     recover-isolated)
         cat "$GF_RUN_ROOT/ax53-network.lock/owner" > "$d/recovery-owner"
