@@ -104,6 +104,14 @@ publish 00000006 leasefail '111 222'
 gf_wan_process_events
 [ ! -s "$tmp/wan" ] && [ "$(cat "$tmp/routes")" = '172.24.0.0/24 dev br-lan scope link' ]
 [ ! -e "$GF_RUN/wan.applied" ] && [ ! -e "$GF_RUN/wan.lease" ]
+gf_wan_routing_degraded_verify
+printf 'default via 192.168.0.1 dev eth1.4094\n' >> "$tmp/routes"
+if gf_wan_routing_degraded_verify; then echo 'stale WAN route accepted' >&2; exit 1; fi
+sed -i '/^default /d' "$tmp/routes"
+printf '10304: from 192.168.0.77/32 lookup 203\n' >> "$tmp/rules"
+if gf_wan_routing_degraded_verify; then echo 'stale WAN source rule accepted' >&2; exit 1; fi
+sed -i '/^10304:/d' "$tmp/rules"
+gf_wan_routing_degraded_verify
 publish 00000007 bound '111 222' 192.168.0.88 192.168.0.1
 gf_wan_process_events
 assert_ip 192.168.0.88
