@@ -484,17 +484,143 @@ monitor_active() {
     tr '\000' '\n' < "/proc/$pid/cmdline" | awk -v needle=supervise '$0==needle {found=1} END{exit !found}' || return 1
     [ "$(gf_proc_start "$pid")" = "$birth" ]
 }
+
+# Runtime command admission. The init-owned supervisor is the only scheduler
+# after rcS. Its synchronous workers retain the existing hardware ownership
+# lock, including against stock writers and a surviving worker after a crash.
+controller_command() {
+    case "$1" in
+        set-*|init|boot-*|request-*|clear-lab-recover-request|stop-monitor|observer-stop|authorize-auto|manual-*|reconcile-*|recover-*|restore-*|install-vid1|remove-vid1|prepare-*|remove-control-linux|cleanup-control-boot|tick|tick-observe|tick-auto|process-dhcp-events|diagnose-rtl|diagnose-full-layout|diagnose-vid1-state) return 0;;
+        *) return 1;;
+    esac
+}
+controller_identity() {
+    local file="$RUN/gateway-failover.controller" pid birth extra
+    [ "$(gf_owner_state "$file")" = live ] || return 1
+    read -r pid birth extra < "$file" || return 1
+    [ "$(gf_proc_parent "$pid")" = 1 ] || return 1
+    tr '\000' '\n' < "/proc/$pid/cmdline" | awk -v cli="$0" '
+        $0==cli || $0=="/usr/sbin/ax53-failover" {script=1}
+        $0=="supervise" {verb=1}
+        END{exit !(script&&verb)}' || return 1
+    [ "$(gf_proc_start "$pid")" = "$birth" ] || return 1
+    printf '%s %s\n' "$pid" "$birth"
+}
+controller_submit() {
+    local epoch="$1" queue="$RUN/gateway-failover.queue" stage job arg rc
+    shift
+    mkdir -p "$queue" || return 1
+    stage=$(mktemp -d "$queue/.submit.XXXXXX") || return 1
+    job="$queue/request.${stage##*.}"
+    if ! gf_identity "$" > "$stage/caller" ||
+        ! printf '%s\n' "$epoch" > "$stage/controller"; then
+        rm -rf "$stage"; return 1
+    fi
+    for arg in "$@"; do
+        case "$arg" in *'
+'*) rm -rf "$stage"; return 1;; esac
+        printf '%s\n' "$arg" >> "$stage/argv" || { rm -rf "$stage"; return 1; }
+    done
+    mv "$stage" "$job" || { rm -rf "$stage"; return 1; }
+    # A running job is never retried after a controller restart. A lost
+    # response is explicitly indeterminate; the durable journal is authority.
+    while [ ! -f "$job/result" ]; do
+        if [ "$(controller_identity 2>/dev/null || :)" != "$epoch" ]; then
+            echo "controller restarted; inspect status/journal before retrying" >&2
+            return 75
+        fi
+        sleep 1
+    done
+    rc=$(cat "$job/result") || return 1
+    case "$rc" in ''|*[!0-9]*) return 1;; esac
+    cat "$job/stdout" || return 1
+    cat "$job/stderr" >&2 || return 1
+    rm -rf "$job" || :
+    return "$rc"
+}
+controller_has_requests() {
+    local job
+    for job in "$RUN/gateway-failover.queue"/request.*; do
+        [ -d "$job" ] && [ ! -L "$job" ] && [ ! -e "$job/result" ] && return 0
+    done
+    return 1
+}
+controller_dispatch_one() {
+    local epoch="$1" job arg rc
+    for job in "$RUN/gateway-failover.queue"/request.*; do
+        [ -d "$job" ] && [ ! -L "$job" ] || continue
+        if [ -e "$job/result" ]; then
+            [ "$(gf_owner_state "$job/caller")" = live ] || rm -rf "$job"
+            continue
+        fi
+        if [ "$(cat "$job/controller" 2>/dev/null || :)" != "$epoch" ] ||
+            [ "$(gf_owner_state "$job/caller")" != live ]; then
+            # Never execute a command submitted to a dead supervisor.
+            # A surviving worker still has its own network lock.
+            if [ "$(gf_lock_state "$LOCK")" = absent ]; then rm -rf "$job"; fi
+            continue
+        fi
+        [ ! -e "$job/started" ] || continue
+        set --
+        while IFS= read -r arg; do set -- "$@" "$arg"; done < "$job/argv"
+        rc=0
+        : > "$job/started" || return 1
+        if [ "$#" -gt 0 ] && controller_command "$1"; then
+            "$0" "$@" > "$job/stdout" 2> "$job/stderr" || rc=$?
+        else
+            : > "$job/stdout"
+            printf '%s\n' 'invalid controller command' > "$job/stderr"
+            rc=2
+        fi
+        printf '%s\n' "$rc" > "$job/result.tmp" && mv "$job/result.tmp" "$job/result" || return 1
+        return 0
+    done
+    return 1
+}
+controller_pause() {
+    local remaining="$1" elapsed=0
+    while [ "$remaining" -gt 0 ]; do
+        controller_has_requests && return 0
+        # A long monitoring interval must not delay DHCP renewals. The
+        # platform cheaply checks for work before touching hardware.
+        if [ "$((elapsed % 5))" -eq 0 ] && gf_journal_is "$JOURNAL" stable:FAILOVER; then
+            "$0" process-dhcp-events supervised >/dev/null 2>&1 || :
+        fi
+        sleep 1
+        remaining=$((remaining-1)); elapsed=$((elapsed+1))
+    done
+}
+controller_admit() {
+    local epoch parent marker="$RUN/gateway-failover.controller"
+    controller_command "${1:-}" || return 0
+    # Before init launches the supervisor, rcS uses the same synchronous
+    # worker contract directly. A stale marker is not a license to bypass it.
+    [ -e "$marker" ] || [ -L "$marker" ] || return 0
+    if ! epoch=$(controller_identity); then
+        [ "$1" = recover-locks ] && return 0
+        echo "controller unavailable; inspect locks and journal" >&2
+        exit 75
+    fi
+    parent=$(gf_proc_parent "$") || exit 75
+    [ "$parent" != "${epoch%% *}" ] || return 0
+    controller_submit "$epoch" "$@"
+    exit $?
+}
+
 supervise() {
     # Only the stock init respawn entry is allowed to supervise. No service
     # invocation can create duplicate persistent supervisors.
     [ "$(gf_proc_parent "$$")" = 1 ] || die "supervisor must be launched by init"
     mkdir -p "$RUN"
+    controller_epoch=$(gf_identity "$") || exit 1
+    atomic "$RUN/gateway-failover.controller" "$controller_epoch" || exit 1
     trap 'rm -f "$MONITOR_ACTIVE"' EXIT
     trap 'exit 0' HUP INT TERM
     selected=none
     while :; do
+        if controller_dispatch_one "$controller_epoch"; then continue; fi
         if gf_admin_waiting_present "$RUN"; then
-            sleep 1; continue
+            controller_pause 1; continue
         fi
         requested=$(cat "$MONITOR_REQUEST" 2>/dev/null) || requested=none
         case "$requested" in
@@ -514,21 +640,21 @@ supervise() {
                         if [ -f "$DATA/gateway-failover/wan-led.conf" ]; then
                             "$0" wan-led-refresh supervised >/dev/null 2>&1 || :
                         fi
-                        sleep 5; continue
+                        controller_pause 5; continue
                     fi
                 fi
-                sleep 1; continue;;
+                controller_pause 1; continue;;
         esac
         if snapshot=$("$0" runner-policy); then
             set -- $snapshot
             expected_mode=$requested
             [ "$requested" != lab-recover ] || expected_mode=lab
             if [ "$1" != "$expected_mode" ]; then
-                rm -f "$MONITOR_ACTIVE"; selected=none; sleep 2; continue
+                rm -f "$MONITOR_ACTIVE"; selected=none; controller_pause 2; continue
             fi
             delay=$2
         else
-            rm -f "$MONITOR_ACTIVE"; selected=none; sleep 2; continue
+            rm -f "$MONITOR_ACTIVE"; selected=none; controller_pause 2; continue
         fi
         # Lab recovery restores an already-established fallback after reboot
         # without ever initiating automatic takeover or failback transitions.
@@ -537,29 +663,29 @@ supervise() {
             pending_rc=0
             "$0" boot-fallback-pending supervised >/dev/null 2>&1 || pending_rc=$?
             if [ "$pending_rc" -eq 75 ]; then
-                sleep 2; continue
+                controller_pause 2; continue
             elif [ "$pending_rc" -eq 0 ]; then
                 rc=0
                 "$0" boot-fallback-l3 supervised || rc=$?
                 if [ "$rc" -eq 75 ]; then
-                    sleep 10; continue
+                    controller_pause 10; continue
                 elif [ "$rc" -eq 0 ]; then
                     "$0" clear-lab-recover-request supervised >/dev/null 2>&1 || :
                     "$0" wan-led-refresh supervised >/dev/null 2>&1 || :
-                    sleep 2; continue
+                    controller_pause 2; continue
                 else
                     logger -t ax53-failover "supervised lab fallback boot L3 blocked (rc=$rc)" 2>/dev/null || :
-                    sleep 15; continue
+                    controller_pause 15; continue
                 fi
             else
                 # A failed check is not proof that a durable recovery has
                 # finished. Preserve the request while its journal is pending.
                 if gf_journal_pending "$JOURNAL"; then
                     logger -t ax53-failover "lab boot recovery not ready; pending journal retained" 2>/dev/null || :
-                    sleep 15; continue
+                    controller_pause 15; continue
                 fi
                 "$0" clear-lab-recover-request supervised >/dev/null 2>&1 || :
-                sleep 2; continue
+                controller_pause 2; continue
             fi
         fi
         # A new/restarted supervisor must requalify before advertising an
@@ -573,19 +699,19 @@ supervise() {
                 "$0" boot-fallback-pending supervised >/dev/null 2>&1 || pending_rc=$?
             fi
             if [ "$pending_rc" -eq 75 ]; then
-                sleep 2; continue
+                controller_pause 2; continue
             elif [ "$pending_rc" -eq 0 ]; then
                 rc=0
                 "$0" boot-fallback-l3 supervised || rc=$?
                 if [ "$rc" -eq 75 ]; then
-                    sleep 10; continue
+                    controller_pause 10; continue
                 elif [ "$rc" -ne 0 ]; then
                     logger -t ax53-failover "supervised fallback boot L3 blocked (rc=$rc)" 2>/dev/null || :
-                    sleep 15; continue
+                    controller_pause 15; continue
                 fi
             fi
             if [ "$requested" = auto ] && ! "$0" boot-check supervised; then
-                sleep 15; continue
+                controller_pause 15; continue
             fi
             identity=$(gf_identity "$$") || exit 1
             atomic "$MONITOR_ACTIVE" "$identity $requested"
@@ -593,13 +719,13 @@ supervise() {
         fi
         # The one-shot tick owns the common network lock. A child surviving
         # a supervisor crash cannot overlap any new mutation.
-        if "$0" "tick-$requested" supervised; then sleep "$delay"
+        if "$0" "tick-$requested" supervised; then controller_pause "$delay"
         else
             rc=$?
-            if [ "$rc" -eq 75 ]; then sleep 2
+            if [ "$rc" -eq 75 ]; then controller_pause 2
             else
                 logger -t ax53-failover "supervised tick blocked (rc=$rc)" 2>/dev/null || :
-                sleep 15
+                controller_pause 15
             fi
         fi
     done
@@ -695,6 +821,11 @@ network_revision() {
 }
 requested_command=${1:-}
 requested_argument=${2:-}
+# Keep legacy runner entrypoints as monitor requests once init owns scheduling.
+if [ -e "$RUN/gateway-failover.controller" ]; then
+    case "${1:-}" in run) set -- request-monitor observe;; run-auto) set -- request-monitor auto;; esac
+fi
+controller_admit "$@"
 case "${1:-}" in
     wan-led-policy)
         gf_led_bridge_policy "$DATA/gateway-failover/wan-led.conf" || die "invalid WAN LED policy"
