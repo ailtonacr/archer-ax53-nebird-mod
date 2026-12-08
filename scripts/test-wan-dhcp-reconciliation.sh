@@ -137,6 +137,20 @@ rm -f "$GF_RUN/wan.reconcile" "$GF_RUN/wan.lease"
 publish 00000016 bound '111 222' 192.168.0.90 192.168.0.1
 gf_wan_process_events
 assert_ip 192.168.0.90
+# Failure to clear a reconcile marker cannot acknowledge the event or apply
+# the following event over unfinished recovery evidence.
+(
+    gf_wan_reconcile_clear() { return 1; }
+    publish 00000017 renew '111 222' 192.168.0.91 192.168.0.1
+    publish 00000018 renew '111 222' 192.168.0.92 192.168.0.1
+    if gf_wan_process_events; then echo 'failed marker cleanup accepted' >&2; exit 1; fi
+    [ -f "$GF_RUN/wan.reconcile" ]
+    [ -f "$GF_RUN/dhcp-events/ev-00000017" ]
+    [ -f "$GF_RUN/dhcp-events/ev-00000018" ]
+    grep -Fq 'inet 192.168.0.91/24 ' "$tmp/wan"
+)
+gf_wan_process_events
+assert_ip 192.168.0.92
 # Exercise the actual udhcpc publisher and actual consumer together. Only
 # process identity and kernel I/O are adapted; the publisher's validation,
 # sequencing, serialization and event format are unmodified.
