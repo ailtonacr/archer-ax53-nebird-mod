@@ -541,7 +541,10 @@ controller_submit() {
 controller_has_requests() {
     local job
     for job in "$RUN/gateway-failover.queue"/request.*; do
-        [ -d "$job" ] && [ ! -L "$job" ] && [ ! -e "$job/result" ] && return 0
+        [ -d "$job" ] && [ ! -L "$job" ] && [ ! -e "$job/result" ] &&
+            [ ! -e "$job/started" ] &&
+            [ "$(cat "$job/controller" 2>/dev/null || :)" = "$controller_epoch" ] &&
+            [ "$(gf_owner_state "$job/caller")" = live ] && return 0
     done
     return 1
 }
@@ -819,12 +822,12 @@ network_revision() {
     [ "${#digest}" -eq 64 ] || return 1
     printf '%s\n' "$digest"
 }
-requested_command=${1:-}
-requested_argument=${2:-}
 # Keep legacy runner entrypoints as monitor requests once init owns scheduling.
 if [ -e "$RUN/gateway-failover.controller" ]; then
     case "${1:-}" in run) set -- request-monitor observe;; run-auto) set -- request-monitor auto;; esac
 fi
+requested_command=${1:-}
+requested_argument=${2:-}
 controller_admit "$@"
 case "${1:-}" in
     wan-led-policy)
@@ -1523,19 +1526,6 @@ case "${1:-}" in
         mkdir -p "$RUN"
         read_conf; load_state
         if [ "${2:-}" = --verify ]; then
-            rc=0
-            gf_lock_acquire "$LOCK" "$MAINTENANCE" || rc=$?
-            if [ "$rc" -eq 0 ]; then
-                trap 'gf_lock_release "$LOCK" || :' EXIT
-                trap 'exit 1' HUP INT TERM PIPE
-                snapshot=$(status_snapshot) || die "cannot collect status"
-                gf_lock_release "$LOCK" || die "cannot release network lock"
-                trap - EXIT
-                printf '%s\n' "$snapshot"
-            else
-                status_snapshot unverified
-            fi
-        elif [ "$(gf_lock_state "$LOCK")" = absent ] && [ ! -e "$MAINTENANCE" ] && [ ! -L "$MAINTENANCE" ]; then
             rc=0
             gf_lock_acquire "$LOCK" "$MAINTENANCE" || rc=$?
             if [ "$rc" -eq 0 ]; then
