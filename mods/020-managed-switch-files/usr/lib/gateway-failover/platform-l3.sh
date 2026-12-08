@@ -658,13 +658,16 @@ gf_wan_process_events() {
         esub=$(sed -n 's/^subnet=//p' "$evf" | head -n 1)
         egw=$(sed -n 's/^router=//p' "$evf" | head -n 1)
         edns=$(sed -n 's/^dns=//p' "$evf" | head -n 1)
-        rm -f "$evf"
 
-        # Ignore delayed callbacks from a previous/terminated udhcpc instance.
-        if [ -z "$cid" ] || [ "$cid" != "$active_id" ]; then
+        # Keep the event until the mutation/compensation finishes. If the
+        # controller is killed before the reconcile marker is written, the
+        # next controller must still see this event rather than lose it.
+        if [ -z "$cid" ] || [ "$cid" != "$active_id" ] ||
+            [ "$(gf_l3_wan_dhcp_identity 2>/dev/null || :)" != "$active_id" ] ||
+            [ "$iface" != "$GF_WAN" ]; then
+            rm -f "$evf" || return 1
             continue
         fi
-        [ "$iface" = "$GF_WAN" ] || continue
 
         case "$ev" in
             deconfig|leasefail|nak)
@@ -672,6 +675,7 @@ gf_wan_process_events() {
                 ;;
             bound|renew)
                 if [ -z "$eip" ] || [ -z "$esub" ] || [ -z "$egw" ] || ! pre=$(gf_mask_to_prefix "$esub"); then
+                    rm -f "$evf" || return 1
                     last_rc=1
                     continue
                 fi
@@ -684,6 +688,7 @@ gf_wan_process_events() {
                 [ "$rc" -eq 0 ] || last_rc="$rc"
                 ;;
         esac
+        rm -f "$evf" || return 1
     done
     return "$last_rc"
 }
