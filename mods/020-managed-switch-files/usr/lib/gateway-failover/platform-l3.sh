@@ -349,37 +349,20 @@ gf_l3_wan_active_load() {
 
 # Strict identity of controller-owned udhcpc: PID + proc start time + cmdline.
 gf_l3_wan_dhcp_pid() {
-    local pid recorded current
+    local pid recorded
     [ -f "$GF_RUN/udhcpc.pid" ] && [ ! -L "$GF_RUN/udhcpc.pid" ] || return 1
+    [ -f "$GF_RUN/udhcpc.identity" ] && [ ! -L "$GF_RUN/udhcpc.identity" ] || return 1
     pid=$(cat "$GF_RUN/udhcpc.pid" 2>/dev/null) || return 1
     case "$pid" in ''|0*|*[!0-9]*) return 1;; esac
-    [ "$pid" -gt 1 ] && [ -r "/proc/$pid/cmdline" ] || return 1
-    tr '\000' '\n' < "/proc/$pid/cmdline" | awk -v s="${GF_LIB_ROOT:-/usr/lib/gateway-failover}/wan-dhcp.script" -v wan="$GF_WAN" '
-        NR==1 && ($0=="udhcpc" || $0=="/sbin/udhcpc") {u=1}
-        previous=="-s" && $0==s {cb=1}
-        previous=="-i" && $0==wan {iface=1}
-        {previous=$0}
-        END {exit !(u && cb && iface)}' || return 1
-    if [ -f "$GF_RUN/udhcpc.identity" ] && [ ! -L "$GF_RUN/udhcpc.identity" ]; then
-        recorded=$(cat "$GF_RUN/udhcpc.identity" 2>/dev/null) || return 1
-        if command -v gf_identity >/dev/null 2>&1; then
-            current=$(gf_identity "$pid" 2>/dev/null) || return 1
-            [ "$current" = "$recorded" ] || return 1
-        fi
-    fi
+    [ "$pid" -gt 1 ] || return 1
+    recorded=$(cat "$GF_RUN/udhcpc.identity" 2>/dev/null) || return 1
+    gf_wan_client_matches "$pid" "$recorded" || return 1
     printf '%s\n' "$pid"
 }
 
 gf_l3_wan_dhcp_identity() {
-    local pid
-    pid=$(gf_l3_wan_dhcp_pid) || return 1
-    if [ -f "$GF_RUN/udhcpc.identity" ] && [ ! -L "$GF_RUN/udhcpc.identity" ]; then
-        cat "$GF_RUN/udhcpc.identity"
-    elif command -v gf_identity >/dev/null 2>&1; then
-        gf_identity "$pid"
-    else
-        printf '%s 0\n' "$pid"
-    fi
+    gf_l3_wan_dhcp_pid >/dev/null || return 1
+    cat "$GF_RUN/udhcpc.identity"
 }
 
 # A process that no longer exists, has been reaped/reused, or is a zombie
@@ -482,8 +465,17 @@ gf_l3_wan_dhcp_start() {
     # Keep the actual client in foreground mode but start it asynchronously.
     # BusyBox -b may acquire a lease before daemonizing and change its PID
     # after the bound callback; a single PID for its lifetime avoids this.
-    /sbin/udhcpc -f -p "$GF_RUN/udhcpc.pid" -s "$lib/wan-dhcp.script" \
-        -i "$GF_WAN" -t 10 -T 2 -A 5 </dev/null >/dev/null 2>&1 &
+    # Publish the child's identity before exec: an immediate DHCP offer or
+    # deconfig callback must never precede the controller's ownership record.
+    (
+        wait_identity=0
+        until [ -f "$GF_RUN/udhcpc.identity" ]; do
+            [ "$wait_identity" -lt 5 ] || exit 1
+            wait_identity=$((wait_identity+1)); sleep 1
+        done
+        exec /sbin/udhcpc -f -p "$GF_RUN/udhcpc.pid" -s "$lib/wan-dhcp.script" \
+            -i "$GF_WAN" -t 10 -T 2 -A 5
+    ) </dev/null >/dev/null 2>&1 &
     pid=$!
     id=$(gf_identity "$pid" 2>/dev/null) || return 1
     if ! printf '%s\n' "$id" > "$GF_RUN/udhcpc.identity.tmp" ||
