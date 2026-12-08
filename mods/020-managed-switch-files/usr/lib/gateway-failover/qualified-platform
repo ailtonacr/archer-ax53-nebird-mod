@@ -425,7 +425,11 @@ case "$1" in
             rtl_verify primary "$control" && gf_probe_verify;;
     verify-takeover)
         profile_matches && rtl_verify fallback "$control" && gf_probe_available &&
-            { gf_l3_verify || gf_l3_verify_lease_lost; } &&
+            { gf_l3_verify || {
+                # A stable fallback can degrade later. A pending takeover or
+                # compensation must not be committed without a working lease.
+                gf_journal_is "$DATA/journal" stable:FAILOVER && gf_l3_verify_lease_lost
+            }; } &&
             "$QUAL" verify-native-services-off && "$QUAL" verify-l3-fallback;;
     primary-ready-isolated) "$QUAL" verify-primary-ready-isolated;;
     verify-primary-forwarding) "$QUAL" verify-primary-forwarding;;
