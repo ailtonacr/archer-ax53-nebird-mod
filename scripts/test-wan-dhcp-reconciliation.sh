@@ -194,3 +194,84 @@ GF_LIB_ROOT="$stage" GF_DATA_ROOT="$tmp/data" GF_RUN_ROOT="$tmp/runroot" \
 assert_ip 192.168.0.91
 echo 'OK: staged udhcpc publisher to real reconciler event integration'
 echo 'OK: real lease reconciler with private kernel adapter: renew, address change, loss, delayed callback, partial failure and reacquire'
+
+
+# Runtime supervision: no work on a healthy idle client; an absent client
+# or torn application must be cleaned before a new acquisition starts.
+(
+    GF_RUN="$tmp/supervision"
+    mkdir -p "$GF_RUN/dhcp-events"
+    : > "$tmp/supervision.trace"
+    gf_l3_wan_dhcp_pid() { [ -e "$GF_RUN/client" ]; }
+    gf_l3_wan_dhcp_stop() {
+        printf 'stop\n' >> "$tmp/supervision.trace"
+        [ "${STOP_FAIL:-0}" = 0 ] || return 1
+        rm -f "$GF_RUN/client"
+    }
+    gf_wan_deconfig_apply() {
+        printf 'deconfig\n' >> "$tmp/supervision.trace"
+        rm -f "$GF_RUN/wan.reconcile"
+    }
+    gf_l3_wan_dhcp_start() {
+        printf 'start\n' >> "$tmp/supervision.trace"
+        : > "$GF_RUN/client"
+    }
+    gf_wan_process_events() { printf 'drain\n' >> "$tmp/supervision.trace"; }
+    gf_wan_runtime_work_pending
+    gf_wan_service_runtime
+    [ "$(cat "$tmp/supervision.trace")" = "$(printf 'stop\ndeconfig\nstart\ndrain')" ]
+    if gf_wan_runtime_work_pending; then exit 1; fi
+    : > "$GF_RUN/wan.reconcile"
+    : > "$tmp/supervision.trace"
+    gf_wan_runtime_work_pending
+    STOP_FAIL=1
+    if gf_wan_service_runtime; then exit 1; fi
+    [ "$(cat "$tmp/supervision.trace")" = stop ]
+    [ -e "$GF_RUN/wan.reconcile" ]
+    STOP_FAIL=0
+    : > "$tmp/supervision.trace"
+    gf_wan_service_runtime
+    [ "$(cat "$tmp/supervision.trace")" = "$(printf 'stop\ndeconfig\nstart\ndrain')" ]
+)
+# Read errors are not proof of absent IPv4.
+(
+    gf_ip() { return 2; }
+    if gf_wan_ipv4_empty; then exit 1; fi
+    gf_ip() { printf 'inet 192.168.0.32/24 scope global eth1.4094\n'; }
+    if gf_wan_ipv4_empty; then exit 1; fi
+    gf_ip() { return 0; }
+    gf_wan_ipv4_empty
+)
+# Queue cleanup preserves the publisher flock inode across generations.
+(
+    GF_RUN="$tmp/reset-queue"
+    mkdir -p "$GF_RUN/dhcp-events"
+    : > "$GF_RUN/dhcp-events/.seq.lock"
+    printf '1\n' > "$GF_RUN/dhcp-events/.seq"
+    : > "$GF_RUN/dhcp-events/ev-00000001"
+    before=$(stat -c %i "$GF_RUN/dhcp-events/.seq.lock")
+    gf_wan_queue_reset
+    [ "$(stat -c %i "$GF_RUN/dhcp-events/.seq.lock")" = "$before" ]
+    [ ! -e "$GF_RUN/dhcp-events/.seq" ] && [ ! -e "$GF_RUN/dhcp-events/ev-00000001" ]
+)
+# Exercise real process identity and termination on a harmless private child.
+# Override only the executable match predicate; never signal a host daemon.
+(
+    . "$root/mods/020-managed-switch-files/usr/lib/gateway-failover/process-lock.sh"
+    sleep 60 &
+    fixture_pid=$!
+    trap 'kill "$fixture_pid" 2>/dev/null || :; wait "$fixture_pid" 2>/dev/null || :' EXIT
+    fixture_id=$(gf_identity "$fixture_pid")
+    gf_wan_client_matches() {
+        [ "$1" = "$fixture_pid" ] && [ "$2" = "$fixture_id" ] &&
+            [ "$(gf_identity "$1" 2>/dev/null || :)" = "$2" ]
+    }
+    kill() { return 1; }
+    if gf_wan_client_stop "$fixture_pid" "$fixture_id"; then exit 1; fi
+    unset -f kill
+    gf_wan_client_stop "$fixture_pid" "$fixture_id"
+    wait "$fixture_pid" 2>/dev/null || :
+    gf_wan_client_exited "$fixture_pid" "$fixture_id"
+    trap - EXIT
+)
+echo 'OK: runtime DHCP repair, read errors, queue inode and private process lifecycle'
