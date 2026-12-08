@@ -142,12 +142,18 @@ echo healthy > "$GF_DATA_ROOT/probe"
 if sh "$CLI" manual-return --confirmed-local-lab; then exit 1; fi
 echo ready > "$GF_DATA_ROOT/probe"
 if sh "$CLI" manual-return; then exit 1; fi
+: > "$GF_DATA_ROOT/compensated-return"
+rc=0
+sh "$CLI" manual-return --confirmed-local-lab || rc=$?
+[ "$rc" -eq 42 ]
+grep -qx stable:FAILOVER "$GF_DATA_ROOT/gateway-failover/journal"
+rm "$GF_DATA_ROOT/compensated-return"
 sh "$CLI" manual-return --confirmed-local-lab
 echo healthy > "$GF_DATA_ROOT/probe"
 grep -qx stable:NORMAL "$GF_DATA_ROOT/gateway-failover/journal"
 sh "$CLI" authorize-auto --validated-local-lab
 sh "$CLI" set-auto
-sh "$CLI" status | grep -qx 'commissioned=yes'
+sh "$CLI" status --verify | grep -qx 'commissioned=yes'
 # Only fixture copies of the LED renderer/daemon identity are substituted.
 # The real policy runner must reuse exactly one qualified probe.
 cat >> "$GF_LIB_ROOT/wan-led-bridge.sh" <<'EOF'
