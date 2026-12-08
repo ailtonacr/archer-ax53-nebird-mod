@@ -250,7 +250,7 @@ gf_health_fetch_ex() (
         hdr_status=$(cat "$tmp/err" 2>/dev/null || :)
         # A 403 cannot prove the peer is old: never turn an authentication
         # failure into an automatic protocol downgrade.
-        if printf '%s\n' "$hdr_status" | grep -Eq '403|Forbidden'; then
+        if printf '%s\n' "$hdr_status" | grep -Eq 'HTTP/[0-9.]+[[:space:]]+403([[:space:]]|$)|server returned error:[[:space:]]+403([[:space:]]|$)'; then
             exit 10
         fi
         exit 12
