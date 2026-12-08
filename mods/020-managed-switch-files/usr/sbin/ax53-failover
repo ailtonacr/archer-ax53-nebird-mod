@@ -466,7 +466,12 @@ tick() {
             fi;;
         auto)
             case "$action" in
-                takeover|return) transition "$action";;
+                takeover|return)
+                    rc=0
+                    transition "$action" || rc=$?
+                    # Compensation is a verified stable state for the monitor,
+                    # but the manual command still returns 42 to the operator.
+                    [ "$rc" -eq 0 ] || [ "$rc" -eq 42 ] || return "$rc";;
                 none)
                     if [ "$tick_source" = supervised ]; then
                         publish_supervised_led_sample "$probe" "$last" ||
