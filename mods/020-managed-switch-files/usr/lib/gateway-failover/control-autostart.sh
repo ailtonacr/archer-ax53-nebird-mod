@@ -95,11 +95,16 @@ gf_control_boot_ready() {
 # not just the narrower ASIC ownership identity. Authentication credentials
 # are independent of physical topology; the intent must survive key rotation.
 gf_control_boot_digest() (
-    local d="$1" f h digest inputs
+    local d="$1" f h digest inputs version=AX53-CONTROL-BOOT-V4 key_file=""
+    # Read compatibility only for a pending intent from older firmware.
+    if [ "${2:-}" = legacy ]; then
+        version=AX53-CONTROL-BOOT-V3
+        key_file=control.key
+    fi
     inputs=$(
         {
-            printf '%s\n' AX53-CONTROL-BOOT-V4
-            for f in board.conf config native-l3-boot.conf offload-boot.conf control-autostart.conf ../managed-switch/config; do
+            printf '%s\n' "$version"
+            for f in board.conf config native-l3-boot.conf offload-boot.conf control-autostart.conf $key_file ../managed-switch/config; do
                 h=$(gf_txn_hash "$d/$f") || exit 1
                 printf '%s=%s\n' "$f" "$h"
             done
@@ -111,6 +116,14 @@ gf_control_boot_digest() (
     [ "${#digest}" -eq 64 ] || return 1
     printf '%s\n' "$digest"
 )
+# Compare an existing record without rewriting its historical evidence.
+gf_control_boot_intent_matches() {
+    local data="$1" record="$2" boot="$3" digest
+    digest=$(gf_control_boot_digest "$data") || return 1
+    [ "$record" = "$digest $boot" ] && return 0
+    digest=$(gf_control_boot_digest "$data" legacy) || return 1
+    [ "$record" = "$digest $boot" ]
+}
 gf_control_boot_intent_read() {
     local file="$1" digest boot extra
     if [ ! -e "$file" ] && [ ! -L "$file" ]; then echo none; return 0; fi
