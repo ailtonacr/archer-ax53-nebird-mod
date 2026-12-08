@@ -246,7 +246,7 @@ gf_health_fetch_ex() (
 
     mac=$(gf_hmac "$key" "GF3 request $nonce $peer_id") || exit 10
     url="http://$peer_ip:18765/cgi-bin/health?proto=GF3&nonce=$nonce&mac=$mac"
-    if ! (ulimit -f 1 && timeout --foreground -k 1 7 wget -Y off -q -O "$tmp/response" "$url" 2>"$tmp/err"); then
+    if ! (ulimit -f 1 && timeout --foreground -k 1 7 wget -Y off -O "$tmp/response" "$url" 2>"$tmp/err"); then
         hdr_status=$(cat "$tmp/err" 2>/dev/null || :)
         # A 403 cannot prove the peer is old: never turn an authentication
         # failure into an automatic protocol downgrade.
