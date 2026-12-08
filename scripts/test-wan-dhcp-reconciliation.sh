@@ -275,3 +275,47 @@ echo 'OK: real lease reconciler with private kernel adapter: renew, address chan
     trap - EXIT
 )
 echo 'OK: runtime DHCP repair, read errors, queue inode and private process lifecycle'
+
+
+# A callback that had already authenticated its parent before waiting on
+# the sequence lock must not publish after a new client generation starts.
+(
+    GF_RUN="$tmp/race-root/ax53-fallback"
+    mkdir -p "$GF_RUN/dhcp-events"
+    : > "$GF_RUN/dhcp-events/.seq.lock"
+    printf '111 222\n' > "$tmp/race-root/active"
+    cat > "$stage/process-lock.sh" <<'EOF'
+gf_proc_parent() { printf '111\n'; }
+gf_identity() { [ "$1" = 111 ] && printf '111 222\n'; }
+EOF
+    cat > "$stage/platform-l3.sh" <<'EOF'
+gf_l3_load() { GF_WAN_MODE=dhcp GF_WAN=eth1.4094; }
+gf_l3_wan_dhcp_identity() {
+    cat "$GF_RUN_ROOT/active" || return 1
+    : > "$GF_RUN_ROOT/entered"
+}
+EOF
+    exec 9<>"$GF_RUN/dhcp-events/.seq.lock"
+    flock -x 9
+    (
+        exec 9>&-
+        GF_LIB_ROOT="$stage" GF_DATA_ROOT="$tmp/data" GF_RUN_ROOT="$tmp/race-root" \
+            GF_CLOCK_FILE="$tmp/uptime" GF_CLI_PATH="$tmp/no-cli" interface=eth1.4094 \
+            ip=192.168.0.91 subnet=255.255.255.0 router=192.168.0.1 lease=3600 \
+            sh "$stage/wan-dhcp.script" renew
+    ) &
+    callback_pid=$!
+    trap 'exec 9>&-; wait "$callback_pid" 2>/dev/null || :' EXIT
+    n=0
+    until [ -e "$tmp/race-root/entered" ]; do
+        [ "$n" -lt 5 ] || exit 1
+        n=$((n+1)); sleep 1
+    done
+    printf '333 444\n' > "$tmp/race-root/active"
+    exec 9>&-
+    wait "$callback_pid"
+    [ ! -e "$GF_RUN/dhcp-events/.seq" ]
+    [ -z "$(find "$GF_RUN/dhcp-events" -name 'ev-*' -print)" ]
+    trap - EXIT
+)
+echo 'OK: delayed DHCP publisher discarded after generation changes while waiting'
