@@ -368,6 +368,7 @@ case "${1:-}" in
             gf_l3_wan_dhcp_stop
         fi
         exit $?;;
+    preflight-local) "$QUAL" preflight-local; exit $?;;
     preflight) preflight || fail "board/readback/control/L3 qualification incomplete"; exit 0;;
     recover-isolated|recover-primary)
         export GF_RECOVERY_ACTIVE=1
