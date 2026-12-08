@@ -906,4 +906,26 @@ com seus gates próprios.
 
 Revisão ponta a ponta verificou: (1) após o boot, o supervisor respawn do init agenda mutações e mudanças administrativas; workers síncronos adquirem o lock de rede, preservando serialização com ax53-switch/escritores conhecidos; pedidos carregam argv/stdout/stderr/RC e geração PID/start-time, com geração obsoleta recusada e sem replay em reinício; o caminho pré-supervisor é síncrono e opera sob o mesmo lock. (2) O callback udhcpc é somente publisher; geração e publicação da fila são serializadas; consumidor exige identidade viva, verifica deadline, estado/journal e propriedade real antes de alterar kernel; atualização de lease verifica endereços/rotas antes do recibo aplicado; perda de callback é recuperada por deadline monotônico, e recibo Build13 sem `expires_at` não é adotado como DHCP válido. (3) Transições e recuperação mantêm intent/journal em falha; lock morto não é prova de descendentes encerrados; recuperação manual continua explícita e fail-closed. (4) Boot NORMAL/preflight-local não depende de autenticação GF3; modo auto mantém qualificação/HMAC. (5) GF3 mantém chave/nonce atuais, identidade de papel estável separada do transporte, não faz downgrade por 403 e trata disponibilidade como dado autenticado separado.
 
-Resultado de software: **B01/B02 Concluídos para geração de candidato desarmado**, sem transferir evidência Build13. Não foram executados nesta rodada BusyBox ARMv7 1.19.4 do código atual, peer OpenWrt físico, exclusividade contra binários/writers desconhecidos, PHY/ASIC, tráfego, cold boot ou recovery independente. Esses itens permanecem A07/A10–A13/A15/A17, B03/B04 e D01–D07 conforme sua classificação; nenhum resultado mock os conclui. Build14 ainda exige congelamento B06, build C01 e reextração C02 antes da entrega.
+Resultado de software: **B01/B02 Concluídos para geração de candidato desarmado**, sem transferir evidência Build13. Não foram executados nesta rodada BusyBox ARMv7 1.19.4 do código atual, peer OpenWrt físico, exclusividade contra binários/writers desconhecidos, PHY/ASIC, tráfego, cold boot ou recovery independente. Esses itens permanecem A07/A10–A13/A15/A17, B03/B04 e D01–D07 conforme sua classificação; nenhum resultado mock os conclui.
+
+## Build14 — candidato offline (2026-12-08)
+
+Frozen source commit `ca2ab5320f131f4e6bc6820ac9821926c7a0f8ab`, Build 14,
+branch `feat/managed-switch-router-on-a-stick`; archive SHA256
+`0036915a2eb5a488997ae36f439b9a09fa2fad73571d74956999755b935c7089`,
+stock SHA256 `5051c0bb46513b3878df9d8c79ad74c51c29dcd411aaf59e20d6c8343a49fdcf`,
+toolchain `sha256:70eeb9accaa839cddfe1a49225ed6f22f5446917038d4a55c2c1e01fde03b1b7`.
+Build command ran in Docker with network disabled, RC=0, 154.049s, OOM=0.
+
+Output: `/home/ailton/projects/router_turbo/ax53-final-build14-ca2ab53/output/Archer-AX53-Failover-final.bin`,
+39,981,842 bytes, SHA256
+`e10d70d583bfb026e005fd571399c75701f7b0992b9a306e0ef0010cb3656990`.
+Independent verification ran a fresh pinned container and independently
+unpacked both candidate and stock from the frozen inputs; result
+`BUILD14_INDEPENDENT_VERIFY_PASS`, `VERIFY_RC=0` in
+`/tmp/opencode/ax53-build14-independent-verify-final.log`. Header offset 28
+is `5072`; UBI is `39,976,960 / 44,040,192` bytes; kernel and `qca-ssdk.ko`
+match stock bit-for-bit; Build14 identity, runtime source copies, timeout
+ARM receipt, public key and disarmed defaults were checked. This is a software
+candidate only: not flashed, installed or physically qualified. Install gate
+still requires B03 and authorized isolated recovery; production requires A–D.

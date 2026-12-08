@@ -1,6 +1,6 @@
 # AX53 — Checklist de implementação e homologação do failover
 
-Atualizado: 2026-12-07. Branch: feat/managed-switch-router-on-a-stick. Build9 instalado, baseline/LED físico validados; Build10 código de persistência e boot automático desarmado implementado/testado offline, sem novo artefato.
+Atualizado: 2026-12-08. Branch: feat/managed-switch-router-on-a-stick. Build9 e baseline/LED físico são evidência histórica. Build14 é candidato offline, desarmado, não instalado nem homologado.
 
 **Build14 — revisão de software no `bf0556d` (2026-12-08):** B01 e B02 foram
 concluídos para o escopo de software após a suíte integral Docker RC=0 e
@@ -8,11 +8,10 @@ revisão dos caminhos de supervisão, mutação, deadline DHCP, recuperação,
 GF3 e boot. Log atual:
 `/tmp/opencode/ax53-suite-bf0556d-review.log` (`TEST_RC=0`, `HOST_RC=0`).
 Build13 permanece evidência histórica e não contém o código atual. B05 foi
-atualizado para esta revisão; B06 (freeze Build14) e C01/C02 ainda dependem
-da preparação, compilação e reextração independentes. A decisão de fases de
-06/12 permite os critérios que realmente requerem ARM/peer/PHY/bancada ficarem
-pendentes para um candidato desarmado; nenhum mock ou build conclui instalação
-ou produção.
+atualizado. Build14 já foi congelado, compilado e verificado por reextração
+independente (B06/C01/C02 concluídos abaixo). A decisão de fases de 06/12
+mantém pendentes os critérios que realmente requerem ARM/peer/PHY/bancada;
+o candidato não foi instalado nem homologado.
 
 **Revisão dos gates diferidos para o candidato Build14 (sem promover status):**
 A07 (mapa Linux e tráfego), A10 (readback autoritativo e VIDs omitidos),
@@ -95,14 +94,14 @@ Os critérios A/B preservados permanecem no tracker, com fase definida pela deci
 | B03 | Pendente | Plano e acesso de recovery independente | SSH Ubuntu e AX53 recuperados via host-ssh dependem do Proxmox/VM100; não constituem recovery independente. Recovery Kit montado em `~/projects/router_turbo/ax53-recovery-kit/` (`stock.bin`, `ax53_recovery.pub`, backup protegido `ax53-build2-config-backup.tar.gz` SHA256 `74262387e573d2fb9c9ca5850d4f4079d087e55e0c67a8b4a5abe33cfe91ecb7`, `RECOVERY-README.txt` e `SHA256SUMS` verificados), além do roteiro em `docs/BENCH-QUALIFICATION-RUNBOOK.md` (Bloco 1). Faltam: copiar o `.bin` do Build 2 para a estação externa e validar acesso/TFTP físico em LAN2–4 sem Proxmox. |
 | B04 | Pendente | Validar bancada física | Sequência agrupada de bancada de homologação (A07, A10–A15, A17 sem tocar trunk ativo sem B03) documentada em `docs/BENCH-QUALIFICATION-RUNBOOK.md` (Bloco 2); execução física pendente. Reorganização aprovada e aplicada: runtime integrado em D01–D06; provas pré-build independentes continuam obrigatórias. |
 | B05 | Concluído | Documentação e rastreabilidade final | Build14 software: critérios B01/B02 e decisão de três fases atualizados em CHECKLIST.md e GATEWAY-FAILOVER.md; Obsidian `Infraestrutura/Homelab/Redes/ax53-gf3-revisao-2026-12-07.md` e nota AI Memory atualizados com evidência atual. A suite integral RC=0, revisão dos fluxos e pendências ARM/físicas são discriminadas, sem herdar aceite Build13. Runbook de laboratório e D01–D07 continuam sendo os critérios de instalação/produção; nenhum teste físico alegado. |
-| B06 | Pendente | Congelar candidato final | **Build13 congelado (07/12/2026):** workspace `~/projects/router_turbo/ax53-final-build13-ab18f76` a partir do commit `ab18f7614b6a6aea608ff183b288e22acaee81d1`, archive SHA256 `da2910942b98b70c06dc9e9c66075dc9f107dc7a425f7edee5381cc7676b6a93`, toolchain imutável `sha256:70eeb9accaa839cddfe1a49225ed6f22f5446917038d4a55c2c1e01fde03b1b7`, base stock `5051c0bb...` e recibo ARM `a94f2e6b...`, sem rede. **Build14:** congelamento do novo HEAD ainda pendente; manifesto Build13 não qualifica a revisão atual. |
+| B06 | Concluído | Congelar candidato final | **Build14 congelado antes do build:** workspace `/home/ailton/projects/router_turbo/ax53-final-build14-ca2ab53`, commit `ca2ab5320f131f4e6bc6820ac9821926c7a0f8ab`, tree `975da942aedb3f026b332297d663289ba624601d`, `source.tar` SHA256 `0036915a2eb5a488997ae36f439b9a09fa2fad73571d74956999755b935c7089`, Build 14/context schema 2. Stock SHA256 `5051c0bb46513b3878df9d8c79ad74c51c29dcd411aaf59e20d6c8343a49fdcf`; public key SHA256 `ddbf456f710a755ad6f6a52d462557c424b94a8035a9773bd93cb9c8925c2931`; timeout receipt `a94f2e6bfdae51ab9ed1c53153658f1017d9fdcc7198f474ae725dcaa295c8c0`; pinned image `sha256:70eeb9accaa839cddfe1a49225ed6f22f5446917038d4a55c2c1e01fde03b1b7`. `build-context.py verify` e `package-timeout.py verify` passaram antes do build. |
 
 ## C — Build final (somente após A/B concluídos)
 
 | ID | Status | Trabalho | Evidência atual / critério para concluir |
 | --- | --- | --- | --- |
-| C01 | Pendente | Gerar firmware final uma vez | **Build13 gerado em 2026-12-07 UTC com RC=0:** `/home/ailton/projects/router_turbo/ax53-final-build13-ab18f76/output/Archer-AX53-Failover-final.bin` (`39981842` bytes, SHA256 `fa31030d1a2a88b08e69a1551cb70a8cb249c4397d4d65b01d64b25235c39d82`, versão `1.7.1-switch mod Build 13`, commit `ab18f7614b6a6aea608ff183b288e22acaee81d1`, `duration_s=133.56s`, `OOM=0`, `--network=none`). **Candidato pronto para instalação manual; NÃO instalado nem homologado (`B03`/`D01–D07` obrigatórios).** **Build14:** ainda não gerado; artefato acima é histórico e não contém GF3 nem os fixes atuais. |
-| C02 | Pendente | Verificação independente da imagem final | **Build13 verificado por reextração independente (`BUILD13_INDEPENDENT_VERIFY_PASS`, RC=0):** SHA256 `fa31030d1a2a88b08e69a1551cb70a8cb249c4397d4d65b01d64b25235c39d82`, header `5072`, UBI `39976960/44040192` (`4063232` bytes de folga), kernel stock (`50fc8998...`) e `qca-ssdk.ko` stock (`f7f8c296...`) preservados bitwise, `soft_ver:1.7.1-switch mod Build 13`, `/etc/managed-switch-build`, `/usr/bin/timeout` (`838e749d...`), `authorized_keys` (`ddbf456f...`), `/usr/lib/gateway-failover/wan-dhcp.script` (0755), scripts Build13 idênticos à fonte congelada, `AX53_WAN_DHCP_OWNERSHIP_GUARD` nos 5 scripts WAN DHCPv4/DHCPv6, `AX53_FALLBACK_NETIFD_BOOT_V1`, `AX53_NATIVE_L3_BOOT_POLICY` e defaults desarmados (`enabled=0`, `mode=disabled`, `auto_return=0`, sem `board.conf`/`control.key`). Não equivale a homologação física (`D01–D07`). **Build14:** reextração e verificação pendentes; a evidência acima só se refere ao Build13. |
+| C01 | Concluído | Gerar firmware final uma vez | **Build14 gerado em Docker offline `--network none`:** `/home/ailton/projects/router_turbo/ax53-final-build14-ca2ab53/output/Archer-AX53-Failover-final.bin`, `39981842` bytes, SHA256 `e10d70d583bfb026e005fd571399c75701f7b0992b9a306e0ef0010cb3656990`, header `5072`, `soft_ver:1.7.1-switch mod Build 14`, source commit `ca2ab5320f131f4e6bc6820ac9821926c7a0f8ab`, `duration_s=154.049`, OOM/OOM-kill=0. Telemetria `output/telemetry/summary.json`; execução `sh build-command.sh`, `BUILD_RC=0`. Candidato desarmado; não instalado nem homologado. |
+| C02 | Concluído | Verificação independente da imagem final | `scripts/verify-build14-independent.sh` executado em novo container `--network none`, extraindo novamente firmware e stock em árvores distintas: `BUILD14_INDEPENDENT_VERIFY_PASS`, `VERIFY_RC=0`, log `/tmp/opencode/ax53-build14-independent-verify-final.log`. Firmware SHA256 `e10d70d...`, `39981842` bytes, header `5072`; UBI `39976960/44040192` (folga `4063232`), LEB `126976`, 17 kernel PEBs, kernel bitwise igual ao stock (`50fc8998...`), `qca-ssdk.ko` igual ao stock (`f7f8c296...`), timeout ARM `838e749d...` e receipt/licença, public key, identity Build14/source commit, scripts DHCP/GF3/controlador byte-a-byte e defaults desarmados sem `board.conf`/`control.key`. A aprovação C02 não conclui instalação/homologação física; B03/D01–D07 permanecem pendentes. |
 
 ## D — Homologação da imagem final (após C, laboratório antes de produção)
 
