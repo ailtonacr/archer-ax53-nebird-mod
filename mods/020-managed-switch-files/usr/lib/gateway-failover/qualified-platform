@@ -25,6 +25,8 @@ fail() { echo "AX53 platform: $*" >&2; exit 1; }
 QUAL="$LIB/board-qualification"
 GF_TXN_ASIC_STATE=""
 GF_TXN_WAN_TRIAL_VERIFIED=0
+GF_TXN_WAN_TRIAL_OWNER=""
+GF_TXN_WAN_TRIAL_TS=""
 GF_BQ_CONFIG_LOADED=0
 GF_BQ_PREFLIGHT_LAYOUT=""
 
@@ -87,6 +89,25 @@ preflight() {
 
 rtl_invalidate_asic() {
     GF_TXN_ASIC_STATE=""
+    GF_TXN_WAN_TRIAL_VERIFIED=0
+    GF_TXN_WAN_TRIAL_OWNER=""
+    GF_TXN_WAN_TRIAL_TS=""
+}
+
+wan_trial_evidence_fresh() {
+    local ctrl="$1" lock_owner="" now=""
+    [ "${GF_TXN_WAN_TRIAL_VERIFIED:-0}" = 1 ] || return 1
+    [ "${GF_TXN_ASIC_STATE:-}" = wan-test ] || return 1
+    gf_journal_is "$DATA/journal" pending:return || return 1
+    gf_lock_owned_by_ancestor "$RUN/ax53-network.lock" || return 1
+    lock_owner=$(cat "$RUN/ax53-network.lock/owner" 2>/dev/null || :)
+    [ -n "$lock_owner" ] && [ "${GF_TXN_WAN_TRIAL_OWNER:-}" = "$ctrl:pending:return:$lock_owner" ] || return 1
+    now=$(gf_poll_now 2>/dev/null || :)
+    LC_ALL=C awk -v t0="${GF_TXN_WAN_TRIAL_TS:-}" -v t1="$now" 'BEGIN {
+        if (t0 !~ /^[0-9]+([.][0-9]+)?$/ || t1 !~ /^[0-9]+([.][0-9]+)?$/) exit 1
+        if (t1 + 0 < t0 + 0) exit 1
+        exit (int(((t1 - t0) * 1000) + 0.5) < 3000 ? 0 : 1)
+    }' </dev/null 2>/dev/null
 }
 
 rtl_classify() {
@@ -551,17 +572,30 @@ case "$1" in
     verify-primary-forwarding) "$QUAL" verify-primary-forwarding;;
     verify-primary-wan)
         GF_TXN_WAN_TRIAL_VERIFIED=0
+        GF_TXN_WAN_TRIAL_OWNER=""
+        GF_TXN_WAN_TRIAL_TS=""
         rtl_verify_txn "$control" wan-test && gf_l3_off &&
             "$QUAL" verify-native-services-off && "$QUAL" verify-primary-wan ||
             { rtl_invalidate_asic; return 1; }
         GF_TXN_ASIC_STATE=wan-test
-        GF_TXN_WAN_TRIAL_VERIFIED=1;;
+        local _trial_owner="" _trial_ts=""
+        _trial_owner=$(cat "$RUN/ax53-network.lock/owner" 2>/dev/null || :)
+        _trial_ts=$(gf_poll_now 2>/dev/null || :)
+        if [ -n "$_trial_owner" ] && [ -n "$_trial_ts" ]; then
+            GF_TXN_WAN_TRIAL_OWNER="$control:pending:return:$_trial_owner"
+            GF_TXN_WAN_TRIAL_TS=$_trial_ts
+            GF_TXN_WAN_TRIAL_VERIFIED=1
+        fi;;
     open-primary-wan-test)
         GF_TXN_WAN_TRIAL_VERIFIED=0
+        GF_TXN_WAN_TRIAL_OWNER=""
+        GF_TXN_WAN_TRIAL_TS=""
         require_intent return "$1" && gf_l3_off &&
             "$QUAL" verify-l3-off && rtl_open_wan_test "$control";;
     close-primary-wan-test)
         GF_TXN_WAN_TRIAL_VERIFIED=0
+        GF_TXN_WAN_TRIAL_OWNER=""
+        GF_TXN_WAN_TRIAL_TS=""
         require_intent return "$1" && gf_l3_off && rtl_close_wan_test "$control";;
     normalize-fence)
         export GF_RECOVERY_ACTIVE=1
@@ -579,6 +613,9 @@ case "$1" in
             "$QUAL" verify-native-services-off && "$QUAL" verify-l3-off &&
             record_step normalize-fence && rtl_invalidate_asic && rtl_normalize_fence "$control";;
     close-wan-test-if-open)
+        GF_TXN_WAN_TRIAL_VERIFIED=0
+        GF_TXN_WAN_TRIAL_OWNER=""
+        GF_TXN_WAN_TRIAL_TS=""
         export GF_RECOVERY_ACTIVE=1
         if rtl_verify_txn "$control" wan-test; then
             journal_pending && profile_matches &&
@@ -681,12 +718,18 @@ case "$1" in
         rtl_disable_local_wan "$control";;
     reconnect-primary)
         export GF_RECOVERY_ACTIVE=1
+        local _trial_fresh=0
+        if command -v wan_trial_evidence_fresh >/dev/null 2>&1 && wan_trial_evidence_fresh "$control"; then
+            _trial_fresh=1
+        fi
+        GF_TXN_WAN_TRIAL_VERIFIED=0
+        GF_TXN_WAN_TRIAL_OWNER=""
+        GF_TXN_WAN_TRIAL_TS=""
         require_intent return "$1" && gf_l3_off &&
             "$QUAL" verify-native-services-off && "$QUAL" verify-l3-off &&
             gf_probe_verify || return 1
-        if [ "${GF_TXN_WAN_TRIAL_VERIFIED:-0}" = 1 ]; then
-            GF_TXN_WAN_TRIAL_VERIFIED=0
-            rtl_verify_txn "$control" wan-test && "$QUAL" verify-control "$control" || return 1
+        if [ "$_trial_fresh" -eq 1 ]; then
+            rtl_verify_txn "$control" wan-test && "$QUAL" verify-primary-wan-health || return 1
         else
             "$QUAL" verify-primary-wan-final || return 1
         fi

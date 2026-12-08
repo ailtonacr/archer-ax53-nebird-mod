@@ -139,7 +139,7 @@ MOCK
     sh "$CLI" set-lab --confirmed-local-lab
     sh "$CLI" manual-takeover --confirmed-local-lab >/dev/null
     grep -q '^op=takeover rc=0 ' "$GF_RUN_ROOT/gateway-failover.last-timing" || fail "takeover last-timing missing"
-    grep -q 'outage_ms=420 ' "$GF_RUN_ROOT/gateway-failover.last-timing" || fail "takeover outage_ms mismatch"
+    grep -q 'internal_outage_est_ms=420 ' "$GF_RUN_ROOT/gateway-failover.last-timing" || fail "takeover internal_outage_est_ms mismatch"
 
     printf 'ready\n' > "$GF_DATA_ROOT/probe"
     : > "$GF_DATA_ROOT/comp42"
@@ -157,7 +157,7 @@ MOCK
     printf '%s\n' "$diag" | grep -q '^last_transition_timing=op=return rc=1 ' || fail "diagnostics missing last_transition_timing"
     sh "$CLI" recover-normal --confirmed-local-lab >/dev/null
     grep -q '^op=recover-normal rc=0 ' "$GF_RUN_ROOT/gateway-failover.last-timing" || fail "recover-normal last-timing missing"
-    grep -q 'outage_ms=90 ' "$GF_RUN_ROOT/gateway-failover.last-timing" || fail "recover-normal outage_ms mismatch"
+    grep -q 'internal_outage_est_ms=90 ' "$GF_RUN_ROOT/gateway-failover.last-timing" || fail "recover-normal internal_outage_est_ms mismatch"
     grep -q 'restore_ms=330' "$GF_RUN_ROOT/gateway-failover.last-timing" || fail "recover-normal restore_ms mismatch"
     sh "$CLI" manual-takeover --confirmed-local-lab >/dev/null
     cat > "$GF_LIB_ROOT/board-adapter.tmp" <<'MOCK2'
@@ -297,7 +297,21 @@ control_matches() { return 0; }
 native_off() { return 0; }
 offload_off() { return 0; }
 primary_forwarding() { return 0; }
-health() { printf '%s\n' "${MOCK_HEALTH:-healthy}"; }
+health() {
+    printf 'health\n' >> "$GF_DATA_ROOT/events.log"
+    if [ -f "$GF_DATA_ROOT/health.fail_next" ]; then
+        printf 'upstream-down\n'
+        return 0
+    fi
+    if [ -f "$GF_DATA_ROOT/health.degrade_after_trial" ] &&
+        [ "$(cat "$GF_DATA_ROOT/asic.state" 2>/dev/null || :)" = wan-test ]; then
+        rm -f "$GF_DATA_ROOT/health.degrade_after_trial"
+        : > "$GF_DATA_ROOT/health.fail_next"
+        printf 'healthy\n'
+        return 0
+    fi
+    printf '%s\n' "${MOCK_HEALTH:-healthy}"
+}
 gf_probe_verify() { return 0; }
 gf_probe_available() { return 0; }
 gf_probe_partial_owned() { return 0; }
@@ -418,6 +432,46 @@ MOCK
         /^readback / { pending=0; next }
         END { if (pending) exit 1 }
     ' "$GF_DATA_ROOT/events.log" || fail "missing post-setter readback in return"
+
+    # Point 3: Verify reconnect-primary ALWAYS runs a live GF3 health check even
+    # with fresh GF_TXN_WAN_TRIAL_VERIFIED, and degrades safely to RC=42 if GF3 drops!
+    printf 'fallback\n' > "$GF_DATA_ROOT/asic.state"
+    printf 'pending:return\n' > "$GF_DATA_ROOT/gateway-failover/journal"
+    : > "$GF_DATA_ROOT/health.degrade_after_trial"
+    rc=0
+    PATH="$tmp/qp-bin:$PATH" "$GF_LIB_ROOT/qualified-platform" return || rc=$?
+    [ "$rc" -eq 42 ] || fail "expected RC=42 when GF3 degraded right before reconnect-primary (got $rc)"
+    [ "$(cat "$GF_DATA_ROOT/asic.state")" = fallback ] || fail "degraded GF3 compensation did not restore fallback"
+    rm -f "$GF_DATA_ROOT/health.degrade_after_trial" "$GF_DATA_ROOT/health.fail_next"
+
+    # Point 3: Verify ownership binding + 3000ms monotonic TTL on GF_TXN_WAN_TRIAL_VERIFIED:
+    # stale trial (>3000ms) or mismatched lock owner forces full verify-primary-wan-final (3 readbacks
+    # in reconnect-primary: 1 live wan-test check + 2 post-write verifications, vs 2 when fresh).
+    sed -n '/^case "${1:-}" in$/,/^preflight || fail /d; /^platform() { dispatch_step/{p;q}; p' \
+        "$GF_LIB_ROOT/qualified-platform" > "$GF_LIB_ROOT/qp-sourceable"
+    PATH="$tmp/qp-bin:$PATH" sh -c '
+        set -eu
+        . "'"$GF_LIB_ROOT"'/qp-sourceable"
+        preflight >/dev/null
+        printf "pending:return\n" > "$DATA/journal"
+        printf "wan-test\n" > "$GF_DATA_ROOT/asic.state"
+        GF_TXN_ASIC_STATE=wan-test
+        printf "100.00 50.00\n" > "$GF_CLOCK_FILE"
+        dispatch_step verify-primary-wan
+        wan_trial_evidence_fresh "$control" || { echo "fresh trial rejected" >&2; exit 1; }
+        # Check mismatched lock owner rejects trial cache:
+        saved_owner=$(cat "$RUN/ax53-network.lock/owner")
+        printf "999999 1\n" > "$RUN/ax53-network.lock/owner"
+        if wan_trial_evidence_fresh "$control"; then echo "mismatched lock owner accepted" >&2; exit 1; fi
+        printf "%s\n" "$saved_owner" > "$RUN/ax53-network.lock/owner"
+        # Advance clock by 4.00s (>3000ms): forces verify-primary-wan-final live wan-test readback (total 3 reads in reconnect-primary).
+        printf "104.00 50.00\n" > "$GF_CLOCK_FILE"
+        if wan_trial_evidence_fresh "$control"; then echo "stale trial (>3000ms) accepted" >&2; exit 1; fi
+        echo 0 > "$GF_DATA_ROOT/readback.count"
+        dispatch_step reconnect-primary
+        [ "$(cat "$GF_DATA_ROOT/readback.count")" -eq 3 ] || { echo "expected 3 readbacks on stale reconnect-primary" >&2; exit 1; }
+        [ "$(cat "$GF_DATA_ROOT/asic.state")" = primary ] || exit 1
+    '
 
     # External drift during gf_l3_claim (DHCP wait) MUST be caught by start-routing!
     printf 'primary\n' > "$GF_DATA_ROOT/asic.state"
@@ -558,7 +612,7 @@ ARP
 echo "OK: Checklist 04/07 EDNS0 dnsmasq, dual -U/-A GARP, 2-call gf_l3_off"
 
 ###############################################################################
-# 5. Checklist 06: Evidence-based cold-boot ARP pool readiness & dhcp.leases seeding
+# 5. Checklist 06 + Point 1: Strict default cold boot, L3/DNS separation & arp-probe opt-in
 ###############################################################################
 (
     . "$LIB/process-lock.sh"
@@ -570,6 +624,9 @@ echo "OK: Checklist 04/07 EDNS0 dnsmasq, dual -U/-A GARP, 2-call gf_l3_off"
     GF_CLOCK_FILE="$tmp/cb-clock"
     GF_POOL_START=172.24.0.60
     GF_POOL_END=172.24.0.65
+    GF_DNS1=1.1.1.1
+    GF_DNS2=8.8.8.8
+    GF_WAN_IP=192.168.0.250
 
     cat > "$tmp/cb-bin/arping" <<'ARP'
 #!/bin/sh
@@ -598,15 +655,60 @@ IP address       HW type     Flags       HW address            Mask     Device
 172.24.0.100     0x1         0x2         aa:bb:cc:dd:ee:99     *        br-lan
 ARP
 
+    # Default policy MUST remain strict even with arping + br-lan UP (protects
+    # suspended/disconnected returning client e.g. 172.24.0.62 silent at boot).
+    printf '25.00 10.00\n' > "$GF_CLOCK_FILE"
+    : > "$GF_CB_ARP_LOG"
+    PATH="$tmp/cb-bin:$PATH" reject gf_fallback_dhcp_wait_ready "$GF_CLOCK_FILE"
+    [ ! -s "$GF_CB_ARP_LOG" ] || fail "strict default unexpectedly ran arp-probe"
+    printf '120.00 50.00\n' > "$GF_CLOCK_FILE"
+    PATH="$tmp/cb-bin:$PATH" reject gf_fallback_dhcp_wait_ready "$GF_CLOCK_FILE"
+    PATH="$tmp/cb-bin:$PATH" reject gf_l3_dhcp_pool_release_allowed "$GF_CLOCK_FILE"
+
+    # L3+DNS separation: dns-only serves DNS + keeps no-dhcp-interface before 360s,
+    # allowing suspended clients with valid pre-reboot leases to reach gateway + DNS
+    # without DHCP pool release until >= 360s.
+    reject gf_dns_config bogus-mode
+    dns_only_cfg=$(gf_dns_config dns-only)
+    printf '%s\n' "$dns_only_cfg" | grep -q '^no-dhcp-interface=br-lan$' || fail "dns-only missing no-dhcp-interface"
+    printf '%s\n' "$dns_only_cfg" | grep -q '^edns-packet-max=1232$' || fail "dns-only missing edns-packet-max"
+    if printf '%s\n' "$dns_only_cfg" | grep -Eq '^dhcp-(range|authoritative|leasefile)'; then
+        fail "dns-only leaked DHCP pool settings"
+    fi
+    reject gf_l3_promote_dhcp "$GF_CLOCK_FILE"
+
+    # At >= 360s strict gate allows promotion from dns-only -> full DNS+DHCP safely.
+    (
+        gf_dnsmasq() { return 0; }
+        gf_l3_dns_record() { printf '1111 1\n' > "$GF_RUN/dnsmasq.identity"; }
+        gf_l3_dns_running() { return 0; }
+        gf_gateway_announce() { return 0; }
+        gf_legacy_announce() { return 0; }
+        gf_l3_stop_dns() { rm -f "$GF_RUN/dnsmasq.pid" "$GF_RUN/dnsmasq.identity"; }
+        gf_l3_start_dns_only
+        gf_dns_config_matches dns-only || fail "dns-only conf mismatch"
+        reject gf_l3_promote_dhcp "$GF_CLOCK_FILE"
+        printf '360.00 100.00\n' > "$GF_CLOCK_FILE"
+        gf_l3_dhcp_pool_release_allowed "$GF_CLOCK_FILE" || fail "strict gate refused >= 360s"
+        gf_fallback_dhcp_wait_ready "$GF_CLOCK_FILE" || fail "default strict mode refused >= 360s"
+        gf_l3_promote_dhcp "$GF_CLOCK_FILE"
+        gf_dns_config_matches full || fail "promoted full conf mismatch"
+        printf '120.00 50.00\n' > "$GF_CLOCK_FILE"
+    )
+    printf '360.00 100.00\n' > "$GF_CLOCK_FILE"
+    gf_l3_dhcp_pool_release_allowed "$GF_CLOCK_FILE" || fail "strict gate refused >= 360s"
+    gf_fallback_dhcp_wait_ready "$GF_CLOCK_FILE" || fail "default strict mode refused >= 360s"
+
+    # Explicit opt-in arp-probe checks:
     # Uptime < 15s waits.
     printf '10.00 5.00\n' > "$GF_CLOCK_FILE"
-    PATH="$tmp/cb-bin:$PATH" reject gf_fallback_dhcp_wait_ready "$GF_CLOCK_FILE"
+    PATH="$tmp/cb-bin:$PATH" reject gf_fallback_dhcp_wait_ready "$GF_CLOCK_FILE" arp-probe
 
-    # Uptime >= 15s sweeps pool: parses live arping reply (.60 even absent from
+    # Uptime >= 15s with arp-probe sweeps pool: parses live arping reply (.60 even absent from
     # /proc/net/arp under arp_accept=0) AND merges complete 0x2 /proc/net/arp entries.
     printf '25.00 10.00\n' > "$GF_CLOCK_FILE"
     : > "$GF_CB_ARP_LOG"
-    PATH="$tmp/cb-bin:$PATH" gf_fallback_dhcp_wait_ready "$GF_CLOCK_FILE"
+    PATH="$tmp/cb-bin:$PATH" gf_fallback_dhcp_wait_ready "$GF_CLOCK_FILE" arp-probe
     [ "$(wc -l < "$GF_CB_ARP_LOG")" -eq 6 ] || fail "expected 6 arping probes for .60-.65"
     grep -q ' 00:11:22:33:44:60 172.24.0.60 \* \*$' "$GF_RUN/dhcp.leases" || fail "missing live arping reply lease .60"
     grep -q ' aa:bb:cc:dd:ee:01 172.24.0.61 \* \*$' "$GF_RUN/dhcp.leases" || fail "missing seeded lease .61"
@@ -615,31 +717,31 @@ ARP
 
     # Second check in same boot reuses dhcp-pool.probed (zero extra arping probes).
     : > "$GF_CB_ARP_LOG"
-    PATH="$tmp/cb-bin:$PATH" gf_fallback_dhcp_wait_ready "$GF_CLOCK_FILE"
+    PATH="$tmp/cb-bin:$PATH" gf_fallback_dhcp_wait_ready "$GF_CLOCK_FILE" arp-probe
     [ ! -s "$GF_CB_ARP_LOG" ] || fail "re-probed unnecessarily within same boot"
 
     # Deleted dhcp.leases invalidates fast-path cache and forces re-sweep.
     rm -f "$GF_RUN/dhcp.leases"
-    PATH="$tmp/cb-bin:$PATH" gf_fallback_dhcp_wait_ready "$GF_CLOCK_FILE"
+    PATH="$tmp/cb-bin:$PATH" gf_fallback_dhcp_wait_ready "$GF_CLOCK_FILE" arp-probe
     [ "$(wc -l < "$GF_CB_ARP_LOG")" -eq 6 ] || fail "deleted dhcp.leases did not invalidate probe cache"
 
     # Different boot UUID invalidates probe cache and re-sweeps.
     : > "$GF_CB_ARP_LOG"
     printf '00000000-0000-0000-0000-000000000099 172.24.0.60-172.24.0.65 2\n' > "$GF_RUN/dhcp-pool.probed"
-    PATH="$tmp/cb-bin:$PATH" gf_fallback_dhcp_wait_ready "$GF_CLOCK_FILE"
+    PATH="$tmp/cb-bin:$PATH" gf_fallback_dhcp_wait_ready "$GF_CLOCK_FILE" arp-probe
     [ "$(wc -l < "$GF_CB_ARP_LOG")" -eq 6 ] || fail "stale boot probe cache not refreshed"
 
     # Non-numeric count in dhcp-pool.probed invalidates fast-path cache.
     : > "$GF_CB_ARP_LOG"
     sed 's/ [0-9]*$/ bad/' "$GF_RUN/dhcp-pool.probed" > "$GF_RUN/dhcp-pool.probed.tmp" &&
         mv "$GF_RUN/dhcp-pool.probed.tmp" "$GF_RUN/dhcp-pool.probed"
-    PATH="$tmp/cb-bin:$PATH" gf_fallback_dhcp_wait_ready "$GF_CLOCK_FILE"
+    PATH="$tmp/cb-bin:$PATH" gf_fallback_dhcp_wait_ready "$GF_CLOCK_FILE" arp-probe
     [ "$(wc -l < "$GF_CB_ARP_LOG")" -eq 6 ] || fail "malformed probe count accepted"
 
     # Missing sysfs carrier fails closed (< 360s).
     rm -f "$GF_RUN/dhcp-pool.probed" "$tmp/cb-sys/br-lan/carrier"
     printf '120.00 50.00\n' > "$GF_CLOCK_FILE"
-    PATH="$tmp/cb-bin:$PATH" reject gf_fallback_dhcp_wait_ready "$GF_CLOCK_FILE"
+    PATH="$tmp/cb-bin:$PATH" reject gf_fallback_dhcp_wait_ready "$GF_CLOCK_FILE" arp-probe
     printf '1\n' > "$tmp/cb-sys/br-lan/carrier"
 
     # Fatal arping error (stderr + missing Received) fails closed (< 360s).
@@ -649,14 +751,98 @@ echo "arping: no IP address configured" >&2
 exit 1
 ARP
     chmod +x "$tmp/cb-bin/arping"
-    PATH="$tmp/cb-bin:$PATH" reject gf_fallback_dhcp_wait_ready "$GF_CLOCK_FILE"
+    PATH="$tmp/cb-bin:$PATH" reject gf_fallback_dhcp_wait_ready "$GF_CLOCK_FILE" arp-probe
 
     # Carrier down fails closed (< 360s) and falls back to 360s window.
     rm -f "$GF_RUN/dhcp-pool.probed"
     printf '0\n' > "$tmp/cb-sys/br-lan/carrier"
     printf '120.00 50.00\n' > "$GF_CLOCK_FILE"
-    PATH="$tmp/cb-bin:$PATH" reject gf_fallback_dhcp_wait_ready "$GF_CLOCK_FILE"
+    PATH="$tmp/cb-bin:$PATH" reject gf_fallback_dhcp_wait_ready "$GF_CLOCK_FILE" arp-probe
     printf '360.00 100.00\n' > "$GF_CLOCK_FILE"
-    PATH="$tmp/cb-bin:$PATH" gf_fallback_dhcp_wait_ready "$GF_CLOCK_FILE"
+    PATH="$tmp/cb-bin:$PATH" gf_fallback_dhcp_wait_ready "$GF_CLOCK_FILE" arp-probe
 )
-echo "OK: Checklist 06 evidence-based cold-boot ARP readiness and fail-closed 360s fallback"
+echo "OK: Checklist 06 strict cold-boot default, L3/DNS separation, and opt-in arp-probe fallback"
+
+###############################################################################
+# 6. Point 2: Monotonic polling deadlines under fallback integer sleep 1
+###############################################################################
+(
+    . "$LIB/process-lock.sh"
+    . "$LIB/platform-l3.sh"
+    mkdir -p "$tmp/p2-bin" "$tmp/p2-root/ax53-fallback"
+    export GF_RUN_ROOT="$tmp/p2-root"
+    export GF_RUN="$tmp/p2-root/ax53-fallback"
+    export GF_CLOCK_FILE="$tmp/p2-clock"
+    export GF_SLEEP_LOG="$tmp/p2-sleep.log"
+    for cmd in sh awk cat mkdir rm tr chmod mktemp date wc; do
+        cmd_path=$(command -v "$cmd" 2>/dev/null || :)
+        [ -n "$cmd_path" ] && ln -sf "$cmd_path" "$tmp/p2-bin/$cmd" || :
+    done
+    cat > "$tmp/p2-bin/sleep" <<'SLP'
+#!/bin/sh
+case "$1" in
+    *.*) echo "sleep: invalid number '$1'" >&2; exit 1;;
+esac
+printf '%s\n' "$1" >> "$GF_SLEEP_LOG"
+cur=$(awk -v add="$1" 'NR==1{printf "%.2f\n", $1+add}' "$GF_CLOCK_FILE")
+printf '%s 0.00\n' "$cur" > "$GF_CLOCK_FILE"
+exit 0
+SLP
+    chmod +x "$tmp/p2-bin/sleep"
+
+    # Integer-only fallback (NO usleep in PATH, sleep rejects decimals -> sleep 1)
+    # must respect 5000ms monotonic deadlines in gf_wan_client_stop & gf_l3_stop_dns,
+    # and 15000ms in gf_l3_claim instead of running 100 or 150 iterations!
+    PATH="$tmp/p2-bin" sh -c '
+        set -eu
+        . "'"$LIB"'/process-lock.sh"
+        . "'"$LIB"'/platform-l3.sh"
+        kill() { return 0; }
+        gf_wan_client_exited() { return 1; }
+        gf_wan_client_matches() { return 0; }
+        printf "10.00 0.00\n" > "$GF_CLOCK_FILE"
+        : > "$GF_SLEEP_LOG"
+        if gf_wan_client_stop 999999 "999999:1"; then exit 1; fi
+        calls=$(wc -l < "$GF_SLEEP_LOG")
+        [ "$calls" -le 12 ] || { echo "gf_wan_client_stop exceeded monotonic bound: $calls sleep 1 calls" >&2; exit 1; }
+
+        printf "100.00 0.00\n" > "$GF_CLOCK_FILE"
+        : > "$GF_SLEEP_LOG"
+        printf "999999\n" > "$GF_RUN/dnsmasq.pid"
+        printf "999999 42\n" > "$GF_RUN/dnsmasq.identity"
+        gf_identity() { [ "$1" = 999999 ] && printf "999999 42\n" || return 1; }
+        gf_l3_stop_dns || :
+        calls=$(wc -l < "$GF_SLEEP_LOG")
+        [ "$calls" -le 6 ] || { echo "gf_l3_stop_dns exceeded 5s monotonic bound: $calls sleep 1 calls" >&2; exit 1; }
+
+        printf "200.00 0.00\n" > "$GF_CLOCK_FILE"
+        : > "$GF_SLEEP_LOG"
+        GF_WAN_MODE=dhcp
+        gf_no_addr() { return 0; }
+        gf_legacy_off() { return 0; }
+        gf_l3_wan_dhcp_stop() { return 0; }
+        gf_wan_lease_clear() { return 0; }
+        gf_wan_addrs_clear_owned() { return 0; }
+        gf_ip() { return 0; }
+        gf_l3_wan_dhcp_start() { return 0; }
+        gf_wan_applied_load() { return 1; }
+        gf_wan_process_events() { return 0; }
+        gf_wan_deconfig_apply() { return 0; }
+        # Simulate missing gf_wan_now as well so only gf_l3_poll_expired enforces 15s!
+        gf_wan_now() { return 1; }
+        if gf_l3_claim; then exit 1; fi
+        calls=$(wc -l < "$GF_SLEEP_LOG")
+        [ "$calls" -le 16 ] || { echo "gf_l3_claim exceeded 15s monotonic bound: $calls sleep 1 calls" >&2; exit 1; }
+    '
+)
+echo "OK: Monotonic poll deadlines cap sleep 1 fallback at 5s/15s instead of 100s/150s"
+
+###############################################################################
+# 7. Point 4: Static stock rootfs BusyBox applet presence (not runtime proof!)
+###############################################################################
+if [ -x "$ROOT/rootfs/bin/busybox" ]; then
+    [ -L "$ROOT/rootfs/bin/fsync" ] || fail "stock rootfs missing /bin/fsync symlink"
+    [ -L "$ROOT/rootfs/bin/usleep" ] || fail "stock rootfs missing /bin/usleep symlink"
+    [ -L "$ROOT/rootfs/bin/sleep" ] || fail "stock rootfs missing /bin/sleep symlink"
+    echo "OK: Stock rootfs exposes fsync/usleep/sleep applets (static presence only; ARM/UBIFS runtime remains A13)"
+fi

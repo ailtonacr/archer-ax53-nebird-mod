@@ -1,5 +1,7 @@
 # Monotonic sub-second instrumentation and volatile transition telemetry.
 # Never writes to persistent flash (/tp_data) or logs secrets, keys, or nonces.
+# internal_outage_est_ms sums controller-internal fence and cutover steps only;
+# it is NOT a measurement of end-user client-observed downtime.
 
 gf_mono_now() {
     LC_ALL=C awk 'NR==1 && $1~/^[0-9]+([.][0-9]+)?$/ {print $1; ok=1; exit} END {if(!ok) exit 1}' "${GF_CLOCK_FILE:-/proc/uptime}" 2>/dev/null
@@ -146,10 +148,10 @@ gf_telemetry_phases_load() {
 
 gf_telemetry_summary() {
     [ "${GF_TELEMETRY_DISABLED:-0}" != 1 ] || return 0
-    local op="$1" rc="$2" total_ms="$3" prep_ms="$4" outage_ms="$5" verify_ms="$6" comp_ms="$7" detail="${8:-}"
+    local op="$1" rc="$2" total_ms="$3" prep_ms="$4" internal_outage_est_ms="$5" verify_ms="$6" comp_ms="$7" detail="${8:-}"
     local run="${GF_RUN_ROOT:-/var/run}" file tmp ts line
     ts=$(gf_mono_now_safe)
-    line="op=$op rc=$rc total_ms=$total_ms prep_ms=$prep_ms outage_ms=$outage_ms verify_ms=$verify_ms compensate_ms=$comp_ms ts=$ts"
+    line="op=$op rc=$rc total_ms=$total_ms prep_ms=$prep_ms internal_outage_est_ms=$internal_outage_est_ms verify_ms=$verify_ms compensate_ms=$comp_ms ts=$ts"
     if [ -n "$detail" ]; then
         line="$line $detail"
     fi
@@ -165,6 +167,6 @@ gf_telemetry_summary() {
         fi
     fi
     gf_telemetry_emit "$op" summary total "$rc" "$total_ms" \
-        "prep_ms=$prep_ms outage_ms=$outage_ms verify_ms=$verify_ms compensate_ms=$comp_ms${detail:+ $detail}"
+        "prep_ms=$prep_ms internal_outage_est_ms=$internal_outage_est_ms verify_ms=$verify_ms compensate_ms=$comp_ms${detail:+ $detail}"
     logger -t ax53-failover "transition_timing $line" 2>/dev/null || :
 }

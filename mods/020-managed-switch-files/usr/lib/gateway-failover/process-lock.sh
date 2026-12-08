@@ -54,6 +54,21 @@ gf_sleep_ms() {
     sleep 1
 }
 
+gf_poll_now() {
+    LC_ALL=C awk 'NR==1 && $1~/^[0-9]+([.][0-9]+)?$/ {print $1; ok=1; exit} END{if(!ok) exit 1}' "${GF_CLOCK_FILE:-/proc/uptime}" 2>/dev/null
+}
+
+gf_poll_expired() {
+    local start="${1:-}" budget_ms="${2:-0}" now
+    [ -n "$start" ] || return 1
+    now=$(gf_poll_now 2>/dev/null) || return 1
+    LC_ALL=C awk -v t0="$start" -v t1="$now" -v limit="$budget_ms" 'BEGIN {
+        if (t0 !~ /^[0-9]+([.][0-9]+)?$/ || t1 !~ /^[0-9]+([.][0-9]+)?$/ || limit !~ /^[0-9]+$/) exit 1
+        if (t1 + 0 < t0 + 0) exit 0
+        exit (int(((t1 - t0) * 1000) + 0.5) >= (limit + 0) ? 0 : 1)
+    }' </dev/null 2>/dev/null
+}
+
 gf_proc_start() {
     local pid="$1" line start
     case "$pid" in ''|*[!0-9]*) return 1;; esac

@@ -103,6 +103,8 @@ acquire() {
             fi;;
     esac
     fi
+    local lock_t0=""
+    if command -v gf_poll_now >/dev/null 2>&1; then lock_t0=$(gf_poll_now 2>/dev/null || :); fi
     trap 'if [ -n "${admin_wait:-}" ]; then rm -f "$admin_wait"; fi' EXIT
     trap 'exit 1' HUP INT TERM PIPE
         while :; do
@@ -113,6 +115,7 @@ acquire() {
             # Only the separately guarded, operator-confirmed recover-locks
             # path may remove a stale lock after independent quiescence checks.
             if [ -n "$admin_wait" ] && [ "$rc" -eq 75 ] && [ "$attempts" -lt 180 ] &&
+                ! { command -v gf_poll_expired >/dev/null 2>&1 && gf_poll_expired "$lock_t0" 45000; } &&
                 [ ! -e "$MAINTENANCE" ] && [ ! -L "$MAINTENANCE" ]; then
                 case "$(gf_lock_state "$LOCK")" in
                     live|absent|unknown)
@@ -215,6 +218,7 @@ writers_quiescent() {
     fi
 }
 freeze_writers() {
+    local freeze_t0=""
     [ ! -e "$ARM" ] && [ ! -L "$ARM" ] || die "unresolved arming freeze"
     identity=$(gf_identity "$$") || die "cannot identify freeze owner"
     # Exclusive create; never replace an unknown ownership record.
@@ -222,8 +226,10 @@ freeze_writers() {
     trap 'if [ -f "$ARM" ] && [ ! -L "$ARM" ] && [ "$(cat "$ARM")" = "$identity" ]; then rm -f "$ARM"; fi; gf_lock_release "$LOCK" || :' EXIT
     trap 'exit 1' HUP INT TERM PIPE
     n=0
+    if command -v gf_poll_now >/dev/null 2>&1; then freeze_t0=$(gf_poll_now 2>/dev/null || :); fi
     until writers_quiescent "${1:-qualification}"; do
-        [ "$n" -lt 20 ] || die "vendor writers not quiescent or qualification unavailable"
+        [ "$n" -lt 20 ] && ! { command -v gf_poll_expired >/dev/null 2>&1 && gf_poll_expired "$freeze_t0" 4000; } ||
+            die "vendor writers not quiescent or qualification unavailable"
         n=$((n+1)); gf_sleep_ms 200
     done
 }
@@ -302,7 +308,7 @@ probe_primary() {
 transition() {
     direction=$1
     local t_start="" t_prep="" t_exec0="" t_exec1="" t_post0="" t_end=""
-    local outer_prep_ms=0 outer_verify_ms=0 total_ms=0 prep_ms=0 outage_ms=0 verify_ms=0 comp_ms=0 self_pf=0
+    local outer_prep_ms=0 outer_verify_ms=0 total_ms=0 prep_ms=0 internal_outage_est_ms=0 verify_ms=0 comp_ms=0 self_pf=0
     if command -v gf_mono_now_safe >/dev/null 2>&1; then t_start=$(gf_mono_now_safe); fi
     adapter_self_preflights && self_pf=1 || self_pf=0
     case "$mode" in
@@ -344,10 +350,10 @@ transition() {
             total_ms=$(gf_mono_diff_ms "$t_start" "$t_end")
             gf_telemetry_phases_load || :
             prep_ms=$((outer_prep_ms + GF_TM_PREP_MS))
-            outage_ms=$((GF_TM_FENCE_MS + GF_TM_CUTOVER_MS))
+            internal_outage_est_ms=$((GF_TM_FENCE_MS + GF_TM_CUTOVER_MS))
             verify_ms=$((GF_TM_VERIFY_MS + outer_verify_ms))
             comp_ms=$GF_TM_COMP_MS
-            gf_telemetry_summary "$direction" 42 "$total_ms" "$prep_ms" "$outage_ms" "$verify_ms" "$comp_ms" "compensated=1"
+            gf_telemetry_summary "$direction" 42 "$total_ms" "$prep_ms" "$internal_outage_est_ms" "$verify_ms" "$comp_ms" "compensated=1"
         fi
         say "primary WAN trial failed; verified AX53 contingency restored"
         return 42
@@ -378,16 +384,16 @@ transition() {
             total_ms=$(gf_mono_diff_ms "$t_start" "$t_end")
             if gf_telemetry_phases_load; then
                 prep_ms=$((outer_prep_ms + GF_TM_PREP_MS))
-                outage_ms=$((GF_TM_FENCE_MS + GF_TM_CUTOVER_MS))
+                internal_outage_est_ms=$((GF_TM_FENCE_MS + GF_TM_CUTOVER_MS))
                 verify_ms=$((GF_TM_VERIFY_MS + outer_verify_ms))
                 comp_ms=$GF_TM_COMP_MS
             else
                 prep_ms=$outer_prep_ms
-                outage_ms=$(gf_mono_diff_ms "$t_exec0" "$t_exec1")
+                internal_outage_est_ms=$(gf_mono_diff_ms "$t_exec0" "$t_exec1")
                 verify_ms=$outer_verify_ms
                 comp_ms=0
             fi
-            gf_telemetry_summary "$direction" 0 "$total_ms" "$prep_ms" "$outage_ms" "$verify_ms" "$comp_ms" "next=$next"
+            gf_telemetry_summary "$direction" 0 "$total_ms" "$prep_ms" "$internal_outage_est_ms" "$verify_ms" "$comp_ms" "next=$next"
         fi
         say "transition verified: $next"
     else
@@ -408,10 +414,10 @@ transition() {
             total_ms=$(gf_mono_diff_ms "$t_start" "$t_end")
             gf_telemetry_phases_load || :
             prep_ms=$((outer_prep_ms + GF_TM_PREP_MS))
-            outage_ms=$((GF_TM_FENCE_MS + GF_TM_CUTOVER_MS))
+            internal_outage_est_ms=$((GF_TM_FENCE_MS + GF_TM_CUTOVER_MS))
             verify_ms=$((GF_TM_VERIFY_MS + outer_verify_ms))
             comp_ms=$GF_TM_COMP_MS
-            gf_telemetry_summary "$direction" 1 "$total_ms" "$prep_ms" "$outage_ms" "$verify_ms" "$comp_ms" "rc=$result verify_rc=$verify_rc"
+            gf_telemetry_summary "$direction" 1 "$total_ms" "$prep_ms" "$internal_outage_est_ms" "$verify_ms" "$comp_ms" "rc=$result verify_rc=$verify_rc"
         fi
         say "transition failed ($summary); pending journal retained, manual reconciliation required"
         return 1

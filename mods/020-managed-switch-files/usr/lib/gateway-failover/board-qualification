@@ -758,6 +758,8 @@ bq_dispatch() {
                 fo_wan_indicator fallback "$result"
             else echo unknown
             fi;;
+        verify-primary-wan-health)
+            gf_l3_off && native_off && [ "$(health)" = healthy ] && control_matches;;
         verify-primary-wan-final)
             layout_matches wan-test && gf_l3_off && native_off &&
                 [ "$(health)" = healthy ] && control_matches;;
