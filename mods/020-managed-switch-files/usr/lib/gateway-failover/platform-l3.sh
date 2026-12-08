@@ -300,6 +300,7 @@ gf_wan_event_deadline() {
 gf_wan_record_write() {
     local target="$1" ip="$2" prefix="$3" gw="$4" dns="${5:-}" deadline="${6:-}" net tmp
     net=$(gf_wan_lease_validate "$ip" "$prefix" "$gw") || return 1
+    [ "$GF_WAN_MODE" != dhcp ] || gf_wan_deadline_live "$deadline" || return 1
     mkdir -p "$GF_RUN" || return 1
     tmp=$(mktemp "$target.tmp.XXXXXX") || return 1
     if ! printf 'wan_ip=%s\nwan_prefix=%s\nwan_net=%s\nupstream_gateway=%s\ndns=%s\nexpires_at=%s\n' \
@@ -310,6 +311,9 @@ gf_wan_record_write() {
 
 gf_wan_record_read() {
     local f="$1" row net
+    # A failed/malformed read must never leave a previous lease in globals.
+    GF_WAN_IP="" GF_WAN_PREFIX="" GF_WAN_NET="" GF_UPSTREAM=""
+    GF_WAN_LEASE_DNS="" GF_WAN_EXPIRES=""
     [ -f "$f" ] && [ ! -L "$f" ] || return 1
     row=$(awk -F= '
         /^$/ {next}
@@ -335,7 +339,14 @@ gf_wan_record_read() {
 #   wan.applied — configuration effectively applied and verified in kernel
 #   wan.lease — legacy Build13 mirror, removed during cleanup; never authoritative
 gf_wan_received_save() { gf_wan_record_write "$GF_RUN/wan.received" "$@"; }
-gf_wan_received_load() { gf_wan_record_read "$GF_RUN/wan.received"; }
+gf_wan_received_load() {
+    gf_wan_record_read "$GF_RUN/wan.received" || return 1
+    [ "$GF_WAN_MODE" != dhcp ] && return 0
+    if gf_wan_deadline_live "$GF_WAN_EXPIRES"; then return 0; fi
+    GF_WAN_IP="" GF_WAN_PREFIX="" GF_WAN_NET="" GF_UPSTREAM=""
+    GF_WAN_LEASE_DNS="" GF_WAN_EXPIRES=""
+    return 1
+}
 gf_wan_applied_save() {
     gf_wan_record_write "$GF_RUN/wan.applied" "$@" &&
         rm -f "$GF_RUN/wan.lease"
@@ -344,7 +355,15 @@ gf_wan_applied_load() {
     # A stale mirror must not become authority after a torn publication.
     [ ! -e "$GF_RUN/wan.reconcile" ] && [ ! -L "$GF_RUN/wan.reconcile" ] || return 1
     gf_wan_record_read "$GF_RUN/wan.applied" || return 1
-    [ "$GF_WAN_MODE" != dhcp ] || gf_wan_deadline_live "$GF_WAN_EXPIRES"
+    [ "$GF_WAN_MODE" != dhcp ] && return 0
+    if gf_wan_deadline_live "$GF_WAN_EXPIRES"; then
+        return 0
+    fi
+    # Do not leak expired/legacy record values into callers that probe state
+    # after a failed load.
+    GF_WAN_IP="" GF_WAN_PREFIX="" GF_WAN_NET="" GF_UPSTREAM=""
+    GF_WAN_LEASE_DNS="" GF_WAN_EXPIRES=""
+    return 1
 }
 
 # Backwards-compatible aliases used by existing callers/tests:
@@ -353,7 +372,8 @@ gf_wan_lease_load() { gf_wan_applied_load; }
 gf_wan_lease_clear() {
     rm -f "$GF_RUN/wan.applied" "$GF_RUN/wan.lease" "$GF_RUN/wan.received" "$GF_RUN/wan.reconcile" || return 1
     if [ "$GF_WAN_MODE" = dhcp ]; then
-        GF_WAN_IP="" GF_WAN_PREFIX="" GF_WAN_NET="" GF_UPSTREAM="" GF_WAN_LEASE_DNS=""
+        GF_WAN_IP="" GF_WAN_PREFIX="" GF_WAN_NET="" GF_UPSTREAM=""
+        GF_WAN_LEASE_DNS="" GF_WAN_EXPIRES=""
     fi
 }
 
@@ -542,7 +562,8 @@ gf_wan_deconfig_apply() {
     fi
     gf_wan_addrs_clear_owned || return 1
     rm -f "$GF_RUN/wan.applied" "$GF_RUN/wan.lease" "$GF_RUN/wan.received" || return 1
-    GF_WAN_IP="" GF_WAN_PREFIX="" GF_WAN_NET="" GF_UPSTREAM="" GF_WAN_LEASE_DNS=""
+    GF_WAN_IP="" GF_WAN_PREFIX="" GF_WAN_NET="" GF_UPSTREAM=""
+    GF_WAN_LEASE_DNS="" GF_WAN_EXPIRES=""
     gf_wan_reconcile_clear
 }
 
@@ -619,7 +640,8 @@ gf_wan_lease_apply() {
     # Publish only after verification, never while the kernel is partial.
     if ! gf_wan_deadline_live "$deadline" ||
         ! gf_wan_applied_save "$new_ip" "$new_prefix" "$new_gw" "$new_dns" "$deadline" ||
-        ! gf_wan_record_read "$GF_RUN/wan.applied"; then
+        ! gf_wan_record_read "$GF_RUN/wan.applied" ||
+        ! gf_wan_deadline_live "$GF_WAN_EXPIRES"; then
         gf_wan_deconfig_apply >/dev/null 2>&1 || :
         return 1
     fi

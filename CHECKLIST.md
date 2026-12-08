@@ -37,6 +37,13 @@ após B01/B02/B05 e congelamento de insumos; `--phase install` e `--phase
 production` conservam os critérios físicos integrais. Sem inferir aprovação
 on-target dos testes de adaptador privado.
 
+**Contrato DHCP após `8708a0d`:** registros dinâmicos novos exigem `expires_at`
+monotônico válido. Registros Build13 sem esse campo são recusados para WAN
+DHCP e reconciliados removendo estado kernel; não se migra lease por uptime
+desconhecido. Registros estáticos antigos seguem aceitos. Fixtures diretas agora
+fornecem deadline; testes cobrem lease expirada, falta/duplicação do campo,
+limpeza de globals após leitura inválida e compatibilidade estática.
+
 ## Regras obrigatórias
 
 Somente três status: **Pendente**, **Parcial**, **Concluído**. Parcial significa implementação em andamento, inclusive quando existe código mas falta a validação exigida na própria linha. Concluído requer evidência do critério de aceite; testes mock não equivalem a testes físicos. Atualizar este arquivo ao concluir cada item, preservar IDs estáveis, registrar evidência e próximo passo. Não inventar percentuais ou marcar tarefas por estimativa.

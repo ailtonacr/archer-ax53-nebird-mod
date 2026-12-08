@@ -484,17 +484,49 @@ GF_CONTROL_IP=192.168.250.1
 gf_l3_load "$tmp/dhcp-platform.conf"
 [ "$GF_WAN_MODE" = dhcp ] && [ -z "$GF_WAN_IP" ] && [ -z "$GF_UPSTREAM" ]
 ctx_before=$(gf_network_context)
+# Direct lease fixtures use the same boot-local monotonic contract as events.
+GF_CLOCK_FILE="$tmp/dhcp-clock"
+printf '100.00 0.00\n' > "$GF_CLOCK_FILE"
+lease_deadline=$(awk 'NR==1{printf "%.0f\n",$1+3600}' "$GF_CLOCK_FILE")
 # Valid lease saves/loads and does NOT change GF2 network context.
-gf_wan_lease_save 192.168.0.32 24 192.168.0.1 "1.1.1.1 8.8.8.8"
+gf_wan_lease_save 192.168.0.32 24 192.168.0.1 "1.1.1.1 8.8.8.8" "$lease_deadline"
 gf_wan_lease_load
 [ "$GF_WAN_IP" = 192.168.0.32 ] && [ "$GF_WAN_PREFIX" = 24 ] && [ "$GF_WAN_NET" = 192.168.0.0/24 ] && [ "$GF_UPSTREAM" = 192.168.0.1 ]
 [ "$(gf_network_context)" = "$ctx_before" ]
 # Lease IP change preserves GF2 network context and dnsmasq config has no static @WAN_IP bind.
-gf_wan_lease_save 192.168.0.77 24 192.168.0.1 "1.1.1.1"
+gf_wan_lease_save 192.168.0.77 24 192.168.0.1 "1.1.1.1" "$lease_deadline"
 gf_wan_lease_load
 [ "$GF_WAN_IP" = 192.168.0.77 ]
 [ "$(gf_network_context)" = "$ctx_before" ]
 gf_dns_config | grep -qx 'server=1.1.1.1@eth1.4094'
+# Malformed and old dynamic receipts must fail closed without leaving a prior
+# successful lease in shell globals.
+cat > "$GF_RUN/wan.applied" <<'BADLEASE'
+wan_ip=192.168.0.77
+wan_prefix=24
+wan_net=192.168.0.0/24
+upstream_gateway=192.168.0.1
+dns=1.1.1.1
+expires_at=3700
+expires_at=3800
+BADLEASE
+if gf_wan_applied_load; then exit 1; fi
+[ -z "$GF_WAN_IP" ] && [ -z "$GF_UPSTREAM" ] && [ -z "$GF_WAN_EXPIRES" ]
+# A pre-expiry Build13 dynamic receipt has no monotonic deadline. It must not
+# be adopted after upgrade/reboot; static mode remains backward-compatible.
+cat > "$GF_RUN/wan.applied" <<'OLDLEASE'
+wan_ip=192.168.0.77
+wan_prefix=24
+wan_net=192.168.0.0/24
+upstream_gateway=192.168.0.1
+dns=1.1.1.1
+OLDLEASE
+if gf_wan_applied_load; then exit 1; fi
+[ -z "$GF_WAN_IP" ] && [ -z "$GF_UPSTREAM" ]
+GF_WAN_MODE=static
+gf_wan_applied_load
+[ "$GF_WAN_IP" = 192.168.0.77 ]
+GF_WAN_MODE=dhcp
 # Reject overlapping/invalid dynamic WAN leases (LAN 172.24.0.0/13, control 192.168.250.0/30, loopback, gw==ip).
 reject gf_wan_lease_validate 172.24.0.50 24 172.24.0.1
 reject gf_wan_lease_validate 192.168.250.2 30 192.168.250.1

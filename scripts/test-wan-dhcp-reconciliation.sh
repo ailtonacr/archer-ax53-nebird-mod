@@ -133,7 +133,7 @@ unset FAIL_RULE
 [ ! -e "$GF_RUN/wan.applied" ]
 # A torn receipt cannot fall back to an old mirror.
 printf 'interrupted\n' > "$GF_RUN/wan.reconcile"
-gf_wan_record_write "$GF_RUN/wan.lease" 192.168.0.88 24 192.168.0.1
+gf_wan_record_write "$GF_RUN/wan.lease" 192.168.0.88 24 192.168.0.1 "" 999999
 if gf_wan_applied_load; then echo 'stale mirror accepted' >&2; exit 1; fi
 rm -f "$GF_RUN/wan.reconcile" "$GF_RUN/wan.lease"
 publish 00000016 bound '111 222' 192.168.0.90 192.168.0.1
@@ -280,6 +280,28 @@ echo 'OK: real lease reconciler with private kernel adapter: renew, address chan
     [ ! -e "$GF_RUN/wan.applied" ]
     [ ! -s "$tmp/wan" ]
     gf_wan_routing_degraded_verify
+    # Build13 used the same runtime path but had no expires_at. It is not
+    # safe to adopt after upgrade/reboot; cleanup/reacquisition is required.
+    cat > "$GF_RUN/wan.applied" <<'OLD'
+wan_ip=192.168.0.91
+wan_prefix=24
+wan_net=192.168.0.0/24
+upstream_gateway=192.168.0.1
+dns=1.1.1.1
+OLD
+    if gf_wan_applied_load; then exit 1; fi
+    [ -z "$GF_WAN_IP" ] && [ -z "$GF_UPSTREAM" ]
+    gf_wan_runtime_work_pending
+    gf_wan_service_runtime
+    [ ! -e "$GF_RUN/wan.applied" ] && [ ! -s "$tmp/wan" ]
+    cat > "$GF_RUN/wan.received" <<'OLD'
+wan_ip=192.168.0.91
+wan_prefix=24
+wan_net=192.168.0.0/24
+upstream_gateway=192.168.0.1
+dns=1.1.1.1
+OLD
+    if gf_wan_received_load; then exit 1; fi
     TEST_LEASE=10 TEST_TIMESTAMP=1 publish 00000003 bound '111 222' 192.168.0.91 192.168.0.1
     if gf_wan_process_events; then exit 1; fi
     [ ! -e "$GF_RUN/wan.applied" ]
