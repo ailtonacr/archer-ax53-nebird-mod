@@ -579,7 +579,9 @@ controller_dispatch_one() {
         set --
         while IFS= read -r arg; do set -- "$@" "$arg"; done < "$job/argv"
         rc=0
-        : > "$job/started" || return 1
+        # If storage can no longer record a job, retire this generation
+        # instead of leaving a live caller waiting for an impossible result.
+        : > "$job/started" || die "cannot record controller dispatch"
         if [ "$#" -gt 0 ] && controller_command "$1"; then
             "$0" "$@" > "$job/stdout" 2> "$job/stderr" || rc=$?
         else
@@ -587,7 +589,8 @@ controller_dispatch_one() {
             printf '%s\n' 'invalid controller command' > "$job/stderr"
             rc=2
         fi
-        printf '%s\n' "$rc" > "$job/result.tmp" && mv "$job/result.tmp" "$job/result" || return 1
+        printf '%s\n' "$rc" > "$job/result.tmp" && mv "$job/result.tmp" "$job/result" ||
+            die "cannot publish controller result; journal is authoritative"
         return 0
     done
     return 1
