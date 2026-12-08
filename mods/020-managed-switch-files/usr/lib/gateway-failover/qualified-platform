@@ -356,7 +356,12 @@ case "${1:-}" in
         boot_recovery_profile || exit 1
         gf_lock_owned_by_ancestor "$RUN/ax53-network.lock" || exit 1
         if gf_journal_is "$DATA/journal" stable:FAILOVER; then
-            gf_wan_process_events runtime
+            gf_wan_runtime_work_pending || exit 0
+            # Only verify physical ownership when there is actual work.
+            # A lease event never authorizes a different ASIC layout.
+            profile_matches && rtl_verify fallback "$control" &&
+                "$QUAL" verify-recovery-ownership &&
+                gf_wan_service_runtime
         else
             # Not in active FAILOVER (e.g. failback or recovery started):
             # stop any late DHCP client and discard queued events safely.
