@@ -161,8 +161,8 @@ reject gf_native_switch_lock_init "$run/directory"
 # can be archived after a new boot; a manual pending operation cannot.
 cp "$data/board.conf" "$tmp/board"
 rm -rf "$backup"
-# The control intent is distinct from the ASIC owner: profile, key and
-# policy changes must invalidate interrupted automatic setup.
+# The control intent is distinct from the ASIC owner: only topology and
+# policy changes invalidate automatic L2 setup; credentials are independent.
 printf 'synthetic platform profile\n' > "$data/platform.conf"
 printf 'mode=l2-only\n' > "$data/native-l3-boot.conf"
 printf 'mode=software-only\n' > "$data/offload-boot.conf"
@@ -172,6 +172,14 @@ chmod 600 "$data/control.key"
 auto_digest=$(gf_control_boot_digest "$data")
 [ "$auto_digest" != "$digest" ]
 gf_control_boot_intent_write "$data/control-boot.intent" "$auto_digest" "$previous"
+legacy_digest=$(gf_control_boot_digest "$data" legacy)
+gf_control_boot_intent_matches "$data" "$legacy_digest $previous" "$previous"
+mv "$data/control.key" "$tmp/key-saved"
+[ "$(gf_control_boot_digest "$data")" = "$auto_digest" ]
+gf_control_boot_intent_matches "$data" "$auto_digest $previous" "$previous"
+gf_boot_disarmed_gate "$data" "$run"
+reject gf_control_boot_intent_matches "$data" "$legacy_digest $previous" "$previous"
+mv "$tmp/key-saved" "$data/control.key"
 # Changing platform.conf or wan-led.conf MUST NOT invalidate disarmed L2/control boot recovery!
 cp "$data/platform.conf" "$tmp/platform"
 printf 'changed\n' >> "$data/platform.conf"
