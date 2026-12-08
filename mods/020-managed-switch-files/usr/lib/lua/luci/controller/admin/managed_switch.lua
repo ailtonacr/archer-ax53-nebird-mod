@@ -171,7 +171,8 @@ local function access_ports_value(body)
 end
 
 local function gateway_status()
-    local rc, output = run_cli({"status"}, FAILOVER_CLI)
+    -- Explicit UI qualification; normal CLI status is a lock-free snapshot.
+    local rc, output = run_cli({"status", "--verify"}, FAILOVER_CLI)
     if rc ~= 0 then return nil, "gateway status unavailable" end
     local data, allowed = {}, {
         mode=true, phase=true, consecutive=true, probe=true, action=true,
