@@ -18,6 +18,7 @@ import re
 import shutil
 import stat
 import subprocess
+import tempfile
 import sys
 
 SCENARIOS = {
@@ -137,6 +138,7 @@ class Flow:
              ("source_port", "destination_port", "vlan"))
         source, destination = (ipaddress.ip_address(data[key])
                                for key in ("source", "destination"))
+        require("%" not in str(source) and "%" not in str(destination), "scoped IP is not a capture tuple")
         require(source.version == destination.version and source != destination,
                 "inconsistent flow family or endpoint")
         protocol = data["protocol"]
@@ -202,10 +204,13 @@ class Analyzer:
         for field in FIELDS:
             command.extend(["-e", field])
         # Only aggregate frame metadata. Never export payloads or credentials.
-        result = subprocess.run(command, capture_output=True, text=True, timeout=120, check=True)
-        require(len(result.stdout) <= 64 * 1024 * 1024, "capture query result too large")
+        with tempfile.TemporaryFile(mode="w+b") as output, tempfile.TemporaryFile(mode="w+b") as errors:
+            subprocess.run(command, stdout=output, stderr=errors, timeout=120, check=True)
+            require(output.tell() <= 64 * 1024 * 1024, "capture query result too large")
+            output.seek(0)
+            rows = output.read().decode("utf-8").splitlines()
         count, size, first, last, previous = 0, 0, None, None, 0
-        for line in result.stdout.splitlines():
+        for line in rows:
             fields = line.split("\t")
             require(len(fields) == 3 and fields[0].isdigit() and fields[2].isdigit(),
                     "invalid tshark frame metadata")

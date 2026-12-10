@@ -14,7 +14,6 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import stat
-import struct
 import subprocess
 import sys
 
@@ -167,23 +166,6 @@ def verify_geometry(image, stock, firmware):
     return observed
 
 
-def verify_arm(path):
-    # Verify ARM ELF metadata directly, without executing target binaries.
-    with path.open("rb") as stream:
-        data = stream.read(52)
-        require(len(data) == 52 and data[:7] == b"\x7fELF\x01\x01\x01",
-                f"invalid ELF32 little endian: {path.name}")
-        fields = struct.unpack_from("<HHIIIIIHHHHHH", data, 16)
-        require(fields[0] in (2, 3) and fields[1] == 40, "not an ARM executable")
-        phoff, phentsize, phnum = fields[4], fields[8], fields[9]
-        require(phentsize == 32 and 0 < phnum <= 128, "invalid program headers")
-        require(phoff + phentsize * phnum <= path.stat().st_size,
-                "ELF program headers outside file")
-        stream.seek(phoff)
-        types = [struct.unpack_from("<I", stream.read(32))[0] for _ in range(phnum)]
-        require(1 in types and 3 not in types, "ARM binary not static")
-
-
 def verify_native(fw, stock):
     hashes = {}
     for rel in NATIVE:
@@ -201,7 +183,7 @@ def verify_native(fw, stock):
     return hashes
 
 
-def verify_runtime(fw, source, inputs, context, number):
+def verify_runtime(fw, source, inputs, context, number, package):
     patch = regular(source, "mods/020-managed-switch.sh").read_text()
     matches = re.findall(r"^for file in (board-adapter .*?); do$", patch, re.M)
     require(len(matches) == 1, "ambiguous runtime packaging allowlist")
@@ -241,6 +223,18 @@ def verify_runtime(fw, source, inputs, context, number):
                             "toolchain_image_id": receipt["toolchain_image_id"],
                             "timeout_receipt_sha256": context["timeout_receipt_sha256"]},
                  "firmware identity")
+    health_manifest = regular(source, "openwrt/gateway-failover/gf-health.sha256")
+    seen = set()
+    for line in health_manifest.read_text().splitlines():
+        match = re.fullmatch(r"([0-9a-f]{64})  (.+)", line)
+        require(match is not None, "invalid native health source manifest")
+        digest, rel = match.groups()
+        require(rel not in seen and sha(regular(source, rel)) == digest,
+                "native health source/binary digest mismatch")
+        seen.add(rel)
+    require(seen == {"src/gf-health.c", f"{MOD}/{RUNTIME}/gf-health",
+                     "openwrt/gateway-failover/gf-health-x86_64"},
+            "incomplete native health manifest")
     init = regular(fw, "etc/inittab").read_text().splitlines()
     require(init.count("::respawn:/usr/sbin/ax53-failover supervise") == 1,
             "missing or duplicate stock init supervisor")
@@ -258,8 +252,8 @@ def verify_runtime(fw, source, inputs, context, number):
         value = same(regular(fw, rel), regular(inputs, src), rel)
         if src != "public_key":
             hashes[rel] = value
-    verify_arm(regular(fw, "usr/bin/timeout"))
-    verify_arm(regular(fw, f"{RUNTIME}/gf-health"))
+    package.validate_elf(regular(fw, "usr/bin/timeout"))
+    package.validate_elf(regular(fw, f"{RUNTIME}/gf-health"))
     with gzip.open(regular(fw, "www/webpages/js/ManagedSwitchPage-AX.js.gz"), "rb") as stream:
         ui = stream.read(2 * 1024 * 1024 + 1)
     require(len(ui) <= 2 * 1024 * 1024 and b"dhcp_state" in ui, "missing stock SPA integration")
@@ -301,7 +295,7 @@ def run(args):
         "image_sha256": image_sha, "image_bytes": firmware.stat().st_size,
         "geometry": verify_geometry(image, baseline, firmware),
         "native_sha256": verify_native(fw_root, stock_root),
-        "runtime_sha256": verify_runtime(fw_root, source, inputs, context, number),
+        "runtime_sha256": verify_runtime(fw_root, source, inputs, context, number, preparer.package),
         "qualification": "image-only", "installation_authorized": False,
     }
     require(sha(firmware) == image_sha and sha(stock) == STOCK_SHA,

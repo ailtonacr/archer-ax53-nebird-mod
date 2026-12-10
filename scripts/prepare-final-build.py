@@ -90,6 +90,68 @@ def extract_source(archive, workspace):
             workspace.joinpath(*name.parts).chmod(0o755)
 
 
+# The verifier runs from a separately extracted, frozen copy of the
+# source archive, never the build workspace mutated by make firmware.
+VERIFY_SCRIPTS = (
+    "verify-native-candidate.py", "prepare-final-build.py",
+    "build-context.py", "build-input-manifest.py",
+    "check-build-gate.py", "package-timeout.py",
+)
+VERIFY_BOOTSTRAP = """
+import hashlib
+from pathlib import Path
+import subprocess
+import sys
+import tarfile
+archive = Path("/inputs/source.tar")
+expected, image, number = sys.argv[1:]
+with archive.open("rb") as stream:
+    actual = hashlib.file_digest(stream, "sha256").hexdigest()
+if actual != expected:
+    raise SystemExit("frozen archive hash mismatch")
+stage = Path("/verify/tools")
+stage.mkdir(mode=0o700, exist_ok=False)
+names = """ + repr(VERIFY_SCRIPTS) + """
+with tarfile.open(archive, "r:") as source:
+    members = source.getmembers()
+    for name in names:
+        found = [member for member in members if member.name == "scripts/" + name]
+        if len(found) != 1 or not found[0].isfile() or found[0].size > 1024 * 1024:
+            raise SystemExit("missing or invalid verifier source: " + name)
+        with source.extractfile(found[0]) as inp, (stage / name).open("xb") as out:
+            out.write(inp.read())
+subprocess.run([sys.executable, str(stage / "verify-native-candidate.py"),
+                "--inputs", "/inputs", "--results", "/results",
+                "--output", "/verify/evidence", "--image-id", image,
+                "--build-number", number], check=True)
+"""
+
+
+def prepare_verification(root, inputs, results, receipt, args):
+    # Keep the historical Build14/17 workspaces unchanged.
+    if args.build_number < 18:
+        return
+    with tarfile.open(inputs / "source.tar", "r:") as archive:
+        members = archive.getmembers()
+        for name in VERIFY_SCRIPTS:
+            found = [member for member in members if member.name == "scripts/" + name]
+            if len(found) != 1 or not found[0].isfile():
+                raise ValueError("native verifier missing from frozen source: " + name)
+    verify_root = root / "verification"
+    verify_root.mkdir(mode=0o700)
+    image = receipt["toolchain_image_id"]
+    argv = [
+        "docker", "run", "--rm", "--network", "none", "--cpus", str(min(args.cpus, 2)),
+        "--memory", args.memory, "--memory-swap", args.memory,
+        "--mount", f"type=bind,src={inputs},dst=/inputs,readonly",
+        "--mount", f"type=bind,src={results},dst=/results,readonly",
+        "--mount", f"type=bind,src={verify_root},dst=/verify",
+        "-w", "/verify", image, "python3", "-c", VERIFY_BOOTSTRAP,
+        receipt["source_archive_sha256"], image, str(args.build_number),
+    ]
+    write_new(root / "verify-command.sh", "#!/bin/sh\\nset -eu\\nexec " + shlex.join(argv) + "\\n")
+
+
 def prepare(args):
     repo = args.repo.resolve(strict=True)
     # Gate is evaluated on the exact clean checkout, BEFORE any output dir
@@ -166,6 +228,7 @@ def prepare(args):
              "make tools && make firmware BUILD_WORKSPACE_CONFIRMED=1 STOCK=/inputs/stock "
              "FIRMWARE_OUTPUT=/results/Archer-AX53-Failover-final.bin"]
     write_new(root / "build-command.sh", "#!/bin/sh\nset -eu\nexec " + shlex.join(argv) + "\n")
+    prepare_verification(root, inputs, results, receipt, args)
     # Not executable by default. Operator explicitly runs it when ready.
     print("Prepared:", root, "commit:", commit, "image:", image_id)
     print("No firmware build executed. Review frozen inputs before running build-command.sh; installation requires separate gates.")

@@ -311,7 +311,7 @@ def read_external(path, max_gap):
             if gap or state == "unknown":
                 if first_down is not None:
                     intervals.append({"first_down_ms": first_down, "last_down_ms": last_down,
-                                      "lower_ms": last_down - first_down, "upper_ms": None})
+                                      "observed_down_span_ms": last_down - first_down, "conditional_upper_ms": None})
                 last_ok = first_down = last_down = None
                 if state == "unknown":
                     continue
@@ -324,14 +324,14 @@ def read_external(path, max_gap):
                     intervals.append({
                         "first_down_ms": first_down, "last_down_ms": last_down,
                         "next_ok_ms": ts, "previous_ok_ms": last_ok,
-                        "lower_ms": last_down - first_down,
-                        "upper_ms": ts - last_ok if last_ok is not None else None,
+                        "observed_down_span_ms": last_down - first_down,
+                        "conditional_upper_ms": ts - last_ok if last_ok is not None else None,
                     })
                     first_down = last_down = None
                 last_ok = ts
         if first_down is not None:
             intervals.append({"first_down_ms": first_down, "last_down_ms": last_down,
-                              "lower_ms": last_down - first_down, "upper_ms": None})
+                              "observed_down_span_ms": last_down - first_down, "conditional_upper_ms": None})
         output[probe] = {"samples": len(seq), "counts": dict(Counter(s for _, s in seq)),
                          "intervals": intervals}
     if not output:
@@ -355,7 +355,8 @@ def main():
                   "limitations": [
                       "Telemetry may be truncated, interleaved or missing due to ring rotation.",
                       "Internal outage estimates are not client-observed downtime.",
-                      "External sample timestamps have a separate clock; no automatic alignment."
+                      "External sample timestamps have a separate clock; no automatic alignment.",
+                      "A span between down samples does not prove continuous outage; the upper interval assumes one uninterrupted outage."
                   ]}
         if args.external:
             result["external"] = read_external(args.external, args.max_sample_gap_ms)
