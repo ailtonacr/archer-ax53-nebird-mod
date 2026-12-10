@@ -949,6 +949,63 @@ gf_firewall_restore_plan() {
         END {print "COMMIT"}'
 }
 
+# Compare unrelated rules exactly, including order and default policies.
+# Only our three chains and their exact authorized hooks are excluded.
+gf_firewall_unowned_snapshot() {
+    local table="$1" listing
+    case "$table" in filter|nat) ;; *) return 1;; esac
+    listing=$(gf_ipt -t "$table" -S) || return 1
+    printf '%s\n' "$listing" | awk -v table="$table" '
+        table=="filter" && ($1=="-N" || $1=="-A") && ($2=="AX53GF_IN" || $2=="AX53GF_FWD") {next}
+        table=="nat" && ($1=="-N" || $1=="-A") && $2=="AX53GF_NAT" {next}
+        table=="filter" && ($0=="-A INPUT -j AX53GF_IN" || $0=="-A FORWARD -j AX53GF_FWD") {next}
+        table=="nat" && $0=="-A POSTROUTING -j AX53GF_NAT" {next}
+        {print}'
+}
+
+gf_firewall_snapshot_matches() {
+    local actual
+    actual=$(gf_firewall_unowned_snapshot "$1") || return 1
+    [ "$actual" = "$2" ]
+}
+
+# Candidate backend, deliberately not selected by production transitions.
+# Caller must hold exclusive controller and vendor writer ownership.
+# Each table commits independently; a failure is not a successful takeover.
+# The enclosing transaction must compensate using its existing recovery path.
+gf_firewall_restore_apply_candidate() (
+    local filter_before nat_before filter_plan nat_plan rules
+    gf_lock_owned_by_ancestor "${GF_RUN_ROOT:-/var/run}/ax53-network.lock" &&
+        ax53_vendor_quiescent && [ "$(gf_forwarding_get)" = 0 ] || return 1
+    if [ -n "${GF_CONTROL_IF:-}" ]; then gf_control_firewall_verify || return 1; fi
+    rules=$(gf_rules_read) && gf_policy_precedence "$rules" || return 1
+    gf_chain_absent filter AX53GF_IN &&
+        gf_chain_absent filter AX53GF_FWD &&
+        gf_chain_absent nat AX53GF_NAT || return 1
+    filter_before=$(gf_firewall_unowned_snapshot filter) &&
+        nat_before=$(gf_firewall_unowned_snapshot nat) || return 1
+    filter_plan=$(gf_firewall_restore_plan filter) &&
+        nat_plan=$(gf_firewall_restore_plan nat) || return 1
+    # Native parser/kernel dry-run; no fallback to an unscoped restore.
+    printf '%s\n' "$filter_plan" | iptables-restore --noflush --test || return 1
+    printf '%s\n' "$nat_plan" | iptables-restore --noflush --test || return 1
+    # Reject drift between preparation and commit.
+    gf_firewall_snapshot_matches filter "$filter_before" &&
+        gf_firewall_snapshot_matches nat "$nat_before" &&
+        gf_chain_absent filter AX53GF_IN && gf_chain_absent filter AX53GF_FWD &&
+        gf_chain_absent nat AX53GF_NAT &&
+        ax53_vendor_quiescent && [ "$(gf_forwarding_get)" = 0 ] || return 1
+    printf '%s\n' "$filter_plan" | iptables-restore --noflush || return 1
+    gf_firewall_snapshot_matches filter "$filter_before" &&
+        gf_firewall_snapshot_matches nat "$nat_before" &&
+        gf_chain_absent nat AX53GF_NAT &&
+        ax53_vendor_quiescent && [ "$(gf_forwarding_get)" = 0 ] || return 1
+    printf '%s\n' "$nat_plan" | iptables-restore --noflush || return 1
+    gf_firewall_snapshot_matches filter "$filter_before" &&
+        gf_firewall_snapshot_matches nat "$nat_before" &&
+        gf_firewall_verify && [ "$(gf_forwarding_get)" = 0 ]
+)
+
 gf_l3_prepare_firewall() {
     local rules ops line table
     [ "$(gf_forwarding_get)" = 0 ] || return 1
