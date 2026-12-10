@@ -969,12 +969,31 @@ gf_firewall_snapshot_matches() {
     [ "$actual" = "$2" ]
 }
 
+# The native backend may commit filter before nat fails. Compensate only
+# the resources that were proven absent before the attempted transaction.
+# No global restore or deletion of foreign references is permitted.
+gf_firewall_restore_compensate() {
+    local filter_before="$1" nat_before="$2"
+    gf_lock_owned_by_ancestor "${GF_RUN_ROOT:-/var/run}/ax53-network.lock" &&
+        ax53_vendor_quiescent && [ "$(gf_forwarding_get)" = 0 ] || return 1
+    gf_firewall_snapshot_matches filter "$filter_before" &&
+        gf_firewall_snapshot_matches nat "$nat_before" || return 1
+    gf_remove_chain nat POSTROUTING AX53GF_NAT &&
+        gf_remove_chain filter FORWARD AX53GF_FWD &&
+        gf_remove_chain filter INPUT AX53GF_IN || return 1
+    gf_chain_absent filter AX53GF_IN &&
+        gf_chain_absent filter AX53GF_FWD &&
+        gf_chain_absent nat AX53GF_NAT &&
+        gf_firewall_snapshot_matches filter "$filter_before" &&
+        gf_firewall_snapshot_matches nat "$nat_before" &&
+        [ "$(gf_forwarding_get)" = 0 ]
+}
+
 # Candidate backend, deliberately not selected by production transitions.
-# Caller must hold exclusive controller and vendor writer ownership.
-# Each table commits independently; a failure is not a successful takeover.
-# The enclosing transaction must compensate using its existing recovery path.
+# Return 1 for a rejected or compensated attempt; return 2 if ownership
+# or compensation cannot be established. Neither is authorization to route.
 gf_firewall_restore_apply_candidate() (
-    local filter_before nat_before filter_plan nat_plan rules
+    local filter_before nat_before filter_plan nat_plan rules attempted=0
     gf_lock_owned_by_ancestor "${GF_RUN_ROOT:-/var/run}/ax53-network.lock" &&
         ax53_vendor_quiescent && [ "$(gf_forwarding_get)" = 0 ] || return 1
     if [ -n "${GF_CONTROL_IF:-}" ]; then gf_control_firewall_verify || return 1; fi
@@ -986,24 +1005,32 @@ gf_firewall_restore_apply_candidate() (
         nat_before=$(gf_firewall_unowned_snapshot nat) || return 1
     filter_plan=$(gf_firewall_restore_plan filter) &&
         nat_plan=$(gf_firewall_restore_plan nat) || return 1
-    # Native parser/kernel dry-run; no fallback to an unscoped restore.
     printf '%s\n' "$filter_plan" | iptables-restore --noflush --test || return 1
     printf '%s\n' "$nat_plan" | iptables-restore --noflush --test || return 1
-    # Reject drift between preparation and commit.
     gf_firewall_snapshot_matches filter "$filter_before" &&
         gf_firewall_snapshot_matches nat "$nat_before" &&
         gf_chain_absent filter AX53GF_IN && gf_chain_absent filter AX53GF_FWD &&
         gf_chain_absent nat AX53GF_NAT &&
         ax53_vendor_quiescent && [ "$(gf_forwarding_get)" = 0 ] || return 1
-    printf '%s\n' "$filter_plan" | iptables-restore --noflush || return 1
-    gf_firewall_snapshot_matches filter "$filter_before" &&
+    attempted=1
+    if printf '%s\n' "$filter_plan" | iptables-restore --noflush &&
+        gf_firewall_snapshot_matches filter "$filter_before" &&
         gf_firewall_snapshot_matches nat "$nat_before" &&
         gf_chain_absent nat AX53GF_NAT &&
-        ax53_vendor_quiescent && [ "$(gf_forwarding_get)" = 0 ] || return 1
-    printf '%s\n' "$nat_plan" | iptables-restore --noflush || return 1
-    gf_firewall_snapshot_matches filter "$filter_before" &&
+        ax53_vendor_quiescent && [ "$(gf_forwarding_get)" = 0 ] &&
+        printf '%s\n' "$nat_plan" | iptables-restore --noflush &&
+        gf_firewall_snapshot_matches filter "$filter_before" &&
         gf_firewall_snapshot_matches nat "$nat_before" &&
-        gf_firewall_verify && [ "$(gf_forwarding_get)" = 0 ]
+        gf_firewall_verify && [ "$(gf_forwarding_get)" = 0 ]; then
+        return 0
+    fi
+    if [ "$attempted" = 1 ] &&
+        gf_firewall_restore_compensate "$filter_before" "$nat_before"; then
+        printf '%s\n' 'native firewall restore failed; owned changes compensated' >&2
+        return 1
+    fi
+    printf '%s\n' 'native firewall restore failed; ownership or compensation unverified' >&2
+    return 2
 )
 
 gf_l3_prepare_firewall() {
