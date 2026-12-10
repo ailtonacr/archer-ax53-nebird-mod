@@ -100,6 +100,13 @@ done
 # the existing receipts using the same durable removal primitive.
 gf_durable_remove "$data/lab-return.digest" &&
     gf_durable_remove "$data/commissioned.digest" || die 'cannot invalidate qualification'
+# Record the exact lab identity before any attempted insertion. This is
+# evidence only: never issue a commissioning or physical qualification receipt.
+lab_boot=$(gf_boot_id_current) || die 'cannot read boot identity'
+lab_build=$(sed -n 's/^build=//p' /etc/managed-switch-build) || die 'cannot read build'
+case "$lab_build" in ''|*[!0-9]*) die 'invalid build identity';; esac
+printf 'ecm_lab_boot=%s\necm_lab_build=%s\necm_lab_kernel=%s\necm_lab_module_sha256=%s\n' \
+    "$lab_boot" "$lab_build" "$(uname -r)" "${digest%% *}"
 attempted=1
 printf 'ecm_lab_seconds=%s\n' "$seconds"
 echo ecm_lab_phase=initial-drain

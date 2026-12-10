@@ -127,6 +127,17 @@ def read_lab(path):
     raw = path.read_text()
     phases = re.split(r"^ecm_lab_phase=([a-z-]+)$", raw, flags=re.M)
     names = phases[1::2]
+    identity = {}
+    for key, pattern in (
+        ("boot", r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"),
+        ("build", r"[0-9]+"),
+        ("kernel", r"4\.4\.60"),
+        ("module_sha256", r"92fb905d00b98b60e4797bf5b80a6c3b42bc0036b83868b2117c5ab01079db52"),
+    ):
+        values = re.findall(r"^ecm_lab_" + key + "=(" + pattern + r")$", phases[0], re.M)
+        if len(values) != 1:
+            raise ValueError(f"{path}: missing or invalid lab {key}")
+        identity[key] = values[0]
     durations = re.findall(r"^ecm_lab_seconds=(\d+)$", raw, re.M)
     exits = re.findall(r"^ecm_lab_exit_rc=(\d+)$", raw, re.M)
     if len(durations) != 1 or exits != ["0"]:
@@ -173,7 +184,7 @@ def read_lab(path):
         ):
             raise ValueError(f"{path}: missing or invalid trial timestamps")
         samples, peak = len(counts), max(counts)
-    return {"trial_seconds": seconds, "samples": samples,
+    return {"identity": identity, "trial_seconds": seconds, "samples": samples,
             "ipv4_peak_accelerated_count": peak, "drain_elapsed_ms": drains,
             "qualification": "not-proven",
             "limitations": "Counters and native drain status are not external datapath or fencing proof."}
