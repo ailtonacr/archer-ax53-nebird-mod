@@ -22,3 +22,23 @@ gf_layout() {
     esac
     printf '%s 65538 0\n' "$control"
 }
+
+# Derive one setter argument list from a known layout, never from arbitrary
+# driver output. Keep physical state verification independent of this plan.
+gf_layout_vlan_command() {
+    local mode="$1" control="$2" vid="$3" rows
+    rows=$(gf_layout "$mode" "$control") || return 1
+    printf '%s\n' "$rows" | awk -v vid="$vid" '
+        $1==vid && NF==3 {n++;row="set " $1 " " $2 " " $3}
+        END{if(n!=1)exit 1;print row}'
+}
+
+gf_layout_trunk_pvid() {
+    local mode="$1" control="$2"
+    gf_layout "$mode" "$control" >/dev/null || return 1
+    case "$mode" in
+        primary) printf '%s\n' 2;;
+        fenced|fallback|wan-test) printf '%s\n' "$control";;
+        *) return 1;;
+    esac
+}

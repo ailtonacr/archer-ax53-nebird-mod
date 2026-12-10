@@ -9,104 +9,105 @@ rtl_pre_verify() {
         rtl_verify "$1" "$2"
     fi
 }
-_rtl_emit_batch() {
+_rtl_emit_batch() (
     if command -v rtl_write_batch >/dev/null 2>&1; then
         rtl_write_batch "$@"
         return $?
     fi
+    [ "$#" -ge 2 ] && [ $(( $# % 2 )) -eq 0 ] || return 1
+    set -f
     while [ "$#" -ge 2 ]; do
         # Word-split matches rtl_write "$node" arg... convention cleanly.
         # shellcheck disable=SC2086
         rtl_write "$1" $2 || return 1
         shift 2
     done
+)
+# These helpers only generate typed operations from a validated target.
+# Every transition below retains the existing intermediate readback.
+rtl_layout_vlan() (
+    local cmd
+    cmd=$(gf_layout_vlan_command "$1" "$2" "$3") || return 1
+    set -f
+    set -- $cmd
+    rtl_write vlan "$@"
+)
+
+rtl_layout_trunk() {
+    local pvid
+    pvid=$(gf_layout_trunk_pvid "$1" "$2") || return 1
+    rtl_write port pvid set 1 "$pvid" 0
 }
+
 rtl_fence() {
-    local control="$1"
-    gf_layout fenced "$control" >/dev/null || return 1
+    local control="$1" wan lan
+    wan=$(gf_layout_vlan_command fenced "$control" 4094) || return 1
+    lan=$(gf_layout_vlan_command fenced "$control" 2) || return 1
     rtl_pre_verify primary "$control" || return 1
-    # Group ONLY W1+W2 (all 4 subsets are recognized isolated layouts: primary,
-    # wan-fenced, wan-test-pvid, lan-fenced), verify lan-fenced live, then write PVID.
-    _rtl_emit_batch \
-        vlan "set 4094 1 1" \
-        vlan "set 2 65564 28" || return 1
+    # Only the existing W1/W2 group is permitted; verify the intermediate
+    # LAN-fenced state before changing the trunk PVID.
+    _rtl_emit_batch vlan "$wan" vlan "$lan" || return 1
     rtl_verify lan-fenced "$control" || return 1
-    rtl_write port pvid set 1 "$control" 0 || return 1
+    rtl_layout_trunk fenced "$control" || return 1
     rtl_verify fenced "$control"
 }
-rtl_enable_local_wan() {
-    local control="$1"
-    gf_layout fallback "$control" >/dev/null || return 1
-    rtl_pre_verify fenced "$control" || return 1
-    rtl_write vlan set 4094 65537 1 || return 1
-    rtl_verify fallback "$control"
+
+rtl_vlan_transition() {
+    local source="$1" target="$2" control="$3"
+    case "$source:$target" in
+        fenced:fallback|fallback:fenced|fenced:wan-test|wan-test:fenced) ;;
+        *) return 1;;
+    esac
+    rtl_pre_verify "$source" "$control" &&
+        rtl_layout_vlan "$target" "$control" 4094 &&
+        rtl_verify "$target" "$control"
 }
-rtl_disable_local_wan() {
-    local control="$1"
-    gf_layout fenced "$control" >/dev/null || return 1
-    rtl_pre_verify fallback "$control" || return 1
-    rtl_write vlan set 4094 1 1 || return 1
-    rtl_verify fenced "$control"
-}
-rtl_open_wan_test() {
-    local control="$1"
-    gf_layout wan-test "$control" >/dev/null || return 1
-    rtl_pre_verify fenced "$control" || return 1
-    rtl_write vlan set 4094 3 1 || return 1
-    rtl_verify wan-test "$control"
-}
-rtl_close_wan_test() {
-    local control="$1"
-    gf_layout fenced "$control" >/dev/null || return 1
-    rtl_pre_verify wan-test "$control" || return 1
-    rtl_write vlan set 4094 1 1 || return 1
-    rtl_verify fenced "$control"
-}
+
+rtl_enable_local_wan() { rtl_vlan_transition fenced fallback "$1"; }
+rtl_disable_local_wan() { rtl_vlan_transition fallback fenced "$1"; }
+rtl_open_wan_test() { rtl_vlan_transition fenced wan-test "$1"; }
+rtl_close_wan_test() { rtl_vlan_transition wan-test fenced "$1"; }
+
 rtl_reconnect() {
     local control="$1"
-    gf_layout primary "$control" >/dev/null || return 1
     rtl_pre_verify wan-test "$control" || return 1
-    # Local services must already be off; verify PVID1=2 on hardware BEFORE
-    # reconnecting LAN VID2 so silent PVID write failure cannot cause split-brain.
-    rtl_write port pvid set 1 2 0 || return 1
+    rtl_layout_trunk primary "$control" || return 1
     rtl_verify wan-test-pvid "$control" || return 1
-    rtl_write vlan set 2 65566 28 || return 1
+    rtl_layout_vlan primary "$control" 2 || return 1
     rtl_verify primary "$control"
 }
 
-# Recover only recognized, fully read-back intermediate layouts. Caller
-# must prove local L3 off and journal/profile ownership before invoking.
-# No writes to an unknown layout and no automatic production reconnection.
+# Recover only recognized intermediate layouts. The fallback reader for
+# older adapters performs the same ordered comparisons as before.
+rtl_fence_source() {
+    local control="$1" state
+    if command -v rtl_classify >/dev/null 2>&1; then
+        rtl_classify "$control"
+        return $?
+    fi
+    for state in fenced wan-test-pvid wan-fenced lan-fenced; do
+        if rtl_verify "$state" "$control"; then
+            printf '%s\n' "$state"
+            return 0
+        fi
+    done
+    return 1
+}
+
 rtl_normalize_fence() {
     local control="$1" state
     ! command -v rtl_invalidate_asic >/dev/null 2>&1 || rtl_invalidate_asic
-    if command -v rtl_classify >/dev/null 2>&1; then
-        state=$(rtl_classify "$control") || return 1
-        case "$state" in
-            fenced) return 0;;
-            wan-test-pvid)
-                rtl_write vlan set 4094 1 1 && rtl_verify lan-fenced "$control" &&
-                    rtl_write port pvid set 1 "$control" 0 && rtl_verify fenced "$control";;
-            wan-fenced)
-                rtl_write vlan set 2 65564 28 && rtl_verify lan-fenced "$control" &&
-                    rtl_write port pvid set 1 "$control" 0 && rtl_verify fenced "$control";;
-            lan-fenced)
-                rtl_write port pvid set 1 "$control" 0 && rtl_verify fenced "$control";;
-            *) return 1;;
-        esac
-        return $?
-    fi
-    if rtl_verify fenced "$control"; then return 0; fi
-    if rtl_verify wan-test-pvid "$control"; then
-        rtl_write vlan set 4094 1 1 && rtl_verify lan-fenced "$control" &&
-            rtl_write port pvid set 1 "$control" 0 && rtl_verify fenced "$control"
-        return $?
-    fi
-    if rtl_verify wan-fenced "$control"; then
-        rtl_write vlan set 2 65564 28 && rtl_verify lan-fenced "$control" &&
-            rtl_write port pvid set 1 "$control" 0 && rtl_verify fenced "$control"
-        return $?
-    fi
-    rtl_verify lan-fenced "$control" || return 1
-    rtl_write port pvid set 1 "$control" 0 && rtl_verify fenced "$control"
+    state=$(rtl_fence_source "$control") || return 1
+    case "$state" in
+        fenced) return 0;;
+        wan-test-pvid)
+            rtl_layout_vlan fenced "$control" 4094 &&
+                rtl_verify lan-fenced "$control" || return 1;;
+        wan-fenced)
+            rtl_layout_vlan fenced "$control" 2 &&
+                rtl_verify lan-fenced "$control" || return 1;;
+        lan-fenced) ;;
+        *) return 1;;
+    esac
+    rtl_layout_trunk fenced "$control" && rtl_verify fenced "$control"
 }
