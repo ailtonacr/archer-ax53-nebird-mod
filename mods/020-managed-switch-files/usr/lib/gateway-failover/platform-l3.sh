@@ -1056,7 +1056,26 @@ gf_firewall_restore_apply_candidate() (
     return 2
 )
 
+# Build-bound backend choice, covered by the existing runtime digest.
+# No UCI, environment or CLI override. Promotion requires a separately
+# reviewed source change after physical/native restore qualification.
+gf_firewall_backend() {
+    printf '%s\n' imperative
+}
+
+# Every takeover, restore and boot recovery uses this common entry point.
+# Never retry another backend after a partially committed native attempt.
 gf_l3_prepare_firewall() {
+    local backend
+    backend=$(gf_firewall_backend) || return 1
+    case "$backend" in
+        imperative) gf_firewall_apply_imperative;;
+        native-restore) gf_firewall_restore_apply_candidate;;
+        *) return 1;;
+    esac
+}
+
+gf_firewall_apply_imperative() {
     local rules ops line table
     [ "$(gf_forwarding_get)" = 0 ] || return 1
     if [ -n "${GF_CONTROL_IF:-}" ]; then gf_control_firewall_verify || return 1; fi
