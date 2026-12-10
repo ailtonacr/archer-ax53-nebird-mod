@@ -902,44 +902,110 @@ EOF
     return "$last_rc"
 }
 
-# Called under the existing controller lock, only for stable fallback.
-# An absent client or interrupted apply is work even if no event remains.
+# Derive one lease lifecycle state from the actual records and native client.
+# Read only: callers retain the exclusive gateway lock for recovery.
+# A missing applied record is normal only while no WAN resources remain.
 gf_wan_applied_invalid() (
-    # Absence during acquisition is normal; a present but invalid record is work.
     [ -e "$GF_RUN/wan.applied" ] || [ -L "$GF_RUN/wan.applied" ] || return 1
     ! gf_wan_applied_load
 )
-gf_wan_runtime_work_pending() {
-    local event
-    [ "$GF_WAN_MODE" = dhcp ] || return 1
-    [ ! -e "$GF_RUN/wan.reconcile" ] && [ ! -L "$GF_RUN/wan.reconcile" ] || return 0
-    gf_l3_wan_dhcp_pid >/dev/null 2>&1 || return 0
-    gf_wan_applied_invalid && return 0
-    for event in "$GF_RUN/dhcp-events"/ev-*; do
-        [ -f "$event" ] && [ ! -L "$event" ] && return 0
+
+gf_wan_queue_state() {
+    local qdir="$GF_RUN/dhcp-events" event pending=0
+    if [ -L "$qdir" ]; then printf '%s\n' invalid; return 0; fi
+    if [ ! -e "$qdir" ]; then printf '%s\n' empty; return 0; fi
+    if [ ! -d "$qdir" ] || [ ! -r "$qdir" ] || [ ! -x "$qdir" ]; then
+        printf '%s\n' invalid
+        return 0
+    fi
+    for event in "$qdir"/ev-*; do
+        [ -e "$event" ] || [ -L "$event" ] || continue
+        if [ ! -f "$event" ] || [ -L "$event" ]; then
+            printf '%s\n' invalid
+            return 0
+        fi
+        pending=1
     done
-    return 1
+    if [ "$pending" = 1 ]; then printf '%s\n' pending; else printf '%s\n' empty; fi
+}
+
+# In the lease acquisition window, the owned LAN rule/route can still be
+# present but the WAN address, WAN source rule and default route must not be.
+gf_wan_unleased_kernel_verify() {
+    local rules routes entry
+    gf_wan_ipv4_empty || return 1
+    rules=$(gf_rules_read) || return 1
+    routes=$(gf_table_read) || return 1
+    entry=$(gf_rule_at "$rules" "$((GF_RULE+1))") || return 1
+    [ -z "$entry" ] || return 1
+    gf_policy_precedence "$rules" || return 1
+    entry=$(gf_rule_at "$rules" "$GF_RULE") || return 1
+    if [ -n "$entry" ]; then
+        gf_rule_matches "$entry" "$GF_RULE" "$GF_NET" || return 1
+    fi
+    printf '%s\n' "$routes" | awk -v lan="$GF_LAN" -v net="$GF_NET" '
+        NF==0 {next}
+        NF==5 && $1==net && $2=="dev" && $3==lan && $4=="scope" && $5=="link" {n++;next}
+        {bad=1}
+        END {exit !(n<=1&&!bad)}'
+}
+
+gf_wan_runtime_state() (
+    local queue
+    [ "$GF_WAN_MODE" = dhcp ] || { echo static; return 0; }
+    queue=$(gf_wan_queue_state) || return 1
+    if [ "$queue" = invalid ]; then echo invalid-queue; return 0; fi
+    if [ -e "$GF_RUN/wan.reconcile" ] || [ -L "$GF_RUN/wan.reconcile" ]; then
+        echo reconcile
+    elif ! gf_l3_wan_dhcp_identity >/dev/null 2>&1; then
+        echo client-lost
+    elif [ "$queue" = pending ]; then
+        echo events
+    elif gf_wan_applied_invalid; then
+        echo lease-invalid
+    elif [ -e "$GF_RUN/wan.applied" ] || [ -L "$GF_RUN/wan.applied" ]; then
+        echo leased
+    elif gf_wan_unleased_kernel_verify; then
+        echo acquiring
+    else
+        echo unleased-kernel-drift
+    fi
+)
+
+gf_wan_runtime_work_pending() {
+    local state
+    state=$(gf_wan_runtime_state) || return 0
+    case "$state" in static|leased|acquiring) return 1;; *) return 0;; esac
+}
+
+# All retries enter through the existing serialized reconciliation path.
+# Never overwrite an unknown event directory or follow a foreign record.
+gf_wan_restart_acquisition() {
+    gf_l3_wan_dhcp_stop && gf_wan_deconfig_apply && gf_l3_wan_dhcp_start
 }
 
 gf_wan_service_runtime() {
-    [ "$GF_WAN_MODE" = dhcp ] || return 0
-    if ! gf_l3_wan_dhcp_pid >/dev/null 2>&1 ||
-        [ -e "$GF_RUN/wan.reconcile" ] || [ -L "$GF_RUN/wan.reconcile" ]; then
-        # Reacquire rather than assuming a vanished client still owns a valid
-        # lease. Reconcile old kernel resources before starting a new client.
-        gf_l3_wan_dhcp_stop &&
-            gf_wan_deconfig_apply &&
-            gf_l3_wan_dhcp_start || return 1
-    fi
-    local rc=0
+    local state rc=0
+    state=$(gf_wan_runtime_state) || return 1
+    case "$state" in
+        static|leased|acquiring) return 0;;
+        invalid-queue) return 1;;
+        reconcile|client-lost|lease-invalid|unleased-kernel-drift)
+            gf_wan_restart_acquisition || return 1;;
+        events) ;;
+        *) return 1;;
+    esac
     gf_wan_process_events runtime || rc=$?
-    # Drain queued valid renewals first. A lost callback must not leave
-    # expired WAN resources in the kernel even while the client is alive.
-    if gf_wan_applied_invalid; then
-        gf_l3_wan_dhcp_stop &&
-            gf_wan_deconfig_apply &&
-            gf_l3_wan_dhcp_start || return 1
-    fi
+    # A valid renewal is consumed before deciding that a lease expired.
+    # Failed partial apply retains its reconcile evidence for the next tick.
+    state=$(gf_wan_runtime_state) || return 1
+    case "$state" in
+        lease-invalid|unleased-kernel-drift)
+            gf_wan_restart_acquisition || return 1;;
+        invalid-queue|reconcile|client-lost) return 1;;
+        static|leased|acquiring|events) ;;
+        *) return 1;;
+    esac
     return "$rc"
 }
 
