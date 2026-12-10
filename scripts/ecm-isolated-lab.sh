@@ -24,12 +24,13 @@ stage=$(CDPATH= cd -- "$(dirname "$0")" && pwd)
 . "$lib/vendor-guard.sh"
 # The bounded drain uses this staged directory; verify it can source the
 # same native runtime helper before attempting module insertion.
-for f in "$stage/process-lock.sh" "$stage/offload-ecm.sh"; do
+for f in "$stage/process-lock.sh" "$stage/offload-policy.sh" "$stage/offload-ecm.sh"; do
     [ -f "$f" ] && [ ! -L "$f" ] && [ -r "$f" ] || die 'incomplete lab kit'
 done
 staged=$(sha256sum "$stage/process-lock.sh") || die 'cannot hash lab helper'
 installed=$(sha256sum "$lib/process-lock.sh") || die 'cannot hash runtime helper'
 [ "${staged%% *}" = "${installed%% *}" ] || die 'runtime helper differs from lab kit'
+. "$stage/offload-policy.sh"
 . "$stage/offload-ecm.sh"
 base=/sys/kernel/debug/ecm
 redirect=/proc/sys/dev/nss/general/redirect
@@ -53,10 +54,13 @@ cleanup() {
     if [ "$attempted" = 1 ]; then
         # Once insertion was attempted, preserve isolation/guards until a
         # deliberate cold boot. Counters alone cannot prove hardware drain.
-        if gf_ecm_drain_bounded "$stage" "$base" 5000 &&
+        echo ecm_lab_phase=final-drain
+        if gf_ecm_drain_report "$stage" "$base" 5000 &&
             [ "$(gf_ecm_number "$redirect")" = 0 ]; then
             echo 'ECM counters drained; physical datapath still unqualified.'
+            echo ecm_lab_final_counters=drained
         else
+            echo ecm_lab_final_counters=unknown
             echo 'ECM state UNKNOWN; drain failed or module absent.' >&2
             rc=1
         fi
@@ -67,6 +71,7 @@ cleanup() {
             [ "$(cat "$arm")" = "$identity" ]; then rm -f "$arm" || rc=1; fi
         gf_lock_release "$lock" || rc=1
     fi
+    printf 'ecm_lab_exit_rc=%s\n' "$rc"
     exit "$rc"
 }
 trap cleanup EXIT
@@ -96,28 +101,41 @@ done
 # the existing receipts using the same durable removal primitive.
 gf_durable_remove "$data/lab-return.digest" &&
     gf_durable_remove "$data/commissioned.digest" || die 'cannot invalidate qualification'
+# Record the exact lab identity before any attempted insertion. This is
+# evidence only: never issue a commissioning or physical qualification receipt.
+lab_boot=$(gf_boot_id_current) || die 'cannot read boot identity'
+lab_build=$(sed -n 's/^build=//p' /etc/managed-switch-build) || die 'cannot read build'
+case "$lab_build" in ''|*[!0-9]*) die 'invalid build identity';; esac
+printf 'ecm_lab_boot=%s\necm_lab_build=%s\necm_lab_kernel=%s\necm_lab_module_sha256=%s\n' \
+    "$lab_boot" "$lab_build" "$(uname -r)" "${digest%% *}"
 attempted=1
+printf 'ecm_lab_seconds=%s\n' "$seconds"
+echo ecm_lab_phase=initial-drain
 # The stock loader uses front_end_selection=1 for NSS. Do not run the
 # unrestricted stock start (which can also load SFE and enable Wi-Fi redirect).
 # Insertion itself may briefly enable frontends; PHYSICAL isolation is required.
 timeout -k 1 10 insmod "$module" front_end_selection=1 || die 'ECM insertion failed or timed out'
-gf_ecm_drain_bounded "$stage" "$base" 5000 || die 'initial ECM suspension unverified'
+gf_ecm_drain_report "$stage" "$base" 5000 || die 'initial ECM suspension unverified'
 [ "$(gf_ecm_number "$redirect")" = 0 ] || die 'unexpected redirect after insertion'
 timeout -k 0.2 2 sh -c '
+    . "$1/offload-policy.sh" || exit 1
     . "$1/offload-ecm.sh"
     gf_ecm_observe /proc/modules /sys/module /sys/kernel/debug/ecm
 ' sh "$stage" || die 'cannot observe loaded frontend'
 if [ "$seconds" -gt 0 ]; then
     timeout -k 0.2 6 sh -c '
+        . "$1/offload-policy.sh" || exit 1
         . "$1/offload-ecm.sh"
         gf_ecm_lab_resume_ipv4 /proc/modules /sys/module /sys/kernel/debug/ecm /proc/sys/dev/nss/general/redirect
     ' sh "$stage" || die 'IPv4 resume unverified'
+    echo ecm_lab_phase=ipv4-trial
     printf 'IPv4 trial window: %s seconds (isolated test endpoints only)\n' "$seconds"
     trial_start=$(gf_poll_now) || die 'clock unavailable'
     budget=$((seconds*1000))
     while gf_poll_fresh "$trial_start" "$budget"; do
         printf 'trial_uptime=%s\n' "$(gf_poll_now)"
         timeout -k 0.2 2 sh -c '
+            . "$1/offload-policy.sh" || exit 1
             . "$1/offload-ecm.sh"
             gf_ecm_lab_ipv4_report /proc/modules /sys/module /sys/kernel/debug/ecm /proc/sys/dev/nss/general/redirect
         ' sh "$stage" || die 'trial observation changed or unverified'

@@ -4,6 +4,7 @@ ROOT=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
 LIB="$ROOT/mods/020-managed-switch-files/usr/lib/gateway-failover"
 . "$LIB/telemetry.sh"
 . "$LIB/process-lock.sh"
+. "$LIB/offload-policy.sh"
 . "$LIB/offload-ecm.sh"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT

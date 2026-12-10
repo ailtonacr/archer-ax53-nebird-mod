@@ -162,7 +162,7 @@ acquire() {
     # An unresolved physical migration blocks configuration and ownership
     # changes, but not inspection or stopping a monitor.
     case "${requested_command:-}" in
-        status|diagnostics|lock-status|diagnose-full-layout|diagnose-vid1-state|diagnose-rtl|stop-monitor|observer-stop|install-vid1|remove-vid1|restore-vid1-normal-boot|boot-policy-stage|boot-fallback-fence|restore-fallback-boot) ;;
+        status|diagnostics|ecm-runtime-plan|lock-status|diagnose-full-layout|diagnose-vid1-state|diagnose-rtl|stop-monitor|observer-stop|install-vid1|remove-vid1|restore-vid1-normal-boot|boot-policy-stage|boot-fallback-fence|restore-fallback-boot) ;;
         *) [ ! -e "$DATA/gateway-failover/vid1.pending" ] && [ ! -L "$DATA/gateway-failover/vid1.pending" ] ||
             die "VID1 migration pending; preserve local recovery state";;
     esac
@@ -844,7 +844,7 @@ EOF
 # lock, including against stock writers and a surviving worker after a crash.
 controller_command() {
     case "$1" in
-        set-*|init|boot-*|request-*|clear-lab-recover-request|stop-monitor|observer-stop|authorize-auto|manual-*|reconcile-*|recover-*|restore-*|install-vid1|remove-vid1|prepare-*|remove-control-linux|cleanup-control-boot|tick|tick-observe|tick-auto|process-dhcp-events|diagnose-rtl|diagnose-full-layout|diagnose-vid1-state) return 0;;
+        set-*|init|boot-*|request-*|clear-lab-recover-request|stop-monitor|observer-stop|authorize-auto|manual-*|reconcile-*|recover-*|restore-*|install-vid1|remove-vid1|prepare-*|remove-control-linux|cleanup-control-boot|tick|tick-observe|tick-auto|process-dhcp-events|ecm-runtime-plan|diagnose-rtl|diagnose-full-layout|diagnose-vid1-state) return 0;;
         *) return 1;;
     esac
 }
@@ -1401,6 +1401,11 @@ case "${1:-}" in
         if [ "${2:-}" = supervised ] && gf_admin_waiting_present "$RUN"; then exit 75; fi
         acquire; read_conf
         bounded_adapter 30 process-dhcp-events
+        ;;
+    ecm-runtime-plan)
+        [ "$#" -eq 1 ] || die "unexpected arguments"
+        acquire
+        bounded_adapter 25 ecm-runtime-plan
         ;;
     offload-boot-policy)
         acquire
@@ -2488,5 +2493,5 @@ case "${1:-}" in
         load_state; reconcile
         ;;
     runner-policy) read_conf read-only; printf '%s %s\n' "$mode" "$interval" ;;
-    *) die "usage: ax53-failover control-boot-policy|set-control-boot-policy managed|manual|boot-control|wan-led-policy|set-wan-led-policy stock|managed --confirmed-local-lab|wan-led-refresh|offload-boot-policy|set-offload-boot-policy stock|software-only --confirmed-local-lab|native-l3-boot-policy|set-native-l3-boot-policy stock|l2-only --confirmed-local-lab|network-profile|set-network-profile REVISION_OR_NONE WAN_IP PREFIX UPSTREAM PRIMARY_WAN_OR_NONE PRIMARY_START PRIMARY_END FALLBACK_START FALLBACK_END DNS1 DNS2 ALIAS_OR_NONE|init|status|tick|run|run-auto|install-vid1 --confirmed-local-lab|remove-vid1 --confirmed-local-lab|restore-vid1-normal-boot --confirmed-local-lab|prepare-control-linux --confirmed-local-lab|remove-control-linux --confirmed-local-lab|recover-control-linux --confirmed-local-lab|restore-control-boot --confirmed-local-lab|cleanup-control-boot --confirmed-local-lab|restore-fallback-boot --confirmed-local-lab|prepare-ecm --confirmed-local-lab|wan-indicator|wan-led-plan|set-lab --confirmed-local-lab|authorize-auto --validated-local-lab|set-auto|set-monitor-policy 1 FAIL_SAMPLES(3..5) RECOVERY_SAMPLES(30..3600)|set-auto-return 0|1|manual-takeover --confirmed-local-lab|manual-return|set-observe|set-disabled|reconcile-normal|reconcile-fallback|recover-isolated|recover-primary|recover-normal --confirmed-local-lab|diagnose-rtl --confirmed-local-lab ABI CONTROL_VID|diagnose-full-layout --confirmed-local-lab SECONDS|diagnose-vid1-state --confirmed-local-lab SECONDS CONTROL_VID|diagnostics|lock-status|recover-locks --confirmed-quiescent" ;;
+    *) die "usage: ax53-failover control-boot-policy|set-control-boot-policy managed|manual|boot-control|wan-led-policy|set-wan-led-policy stock|managed --confirmed-local-lab|wan-led-refresh|ecm-runtime-plan|offload-boot-policy|set-offload-boot-policy stock|software-only --confirmed-local-lab|native-l3-boot-policy|set-native-l3-boot-policy stock|l2-only --confirmed-local-lab|network-profile|set-network-profile REVISION_OR_NONE WAN_IP PREFIX UPSTREAM PRIMARY_WAN_OR_NONE PRIMARY_START PRIMARY_END FALLBACK_START FALLBACK_END DNS1 DNS2 ALIAS_OR_NONE|init|status|tick|run|run-auto|install-vid1 --confirmed-local-lab|remove-vid1 --confirmed-local-lab|restore-vid1-normal-boot --confirmed-local-lab|prepare-control-linux --confirmed-local-lab|remove-control-linux --confirmed-local-lab|recover-control-linux --confirmed-local-lab|restore-control-boot --confirmed-local-lab|cleanup-control-boot --confirmed-local-lab|restore-fallback-boot --confirmed-local-lab|prepare-ecm --confirmed-local-lab|wan-indicator|wan-led-plan|set-lab --confirmed-local-lab|authorize-auto --validated-local-lab|set-auto|set-monitor-policy 1 FAIL_SAMPLES(3..5) RECOVERY_SAMPLES(30..3600)|set-auto-return 0|1|manual-takeover --confirmed-local-lab|manual-return|set-observe|set-disabled|reconcile-normal|reconcile-fallback|recover-isolated|recover-primary|recover-normal --confirmed-local-lab|diagnose-rtl --confirmed-local-lab ABI CONTROL_VID|diagnose-full-layout --confirmed-local-lab SECONDS|diagnose-vid1-state --confirmed-local-lab SECONDS CONTROL_VID|diagnostics|lock-status|recover-locks --confirmed-quiescent" ;;
 esac

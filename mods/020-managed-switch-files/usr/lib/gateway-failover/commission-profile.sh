@@ -15,8 +15,8 @@ gf_commission_paths() {
         usr/sbin/ax53-failover usr/sbin/ax53-switch \
         usr/bin/timeout usr/share/licenses/ax53-timeout/receipt.json \
         usr/share/licenses/ax53-timeout/COPYING \
-        lib/modules/4.4.60/qca-ssdk.ko bin/busybox usr/bin/flock \
-        usr/sbin/ip usr/sbin/dnsmasq usr/sbin/xtables-multi usr/sbin/monit \
+        lib/modules/4.4.60/qca-ssdk.ko lib/modules/4.4.60/ecm.ko bin/busybox usr/bin/flock \
+        usr/sbin/ip usr/sbin/dnsmasq usr/sbin/xtables-multi usr/sbin/monit usr/sbin/conntrack sbin/netifd \
         etc/init.d/gateway-failover etc/init.d/managed-switch etc/init.d/ax53-control-recovery etc/inittab \
         etc/init.d/switch etc/init.d/firewall etc/init.d/nat etc/init.d/network \
         etc/init.d/networkx etc/init.d/dnsmasq etc/init.d/radvd etc/init.d/dhcp6s etc/init.d/phyport lib/switch/core_phy.sh lib/switch/core.sh \
@@ -47,7 +47,7 @@ $list
 EOF
     [ "$#" -gt 0 ] || return 1
     digest=$(
-        { printf '%s\n' AX53-COMMISSION-V8 "offload_boot=$policy" "native_l3_boot=$native_l3_policy" &&
+        { printf '%s\n' AX53-COMMISSION-V9 "offload_boot=$policy" "native_l3_boot=$native_l3_policy" &&
             sha256sum "$@"
         } | sha256sum
     ) || return 1

@@ -69,6 +69,14 @@ if [ -r /proc/sys/dev/nss/general/redirect ]; then
     printf 'nss_redirect='
     cat /proc/sys/dev/nss/general/redirect
 fi
+# Read only native conntrack statistics (never dump or delete flows).
+echo '=== conntrack version ==='
+if command -v conntrack >/dev/null 2>&1; then conntrack -V 2>/dev/null || :; fi
+for node in speed duplex carrier; do
+    file="/sys/class/net/eth1/$node"
+    value=$(cat "$file" 2>/dev/null) || value=unavailable
+    printf 'eth1.%s=%s\n' "$node" "$value"
+done
 # Raw snapshots retain monotonic timestamps and cumulative native counters.
 # A client-side speed test can run concurrently; no traffic generated here.
 i=0
@@ -82,6 +90,26 @@ while [ "$i" -lt "$samples" ]; do
     awk '/^cpu[0-9]+ /{print}' /proc/stat
     echo '=== networking softirq snapshot ==='
     grep -E 'NET_RX:|NET_TX:' /proc/softirqs || :
+    echo '=== ECM sample ==='
+    if [ -d "$base" ]; then
+        echo sample_ecm=present
+        for f in front_end_ipv4_stop front_end_ipv6_stop ecm_nss_ipv4/accelerated_count ecm_nss_ipv4/pending_accel_count ecm_nss_ipv4/pending_decel_count ecm_nss_ipv6/accelerated_count ecm_nss_ipv6/pending_accel_count ecm_nss_ipv6/pending_decel_count; do
+            v=$(cat "$base/$f" 2>/dev/null) || v=unavailable
+            case "$v" in ''|*[!0-9]*) v=unavailable;; esac
+            printf 'sample_ecm.%s=%s\n' "$f" "$v"
+        done
+    else
+        echo sample_ecm=absent
+    fi
+    echo '=== connection tracking counters ==='
+    for node in nf_conntrack_count nf_conntrack_max; do
+        value=$(cat "/proc/sys/net/netfilter/$node" 2>/dev/null) || value=unavailable
+        case "$value" in ''|*[!0-9]*) value=unavailable;; esac
+        printf '%s=%s\n' "$node" "$value"
+    done
+    if command -v conntrack >/dev/null 2>&1; then
+        conntrack -S 2>/dev/null || echo conntrack_stats=unavailable
+    fi
     echo '=== interface counters ==='
     awk '$1~/^(br-lan|eth1|eth1\.4094|eth1\.2|eth1\.99):$/{print}' /proc/net/dev
     [ "$i" -eq "$samples" ] || sleep 1

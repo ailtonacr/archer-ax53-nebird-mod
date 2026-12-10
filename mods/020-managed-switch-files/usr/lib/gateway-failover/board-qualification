@@ -145,13 +145,8 @@ primary_lan_health() {
 }
 
 offload_off() {
-    local modules mod active
-    modules=$(cat /proc/modules) || { reject "cannot read /proc/modules"; return 1; }
-    active=$(printf '%s\n' "$modules" | awk 'tolower($1) ~ /^(ecm|ecm_ovs|qca_nss_ecm|qca_nss_mscs|shortcut_fe|shortcut_fe_cm|shortcut_fe_ipv6|shortcut_fe_drv|fast_classifier|sfe|nf_sc|qca_nss_ppe|ppe_drv)$/ {print $1; exit}')
-    [ -z "$active" ] || { reject "offload active in /proc/modules: $active"; return 1; }
-    for mod in ecm ecm_ovs qca_nss_ecm qca_nss_mscs shortcut_fe shortcut_fe_cm shortcut_fe_ipv6 shortcut_fe_drv fast_classifier sfe nf_sc qca_nss_ppe ppe_drv; do
-        [ ! -d "/sys/module/$mod" ] || { reject "offload module present: /sys/module/$mod"; return 1; }
-    done
+    gf_offload_mutation_allowed /proc/modules /sys/module ||
+        { reject "optional acceleration inventory is active or unverified"; return 1; }
 }
 
 prepare_ecm() {
@@ -682,6 +677,65 @@ recover_control_linux() {
     fi
 }
 
+# Candidate owner eligibility is a fresh, lock-scoped observation. This
+# uses the existing physical layout reader, transaction seal, commission
+# digest and full L3 verifier rather than another ownership protocol.
+# It does not load ECM, change policy, write a receipt or authorize drain.
+ecm_owner_eligibility() (
+    local run="${GF_RUN_ROOT:-/var/run}" boot token pending current
+    gf_lock_owned_by_ancestor "$run/ax53-network.lock" || return 1
+    gf_journal_is "$DATA/journal" stable:FAILOVER || return 1
+    [ -f "$DATA/config" ] && [ ! -L "$DATA/config" ] || return 1
+    [ "$(sed -n 's/^mode=//p' "$DATA/config")" = auto ] || return 1
+    [ "$(gf_offload_boot_read "$DATA/offload-boot.conf")" = software-only ] &&
+        [ "$(gf_native_l3_boot_read "$DATA/native-l3-boot.conf")" = l2-only ] || return 1
+    for pending in "$DATA/control.pending" "$DATA/vid1.pending" \
+        "$DATA/control-boot.intent" "$DATA/../managed-switch/transition.pending" \
+        "$run/gateway-failover.arm.pending" "$run/ax53-lock-recovery.lock" \
+        "$GF_RUN/wan.reconcile"; do
+        [ ! -e "$pending" ] && [ ! -L "$pending" ] || return 1
+    done
+    gf_transaction_matches "$DATA" || return 1
+    boot=$(gf_boot_id_current) || return 1
+    # A cold-boot recovery must establish its own new, qualified ownership.
+    [ "$(gf_boot_id_read "$DATA/transaction.boot")" = "$boot" ] || return 1
+    token=$(gf_commission_digest "$DATA" "$LIB" "") || return 1
+    [ "$(gf_commission_receipt_read "$DATA/commissioned.digest")" = "$token" ] &&
+        [ "$(gf_commission_receipt_read "$DATA/lab-return.digest")" = "$token" ] || return 1
+    firmware_matches && gf_managed_profile_matches "$DATA/../managed-switch/config" &&
+        control_matches && layout_matches fallback && native_off && ax53_vendor_quiescent &&
+        owned_rules && gf_l3_verify full || return 1
+    [ "$(gf_l3_dns_mode_active)" = full ] || return 1
+    # Pending renewals/deconfig mean that the next action is reconciliation.
+    if gf_wan_runtime_work_pending; then return 1; fi
+    current=$(gf_boot_id_current) || return 1
+    [ "$boot" = "$current" ] &&
+        gf_journal_is "$DATA/journal" stable:FAILOVER &&
+        gf_transaction_matches "$DATA" &&
+        gf_lock_owned_by_ancestor "$run/ax53-network.lock"
+)
+
+ecm_runtime_plan() (
+    local journal dns observation state owner=unverified work=idle action
+    . "$LIB/offload-ecm.sh" || return 1
+    journal=$(gf_journal_read "$DATA/journal") || journal=unknown
+    dns=$(gf_l3_dns_mode_active 2>/dev/null) || dns=off
+    observation=$(gf_ecm_observe_bounded "$LIB" /proc/modules /sys/module /sys/kernel/debug/ecm) ||
+        observation=ecm_observation=unknown
+    state=$(gf_ecm_runtime_state "$observation") || state=UNKNOWN
+    case "$journal" in
+        pending:return) work=return;;
+        pending:takeover) work=recovery;;
+        stable:FAILOVER)
+            if gf_wan_runtime_work_pending; then work=wan-change; fi;;
+    esac
+    if [ "$state" = OFF ] && [ "$work" = idle ] &&
+        ecm_owner_eligibility >/dev/null 2>&1; then owner=verified; fi
+    action=$(gf_ecm_runtime_action "$journal" "$dns" "$state" "$work" "$owner") || return 1
+    printf 'ecm_policy=%s\necm_runtime_state=%s\necm_owner=%s\necm_work=%s\necm_action=%s\necm_qualification=not-proven\n' \
+        "$(gf_ecm_runtime_policy)" "$state" "$owner" "$work" "$action"
+)
+
 bq_dispatch() {
     local layout result rc failed addresses target
     case "${1:-}" in
@@ -843,6 +897,7 @@ bq_dispatch() {
         verify-writers-quiescent) ax53_vendor_quiescent;;
         commission-token)
             gf_commission_digest "$DATA" "$LIB" "";;
+        ecm-runtime-plan) [ "$#" -eq 1 ] && ecm_runtime_plan;;
         diagnostics)
             printf 'offload_boot=%s\n' "$(gf_offload_boot_read "$DATA/offload-boot.conf" 2>/dev/null || echo invalid)"
             printf 'native_l3_boot=%s\n' "$(gf_native_l3_boot_read "$DATA/native-l3-boot.conf" 2>/dev/null || echo invalid)"
@@ -851,9 +906,30 @@ bq_dispatch() {
             if offload_off 2>/dev/null; then echo offload=off; else echo offload=active-or-unverified; fi
             if [ -r "$LIB/offload-ecm.sh" ]; then
                 . "$LIB/offload-ecm.sh"
-                gf_ecm_observe /proc/modules /sys/module /sys/kernel/debug/ecm || :
+                gf_ecm_observe_bounded "$LIB" /proc/modules /sys/module /sys/kernel/debug/ecm || :
             else
                 echo ecm_observation=unknown
+            fi
+            # Native software connection-tracking statistics are independent
+            # of hardware offload. Never dump flow endpoints or flush entries.
+            for node in nf_conntrack_count nf_conntrack_max; do
+                value=$(cat "/proc/sys/net/netfilter/$node" 2>/dev/null) || value=unknown
+                case "$value" in ''|*[!0-9]*) value=unknown;; esac
+                printf '%s=%s\n' "$node" "$value"
+            done
+            if command -v conntrack >/dev/null 2>&1; then
+                stats=$(timeout -k 0.2 2 conntrack -S 2>/dev/null) || stats=""
+                if [ -n "$stats" ]; then
+                    printf '%s\n' "$stats" | awk '
+                        NF==2 && $1~/^(entries|insert_failed|drop|early_drop|invalid|search_restart)$/ && $2~/^[0-9]+$/ {
+                            print "conntrack." $1 "=" $2; seen=1
+                        }
+                        END{if(!seen) print "conntrack_stats=unknown"}'
+                else
+                    echo conntrack_stats=unknown
+                fi
+            else
+                echo conntrack_stats=unavailable
             fi
             if native_off 2>/dev/null; then echo native_services=off; else echo native_services=unverified; fi
             if gf_l3_off 2>/dev/null; then echo l3_fallback=off; else echo l3_fallback=active-or-unverified; fi
