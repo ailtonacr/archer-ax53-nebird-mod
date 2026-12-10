@@ -337,40 +337,69 @@ gf_wan_event_deadline() {
         printf "%.0f\n", ts+0+lease+0
     }'
 }
+# Publish canonical volatile records, never follow symlinks or reuse a
+# predictable temporary filename. Callers serialize through the owner lock.
+gf_wan_publish_record() (
+    umask 077
+    local target="$1" tmp
+    shift
+    case "$target" in
+        "$GF_RUN/wan.received"|"$GF_RUN/wan.applied"|"$GF_RUN/wan.lease"|"$GF_RUN/wan.reconcile") ;;
+        *) return 1;;
+    esac
+    [ ! -L "$GF_RUN" ] && mkdir -p "$GF_RUN" && [ -d "$GF_RUN" ] || return 1
+    [ ! -L "$target" ] && { [ ! -e "$target" ] || [ -f "$target" ]; } || return 1
+    tmp=$(mktemp "$target.tmp.XXXXXX") || return 1
+    trap 'rm -f "$tmp"' EXIT
+    trap 'exit 1' HUP INT TERM
+    printf '%s\n' "$@" > "$tmp" && chmod 0600 "$tmp" && mv "$tmp" "$target"
+)
+
 gf_wan_record_write() {
-    local target="$1" ip="$2" prefix="$3" gw="$4" dns="${5:-}" deadline="${6:-}" net tmp
+    local target="$1" ip="$2" prefix="$3" gw="$4" dns="${5:-}" deadline="${6:-}" net
     net=$(gf_wan_lease_validate "$ip" "$prefix" "$gw") || return 1
     [ "$GF_WAN_MODE" != dhcp ] || gf_wan_deadline_live "$deadline" || return 1
-    mkdir -p "$GF_RUN" || return 1
-    tmp=$(mktemp "$target.tmp.XXXXXX") || return 1
-    if ! printf 'wan_ip=%s\nwan_prefix=%s\nwan_net=%s\nupstream_gateway=%s\ndns=%s\nexpires_at=%s\n' \
-        "$ip" "$prefix" "$net" "$gw" "$dns" "$deadline" > "$tmp" || ! mv "$tmp" "$target"; then
-        rm -f "$tmp"; return 1
-    fi
+    # DNS here is observed DHCP metadata, not the resolver configuration.
+    # Reject records that could introduce additional keys or lines.
+    case "$dns" in *[!0-9.\ ]*) return 1;; esac
+    case "$deadline" in *[!0-9]*) return 1;; esac
+    [ "${#dns}" -le 64 ] || return 1
+    gf_wan_publish_record "$target" "wan_ip=$ip" "wan_prefix=$prefix" "wan_net=$net" \
+        "upstream_gateway=$gw" "dns=$dns" "expires_at=$deadline"
 }
 
 gf_wan_record_read() {
-    local f="$1" row net
+    local f="$1" record bytes ip pre declared_net gw dns deadline net
     # A failed/malformed read must never leave a previous lease in globals.
     GF_WAN_IP="" GF_WAN_PREFIX="" GF_WAN_NET="" GF_UPSTREAM=""
     GF_WAN_LEASE_DNS="" GF_WAN_EXPIRES=""
     [ -f "$f" ] && [ ! -L "$f" ] || return 1
-    row=$(awk -F= '
-        /^$/ {next}
-        NF!=2 || $1!~/^(wan_ip|wan_prefix|wan_net|upstream_gateway|dns|expires_at)$/ || seen[$1]++ {bad=1;next}
-        {v[$1]=$2}
+    bytes=$(wc -c < "$f") || return 1
+    [ "$bytes" -gt 0 ] && [ "$bytes" -le 512 ] || return 1
+    # Parse the complete immutable record once; never combine values from
+    # different file generations. Exact schema and trailing newline required.
+    record=$(LC_ALL=C awk -F= -v bytes="$bytes" '
+        BEGIN {keys[1]="wan_ip";keys[2]="wan_prefix";keys[3]="wan_net";
+               keys[4]="upstream_gateway";keys[5]="dns";keys[6]="expires_at"}
+        {if(NF!=2 || $1!=keys[NR]) bad=1; v[NR]=$2; size+=length($0)+1}
         END {
-            if(bad || v["wan_ip"]=="" || v["wan_prefix"]=="" || v["upstream_gateway"]=="") exit 1
-            print v["wan_ip"], v["wan_prefix"], v["upstream_gateway"], v["dns"]
+            if(bad || NR!=6 || size!=bytes || v[1]=="" || v[2]=="" ||
+               v[3]=="" || v[4]=="" || v[5]!~/^[0-9. ]*$/ ||
+               length(v[5])>64 || v[6]!~/^[0-9]*$/) exit 1
+            for(i=1;i<=6;i++) print keys[i] "=" v[i]
         }' "$f") || return 1
-    local ip pre gw dns deadline
-    ip=$(printf '%s\n' "$row" | awk '{print $1}')
-    pre=$(printf '%s\n' "$row" | awk '{print $2}')
-    gw=$(printf '%s\n' "$row" | awk '{print $3}')
-    dns=$(printf '%s\n' "$row" | awk '{$1="";$2="";$3="";sub(/^[ ]+/,"");print}')
+    {
+        IFS= read -r ip && IFS= read -r pre && IFS= read -r declared_net &&
+        IFS= read -r gw && IFS= read -r dns && IFS= read -r deadline
+    } <<EOF || return 1
+$record
+EOF
+    ip=${ip#wan_ip=} pre=${pre#wan_prefix=} declared_net=${declared_net#wan_net=}
+    gw=${gw#upstream_gateway=} dns=${dns#dns=} deadline=${deadline#expires_at=}
     net=$(gf_wan_lease_validate "$ip" "$pre" "$gw") || return 1
-    deadline=$(sed -n 's/^expires_at=//p' "$f") || return 1
-    GF_WAN_IP="$ip" GF_WAN_PREFIX="$pre" GF_WAN_NET="$net" GF_UPSTREAM="$gw" GF_WAN_LEASE_DNS="$dns" GF_WAN_EXPIRES="$deadline"
+    [ "$net" = "$declared_net" ] || return 1
+    GF_WAN_IP="$ip" GF_WAN_PREFIX="$pre" GF_WAN_NET="$net" GF_UPSTREAM="$gw"
+    GF_WAN_LEASE_DNS="$dns" GF_WAN_EXPIRES="$deadline"
 }
 
 # Separation of lease lifecycle states:
@@ -418,9 +447,7 @@ gf_wan_lease_clear() {
 }
 
 gf_wan_reconcile_mark() {
-    mkdir -p "$GF_RUN" || return 1
-    printf '%s\n' "$1" > "$GF_RUN/wan.reconcile.tmp.$$" &&
-        mv "$GF_RUN/wan.reconcile.tmp.$$" "$GF_RUN/wan.reconcile"
+    gf_wan_publish_record "$GF_RUN/wan.reconcile" "$1"
 }
 gf_wan_reconcile_clear() { rm -f "$GF_RUN/wan.reconcile"; }
 
@@ -633,6 +660,43 @@ gf_wan_deconfig_apply() {
     gf_wan_reconcile_clear
 }
 
+gf_wan_addr_exact() {
+    local addresses
+    addresses=$(gf_ip -4 addr show dev "$GF_WAN") || return 1
+    printf '%s\n' "$addresses" | awk -v expected="$1" '
+        $1=="inet" {n++; if($2!=expected) bad=1}
+        END {exit !(n==1&&!bad)}'
+}
+
+# Read-only eligibility for an expiry-only renewal. The controller has
+# already verified the fence and exclusive ownership before servicing DHCP.
+# Any missing or stale state takes the normal reconciliation path.
+gf_wan_refresh_eligible() (
+    local ip="$1" prefix="$2" gateway="$3" dns="$4" net="$5"
+    gf_wan_applied_load || return 1
+    [ "$GF_WAN_IP" = "$ip" ] && [ "$GF_WAN_PREFIX" = "$prefix" ] &&
+        [ "$GF_UPSTREAM" = "$gateway" ] && [ "$GF_WAN_NET" = "$net" ] &&
+        [ "$GF_WAN_LEASE_DNS" = "$dns" ] || return 1
+    [ "$(gf_forwarding_get)" = 1 ] &&
+        gf_wan_addr_exact "$ip/$prefix" &&
+        gf_firewall_verify && gf_routing_verify current &&
+        gf_routing_paths_verify
+)
+
+# A successful refresh only publishes the new lease expiry. No route/rule,
+# address, firewall, DNS signal or acceleration operation is performed.
+# Once publication starts, a failure is not permission to attempt a
+# different path; the reconcile marker remains for normal recovery.
+gf_wan_refresh_expiry() {
+    local ip="$1" prefix="$2" gateway="$3" dns="$4" deadline="$5"
+    gf_wan_reconcile_mark "refresh:$ip/$prefix:$gateway" || return 1
+    gf_wan_deadline_live "$deadline" &&
+        gf_wan_applied_save "$ip" "$prefix" "$gateway" "$dns" "$deadline" &&
+        gf_wan_record_read "$GF_RUN/wan.applied" &&
+        gf_wan_deadline_live "$GF_WAN_EXPIRES" &&
+        gf_wan_reconcile_clear
+}
+
 # Reconcile a validated WAN lease (ip, prefix, gw, dns) into kernel state on
 # BOTH bound AND renew (including subsequent bound events, IP/prefix/gateway
 # changes, and re-acquisition after deconfig).
@@ -643,7 +707,13 @@ gf_wan_lease_apply() {
     local new_net want_routing=0 rules
     new_net=$(gf_wan_lease_validate "$new_ip" "$new_prefix" "$new_gw") || return 1
     gf_wan_deadline_live "$deadline" || return 1
+    case "$routing_mode" in active|address-only|auto) ;; *) return 1;; esac
     gf_wan_received_save "$new_ip" "$new_prefix" "$new_gw" "$new_dns" "$deadline" || return 1
+    if [ "$routing_mode" = active ] &&
+        gf_wan_refresh_eligible "$new_ip" "$new_prefix" "$new_gw" "$new_dns" "$new_net"; then
+        gf_wan_refresh_expiry "$new_ip" "$new_prefix" "$new_gw" "$new_dns" "$deadline"
+        return $?
+    fi
     gf_wan_reconcile_mark "applying:$new_ip/$new_prefix:$new_gw" || return 1
 
     if [ "$routing_mode" = active ]; then
@@ -704,7 +774,8 @@ gf_wan_lease_apply() {
     fi
 
     # Publish only after verification, never while the kernel is partial.
-    if ! gf_wan_deadline_live "$deadline" ||
+    if ! gf_wan_addr_exact "$new_ip/$new_prefix" ||
+        ! gf_wan_deadline_live "$deadline" ||
         ! gf_wan_applied_save "$new_ip" "$new_prefix" "$new_gw" "$new_dns" "$deadline" ||
         ! gf_wan_record_read "$GF_RUN/wan.applied" ||
         ! gf_wan_deadline_live "$GF_WAN_EXPIRES"; then
