@@ -53,10 +53,13 @@ cleanup() {
     if [ "$attempted" = 1 ]; then
         # Once insertion was attempted, preserve isolation/guards until a
         # deliberate cold boot. Counters alone cannot prove hardware drain.
+        echo ecm_lab_phase=final-drain
         if gf_ecm_drain_report "$stage" "$base" 5000 &&
             [ "$(gf_ecm_number "$redirect")" = 0 ]; then
             echo 'ECM counters drained; physical datapath still unqualified.'
+            echo ecm_lab_final_counters=drained
         else
+            echo ecm_lab_final_counters=unknown
             echo 'ECM state UNKNOWN; drain failed or module absent.' >&2
             rc=1
         fi
@@ -67,6 +70,7 @@ cleanup() {
             [ "$(cat "$arm")" = "$identity" ]; then rm -f "$arm" || rc=1; fi
         gf_lock_release "$lock" || rc=1
     fi
+    printf 'ecm_lab_exit_rc=%s\n' "$rc"
     exit "$rc"
 }
 trap cleanup EXIT
@@ -97,6 +101,8 @@ done
 gf_durable_remove "$data/lab-return.digest" &&
     gf_durable_remove "$data/commissioned.digest" || die 'cannot invalidate qualification'
 attempted=1
+printf 'ecm_lab_seconds=%s\n' "$seconds"
+echo ecm_lab_phase=initial-drain
 # The stock loader uses front_end_selection=1 for NSS. Do not run the
 # unrestricted stock start (which can also load SFE and enable Wi-Fi redirect).
 # Insertion itself may briefly enable frontends; PHYSICAL isolation is required.
@@ -112,6 +118,7 @@ if [ "$seconds" -gt 0 ]; then
         . "$1/offload-ecm.sh"
         gf_ecm_lab_resume_ipv4 /proc/modules /sys/module /sys/kernel/debug/ecm /proc/sys/dev/nss/general/redirect
     ' sh "$stage" || die 'IPv4 resume unverified'
+    echo ecm_lab_phase=ipv4-trial
     printf 'IPv4 trial window: %s seconds (isolated test endpoints only)\n' "$seconds"
     trial_start=$(gf_poll_now) || die 'clock unavailable'
     budget=$((seconds*1000))

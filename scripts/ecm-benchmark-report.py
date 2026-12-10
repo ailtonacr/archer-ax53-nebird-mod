@@ -122,12 +122,80 @@ def read_router(path):
     }
 
 
+def read_lab(path):
+    """Read isolated trial evidence without treating it as a production receipt."""
+    raw = path.read_text()
+    phases = re.split(r"^ecm_lab_phase=([a-z-]+)$", raw, flags=re.M)
+    names = phases[1::2]
+    durations = re.findall(r"^ecm_lab_seconds=(\d+)$", raw, re.M)
+    exits = re.findall(r"^ecm_lab_exit_rc=(\d+)$", raw, re.M)
+    if len(durations) != 1 or exits != ["0"]:
+        raise ValueError(f"{path}: incomplete or failed isolated trial")
+    seconds = int(durations[0])
+    expected = ["initial-drain"] + (["ipv4-trial"] if seconds else []) + ["final-drain"]
+    if not 0 <= seconds <= 60 or names != expected:
+        raise ValueError(f"{path}: invalid isolated trial sequence")
+    records = dict(zip(names, phases[2::2]))
+    drains = {}
+    for phase in ("initial-drain", "final-drain"):
+        body = records[phase]
+        elapsed = re.findall(r"^ecm_drain_elapsed_ms=(\d+)$", body, re.M)
+        rc = re.findall(r"^ecm_drain_rc=(\d+)$", body, re.M)
+        if len(elapsed) != 1 or rc != ["0"]:
+            raise ValueError(f"{path}: unverified {phase}")
+        drains[phase] = int(elapsed[0])
+    if re.findall(r"^ecm_lab_final_counters=(\w+)$", records["final-drain"], re.M) != ["drained"]:
+        raise ValueError(f"{path}: final counters not drained")
+    peak = None
+    samples = 0
+    if seconds:
+        blocks = re.split(r"^trial_uptime=([0-9.]+)$", records["ipv4-trial"], flags=re.M)
+        times = []
+        counts = []
+        required = {"front_end_ipv4_stop", "front_end_ipv6_stop"}
+        required.update(f"{af}.{field}" for af in ("ipv4", "ipv6")
+                        for field in ("accelerated_count", "pending_accel_count", "pending_decel_count"))
+        for stamp, body in zip(blocks[1::2], blocks[2::2]):
+            times.append(float(stamp))
+            if re.findall(r"^ecm_observation=(.+)$", body, re.M) != ["ipv4-enabled"]:
+                raise ValueError(f"{path}: unknown trial observation")
+            pairs = re.findall(r"^([\w.]+)=(\d+)$", body, re.M)
+            fields = {key: int(value) for key, value in pairs}
+            if len(pairs) != len(fields) or set(fields) != required:
+                raise ValueError(f"{path}: incomplete or duplicate trial counters")
+            if fields["front_end_ipv4_stop"] != 0 or fields["front_end_ipv6_stop"] != 1:
+                raise ValueError(f"{path}: invalid trial frontend state")
+            if any(value for key, value in fields.items() if key.startswith("ipv6.")):
+                raise ValueError(f"{path}: IPv6 acceleration observed")
+            counts.append(fields["ipv4.accelerated_count"])
+        if not times or any(not math.isfinite(t) for t in times) or any(
+            b <= a for a, b in zip(times, times[1:])
+        ):
+            raise ValueError(f"{path}: missing or invalid trial timestamps")
+        samples, peak = len(counts), max(counts)
+    return {"trial_seconds": seconds, "samples": samples,
+            "ipv4_peak_accelerated_count": peak, "drain_elapsed_ms": drains,
+            "qualification": "not-proven",
+            "limitations": "Counters and native drain status are not external datapath or fencing proof."}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--normal", nargs=2, type=Path, metavar=("IPERF_JSON", "ROUTER_LOG"), required=True)
-    parser.add_argument("--software", nargs=2, type=Path, metavar=("IPERF_JSON", "ROUTER_LOG"), required=True)
+    parser.add_argument("--normal", nargs=2, type=Path, metavar=("IPERF_JSON", "ROUTER_LOG"))
+    parser.add_argument("--software", nargs=2, type=Path, metavar=("IPERF_JSON", "ROUTER_LOG"))
     parser.add_argument("--ecm", nargs=2, type=Path, metavar=("IPERF_JSON", "ROUTER_LOG"))
+    parser.add_argument("--lab-log", type=Path, help="Analyze an isolated trial log only")
     args = parser.parse_args()
+    if args.lab_log:
+        if args.normal or args.software or args.ecm:
+            parser.error("--lab-log cannot be combined with throughput comparisons")
+        try:
+            print(json.dumps(read_lab(args.lab_log), indent=2))
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            parser.error(str(exc))
+        return
+    if not args.normal or not args.software:
+        parser.error("--normal and --software are required for throughput comparison")
     results = {}
     try:
         for label, pair in (("normal", args.normal), ("software", args.software), ("ecm", args.ecm)):
