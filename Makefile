@@ -57,6 +57,7 @@ test-firmware:
 	sh scripts/test-offload-policy.sh
 	sh scripts/test-offload-ecm.sh
 	sh -n scripts/collect-ecm-qualification.sh
+	sh -n scripts/ecm-isolated-lab.sh
 	bash scripts/test-offload-boot.sh
 	bash scripts/test-native-l3-boot.sh
 	bash scripts/test-wan-led-bridge.sh

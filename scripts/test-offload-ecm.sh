@@ -79,4 +79,33 @@ printf 'shortcut_fe 1 0 - Live 0x0\n' >> "$modules"
 reject gf_ecm_observe "$modules" "$sys" "$base"
 mkdir "$sys/shortcut_fe"
 reject gf_ecm_observe "$modules" "$sys" "$base"
-echo 'PASS: ECM native inventory, observation, stop/defunct ordering and fail-closed drain fixtures'
+# Lab resume must reject any mixed engine, redirect, missing hook or active IPv6.
+rmdir "$sys/shortcut_fe"
+sed -i '/^shortcut_fe /d' "$modules"
+printf '0\n' > "$base/ecm_nss_ipv4/pending_decel_count"
+redirect="$tmp/redirect"
+printf '0\n' > "$redirect"
+printf '1\n' > "$base/ecm_nss_ipv4/register_L3_hook"
+mkdir -p "$sys/ecm/parameters"
+printf '2\n' > "$sys/ecm/parameters/front_end_selection"
+reject gf_ecm_lab_resume_ipv4 "$modules" "$sys" "$base" "$redirect"
+printf '1\n' > "$sys/ecm/parameters/front_end_selection"
+printf '1\n' > "$redirect"
+reject gf_ecm_lab_resume_ipv4 "$modules" "$sys" "$base" "$redirect"
+printf '0\n' > "$redirect"
+printf '0\n' > "$base/ecm_nss_ipv4/register_L3_hook"
+reject gf_ecm_lab_resume_ipv4 "$modules" "$sys" "$base" "$redirect"
+printf '1\n' > "$base/ecm_nss_ipv4/register_L3_hook"
+printf '0\n' > "$base/front_end_ipv6_stop"
+reject gf_ecm_lab_resume_ipv4 "$modules" "$sys" "$base" "$redirect"
+printf '1\n' > "$base/front_end_ipv6_stop"
+gf_ecm_lab_resume_ipv4 "$modules" "$sys" "$base" "$redirect"
+[ "$(cat "$base/front_end_ipv4_stop")" = 0 ]
+[ "$(cat "$base/front_end_ipv6_stop")" = 1 ]
+gf_ecm_lab_ipv4_report "$modules" "$sys" "$base" "$redirect" | grep -Fxq ecm_observation=ipv4-enabled
+printf '1\n' > "$base/ecm_nss_ipv6/accelerated_count"
+reject gf_ecm_lab_ipv4_report "$modules" "$sys" "$base" "$redirect"
+printf '0\n' > "$base/ecm_nss_ipv6/accelerated_count"
+gf_ecm_drain_bounded "$LIB" "$base" 500
+gf_ecm_counters_drained "$base"
+echo 'PASS: ECM native observation, lab IPv4 resume and fail-closed suspension fixtures'

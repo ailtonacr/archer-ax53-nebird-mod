@@ -1,5 +1,5 @@
-# AX53 stock ECM/NSS candidate. No module loading, policy changes or
-# activation here. A zero ECM inventory is necessary, not sufficient,
+# AX53 stock ECM/NSS candidate. No module loading or policy changes here.
+# IPv4 resume is an isolated-lab primitive only. A zero inventory is necessary, not sufficient,
 # evidence of a drained hardware datapath. Do not use to authorize fencing.
 gf_ecm_number() {
     local v
@@ -119,5 +119,39 @@ gf_ecm_observe() {
     else
         echo ecm_observation=not-drained
     fi
+    printf '%s\n' "$report"
+}
+
+# Isolated bench only: use the native stop flag, leave Wi-Fi redirect off
+# and IPv6 suspended. Require a known stopped NSS inventory before writing.
+# A failure after the write requires the caller to drain or retain isolation.
+gf_ecm_lab_resume_ipv4() {
+    local modules="$1" sys="$2" base="$3" redirect="$4" report
+    report=$(gf_ecm_observe "$modules" "$sys" "$base") || return 1
+    printf '%s\n' "$report" | grep -Fxq ecm_observation=stopped-empty || return 1
+    [ "$(gf_ecm_number "$redirect")" = 0 ] || return 1
+    [ "$(gf_ecm_number "$base/ecm_nss_ipv4/register_L3_hook")" = 1 ] || return 1
+    # If the stock module exposes its parameter, refuse a non-NSS selection.
+    if [ -e "$sys/ecm/parameters/front_end_selection" ]; then
+        [ "$(gf_ecm_number "$sys/ecm/parameters/front_end_selection")" = 1 ] || return 1
+    fi
+    gf_ecm_counters_drained "$base" || return 1
+    printf '0\n' > "$base/front_end_ipv4_stop" || return 1
+    gf_ecm_lab_ipv4_report "$modules" "$sys" "$base" "$redirect" >/dev/null
+}
+
+# Observe each trial interval. Stop the trial if IPv6, redirect or a
+# competing engine appears. This is not a datapath security proof.
+gf_ecm_lab_ipv4_report() {
+    local modules="$1" sys="$2" base="$3" redirect="$4" report field
+    [ "$(gf_ecm_number "$base/front_end_ipv4_stop")" = 0 ] &&
+        [ "$(gf_ecm_number "$base/front_end_ipv6_stop")" = 1 ] &&
+        [ "$(gf_ecm_number "$redirect")" = 0 ] &&
+        [ "$(gf_ecm_number "$base/ecm_nss_ipv4/register_L3_hook")" = 1 ] || return 1
+    for field in accelerated_count pending_accel_count pending_decel_count; do
+        [ "$(gf_ecm_number "$base/ecm_nss_ipv6/$field")" = 0 ] || return 1
+    done
+    report=$(gf_ecm_observe "$modules" "$sys" "$base") || return 1
+    printf '%s\n' "$report" | grep -Fxq ecm_observation=ipv4-enabled || return 1
     printf '%s\n' "$report"
 }
