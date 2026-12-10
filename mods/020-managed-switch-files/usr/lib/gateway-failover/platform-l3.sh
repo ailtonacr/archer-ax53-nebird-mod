@@ -1012,18 +1012,18 @@ gf_firewall_operations() {
         'nat -N AX53GF_NAT' \
         "filter -A AX53GF_IN -i $GF_WAN -m state --state ESTABLISHED,RELATED -j ACCEPT" \
         "filter -A AX53GF_IN -i $GF_WAN -j DROP" \
-        "filter -A AX53GF_IN -i $GF_LAN -d $GF_GW -p udp --dport 53 -j ACCEPT" \
-        "filter -A AX53GF_IN -i $GF_LAN -d $GF_GW -p tcp --dport 53 -j ACCEPT"
+        "filter -A AX53GF_IN -d $GF_GW/32 -i $GF_LAN -p udp -m udp --dport 53 -j ACCEPT" \
+        "filter -A AX53GF_IN -d $GF_GW/32 -i $GF_LAN -p tcp -m tcp --dport 53 -j ACCEPT"
     if [ -n "$GF_LEGACY_DNS" ]; then
         printf '%s\n' \
-            "filter -A AX53GF_IN -i $GF_LAN -d $GF_LEGACY_DNS -p udp --dport 53 -j ACCEPT" \
-            "filter -A AX53GF_IN -i $GF_LAN -d $GF_LEGACY_DNS -p tcp --dport 53 -j ACCEPT"
+            "filter -A AX53GF_IN -d $GF_LEGACY_DNS/32 -i $GF_LAN -p udp -m udp --dport 53 -j ACCEPT" \
+            "filter -A AX53GF_IN -d $GF_LEGACY_DNS/32 -i $GF_LAN -p tcp -m tcp --dport 53 -j ACCEPT"
     fi
     printf '%s\n' \
-        "filter -A AX53GF_IN -i $GF_LAN -p udp --dport 67 -j ACCEPT" \
+        "filter -A AX53GF_IN -i $GF_LAN -p udp -m udp --dport 67 -j ACCEPT" \
         'filter -A AX53GF_IN -j RETURN' \
-        "filter -A AX53GF_FWD -i $GF_LAN -o $GF_WAN -s $GF_NET -j ACCEPT" \
-        "filter -A AX53GF_FWD -i $GF_WAN -o $GF_LAN -d $GF_NET -m state --state ESTABLISHED,RELATED -j ACCEPT" \
+        "filter -A AX53GF_FWD -s $GF_NET -i $GF_LAN -o $GF_WAN -j ACCEPT" \
+        "filter -A AX53GF_FWD -d $GF_NET -i $GF_WAN -o $GF_LAN -m state --state ESTABLISHED,RELATED -j ACCEPT" \
         'filter -A AX53GF_FWD -j DROP' \
         "nat -A AX53GF_NAT -s $GF_NET -o $GF_WAN -j MASQUERADE" \
         "filter -I INPUT $input_pos -j AX53GF_IN" \
@@ -1609,55 +1609,62 @@ gf_hook_first() {
     [ "$first" = "-A $parent -j $chain" ]
 }
 
+# Compare native -S output to the same canonical definition that supplies
+# both apply backends. Readback remains independent kernel evidence; reject
+# missing/duplicate chains, extra rules or foreign jump/goto references.
 gf_firewall_verify() {
-    local table listing
+    local table listing plan
     if [ -n "${GF_CONTROL_IF:-}" ]; then gf_control_firewall_verify || return 1; fi
+    plan=$(gf_firewall_operations) || return 1
+    [ -n "$plan" ] || return 1
     for table in filter nat; do
         listing=$(gf_ipt -t "$table" -S) || return 1
-        printf '%s\n' "$listing" | awk -v table="$table" -v lan="$GF_LAN" -v wan="$GF_WAN" -v gw="$GF_GW" -v net="$GF_NET" -v alias="$GF_LEGACY_DNS" -v ctrl="${GF_CONTROL_IF:-}" '
-            function expected(c,s){want[c,++total[c]]=s}
+        printf '%s\n' "$listing" | LC_ALL=C awk -v table="$table" -v plan="$plan" '
             BEGIN {
-                if(table=="filter"){
-                    expected("AX53GF_IN","-i " wan " -m state --state ESTABLISHED,RELATED -j ACCEPT")
-                    expected("AX53GF_IN","-i " wan " -j DROP")
-                    expected("AX53GF_IN","-d " gw "/32 -i " lan " -p udp -m udp --dport 53 -j ACCEPT")
-                    expected("AX53GF_IN","-d " gw "/32 -i " lan " -p tcp -m tcp --dport 53 -j ACCEPT")
-                    if(alias!=""){
-                        expected("AX53GF_IN","-d " alias "/32 -i " lan " -p udp -m udp --dport 53 -j ACCEPT")
-                        expected("AX53GF_IN","-d " alias "/32 -i " lan " -p tcp -m tcp --dport 53 -j ACCEPT")
+                n=split(plan,lines,"\n")
+                for(i=1;i<=n;i++){
+                    line=lines[i]
+                    nf=split(line,f," ")
+                    if(f[1]!=table)continue
+                    c=f[3]
+                    if(f[2]=="-N" && nf==3){owned[c]++;next}
+                    if(f[2]=="-A" && (c in owned)){
+                        sub(/^[^ ]+ -A [^ ]+ /,"",line)
+                        want[c,++total[c]]=line
+                        next
                     }
-                    expected("AX53GF_IN","-i " lan " -p udp -m udp --dport 67 -j ACCEPT")
-                    expected("AX53GF_IN","-j RETURN")
-                    expected("AX53GF_FWD","-s " net " -i " lan " -o " wan " -j ACCEPT")
-                    expected("AX53GF_FWD","-d " net " -i " wan " -o " lan " -m state --state ESTABLISHED,RELATED -j ACCEPT")
-                    expected("AX53GF_FWD","-j DROP")
-                    parent["AX53GF_IN"]="INPUT"; parent["AX53GF_FWD"]="FORWARD"
-                    position["INPUT"]=(ctrl!=""?2:1)
-                    position["FORWARD"]=(ctrl!=""?3:1)
-                } else {
-                    expected("AX53GF_NAT","-s " net " -o " wan " -j MASQUERADE")
-                    parent["AX53GF_NAT"]="POSTROUTING"; position["POSTROUTING"]=1
+                    if(f[2]=="-I" && nf==6 && f[4]~/^[1-9][0-9]*$/ &&
+                       f[5]=="-j" && (f[6] in owned)){
+                        parent[f[6]]=c;position[c]=f[4]+0;hooks[f[6]]++;next
+                    }
+                    bad=1
                 }
+                expected=(table=="filter"?2:1)
+                for(c in owned){
+                    chains++
+                    if(owned[c]!=1 || total[c]<1 || hooks[c]!=1)bad=1
+                }
+                if(chains!=expected)bad=1
             }
-            $1=="-N" && $2 in total {declared[$2]++;next}
+            $1=="-N" && ($2 in owned) {declared[$2]++;next}
             $1=="-A" {
                 c=$2
-                if(c in total){
+                if(c in owned){
                     line=$0;sub(/^-A [^ ]+ /,"",line)
                     gsub(/RELATED,ESTABLISHED/,"ESTABLISHED,RELATED",line)
                     if(line!=want[c,++count[c]])bad=1
                 }
-                for(i=3;i<NF;i++)if(($i=="-j"||$i=="-g") && $(i+1) in total){
+                for(i=3;i<NF;i++)if(($i=="-j"||$i=="-g") && ($(i+1) in owned)){
                     target=$(i+1)
                     if($0!="-A " parent[target] " -j " target)bad=1
                     refs[target]++
                 }
-                if(c=="INPUT"||c=="FORWARD"||c=="POSTROUTING"){
+                if(c in position){
                     if(++pos[c]==position[c])first[c]=$0
                 }
             }
             END{
-                for(c in total)if(declared[c]!=1||count[c]!=total[c]||refs[c]!=1||
+                for(c in owned)if(declared[c]!=1||count[c]!=total[c]||refs[c]!=1||
                     first[parent[c]]!="-A " parent[c] " -j " c)bad=1
                 exit bad
             }' || return 1
