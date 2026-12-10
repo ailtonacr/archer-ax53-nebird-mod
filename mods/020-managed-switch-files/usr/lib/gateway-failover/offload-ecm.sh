@@ -191,3 +191,52 @@ gf_ecm_lab_ipv4_report() {
     printf '%s\n' "$report" | grep -Fxq ecm_observation=ipv4-enabled || return 1
     printf '%s\n' "$report"
 }
+
+# Lifecycle policy is deliberately separate from observed ECM counters.
+# This is the candidate's build-bound admission policy, not a user flag.
+# Do not change it until the exact native ABI and external datapath drain
+# have been qualified on hardware. No persisted receipt can enable it.
+gf_ecm_runtime_policy() {
+    printf '%s\n' software-only
+}
+
+# Classify an observation, not the physical datapath. In particular,
+# stopped-empty cannot be used as authorization to reconnect the primary.
+gf_ecm_runtime_state() {
+    local report="$1" observation
+    observation=$(printf '%s\n' "$report" | awk -F= '
+        $1=="ecm_observation" {n++;value=$2}
+        END{if(n!=1)exit 1;print value}') || return 1
+    case "$observation" in
+        absent) printf '%s\n' OFF;;
+        stopped-empty) printf '%s\n' COUNTERS-DRAINED;;
+        ipv4-enabled) printf '%s\n' IPV4-ENABLED;;
+        not-drained|unknown) printf '%s\n' UNKNOWN;;
+        *) return 1;;
+    esac
+}
+
+# Plan the native lifecycle without performing a module or network write.
+# "hold" means no topology mutation is authorized by this plan. The
+# existing software-only admission still requires absent modules.
+gf_ecm_runtime_action() {
+    local journal="$1" dns="$2" state="$3" work="$4" owner="$5"
+    case "$work" in idle|wan-change|return|recovery|boot) ;; *) return 1;; esac
+    case "$state" in OFF|COUNTERS-DRAINED|IPV4-ENABLED|UNKNOWN) ;; *) return 1;; esac
+    case "$journal" in
+        stable:NORMAL|none|pending:takeover|pending:return|stable:FAILOVER) ;;
+        *) printf '%s\n' hold; return 0;;
+    esac
+    if [ "$state" != OFF ]; then
+        # A counter observation cannot release the fence, even if no
+        # connection is counted. No automatic unload or restore here.
+        printf '%s\n' hold
+        return 0
+    fi
+    if [ "$journal" = stable:FAILOVER ] && [ "$dns" = full ] &&
+        [ "$work" = idle ] && [ "$owner" = verified ]; then
+        printf '%s\n' eligible-for-qualification
+    else
+        printf '%s\n' remain-software-only
+    fi
+}

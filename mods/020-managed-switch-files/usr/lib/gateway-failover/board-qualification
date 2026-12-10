@@ -677,6 +677,63 @@ recover_control_linux() {
     fi
 }
 
+# Candidate owner eligibility is a fresh, lock-scoped observation. This
+# uses the existing physical layout reader, transaction seal, commission
+# digest and full L3 verifier rather than another ownership protocol.
+# It does not load ECM, change policy, write a receipt or authorize drain.
+ecm_owner_eligibility() (
+    local run="${GF_RUN_ROOT:-/var/run}" boot token pending current
+    gf_lock_owned_by_ancestor "$run/ax53-network.lock" || return 1
+    gf_journal_is "$DATA/journal" stable:FAILOVER || return 1
+    [ "$(gf_offload_boot_read "$DATA/offload-boot.conf")" = software-only ] &&
+        [ "$(gf_native_l3_boot_read "$DATA/native-l3-boot.conf")" = l2-only ] || return 1
+    for pending in "$DATA/control.pending" "$DATA/vid1.pending" \
+        "$DATA/control-boot.intent" "$DATA/../managed-switch/transition.pending" \
+        "$run/gateway-failover.arm.pending" "$run/ax53-lock-recovery.lock" \
+        "$GF_RUN/wan.reconcile"; do
+        [ ! -e "$pending" ] && [ ! -L "$pending" ] || return 1
+    done
+    gf_transaction_matches "$DATA" || return 1
+    boot=$(gf_boot_id_current) || return 1
+    # A cold-boot recovery must establish its own new, qualified ownership.
+    [ "$(gf_boot_id_read "$DATA/transaction.boot")" = "$boot" ] || return 1
+    token=$(gf_commission_digest "$DATA" "$LIB" "") || return 1
+    [ "$(gf_commission_receipt_read "$DATA/commissioned.digest")" = "$token" ] &&
+        [ "$(gf_commission_receipt_read "$DATA/lab-return.digest")" = "$token" ] || return 1
+    firmware_matches && gf_managed_profile_matches "$DATA/../managed-switch/config" &&
+        control_matches && layout_matches fallback && native_off && ax53_vendor_quiescent &&
+        owned_rules && gf_l3_verify full || return 1
+    [ "$(gf_l3_dns_mode_active)" = full ] || return 1
+    # Pending renewals/deconfig mean that the next action is reconciliation.
+    if gf_wan_runtime_work_pending; then return 1; fi
+    current=$(gf_boot_id_current) || return 1
+    [ "$boot" = "$current" ] &&
+        gf_journal_is "$DATA/journal" stable:FAILOVER &&
+        gf_transaction_matches "$DATA" &&
+        gf_lock_owned_by_ancestor "$run/ax53-network.lock"
+)
+
+ecm_runtime_plan() (
+    local journal dns observation state owner=unverified work=idle action
+    . "$LIB/offload-ecm.sh" || return 1
+    journal=$(gf_journal_read "$DATA/journal") || journal=unknown
+    dns=$(gf_l3_dns_mode_active 2>/dev/null) || dns=off
+    observation=$(gf_ecm_observe_bounded "$LIB" /proc/modules /sys/module /sys/kernel/debug/ecm) ||
+        observation=ecm_observation=unknown
+    state=$(gf_ecm_runtime_state "$observation") || state=UNKNOWN
+    case "$journal" in
+        pending:return) work=return;;
+        pending:takeover) work=recovery;;
+        stable:FAILOVER)
+            if gf_wan_runtime_work_pending; then work=wan-change; fi;;
+    esac
+    if [ "$state" = OFF ] && [ "$work" = idle ] &&
+        ecm_owner_eligibility >/dev/null 2>&1; then owner=verified; fi
+    action=$(gf_ecm_runtime_action "$journal" "$dns" "$state" "$work" "$owner") || return 1
+    printf 'ecm_policy=%s\necm_runtime_state=%s\necm_owner=%s\necm_work=%s\necm_action=%s\necm_qualification=not-proven\n' \
+        "$(gf_ecm_runtime_policy)" "$state" "$owner" "$work" "$action"
+)
+
 bq_dispatch() {
     local layout result rc failed addresses target
     case "${1:-}" in
@@ -838,6 +895,7 @@ bq_dispatch() {
         verify-writers-quiescent) ax53_vendor_quiescent;;
         commission-token)
             gf_commission_digest "$DATA" "$LIB" "";;
+        ecm-runtime-plan) [ "$#" -eq 1 ] && ecm_runtime_plan;;
         diagnostics)
             printf 'offload_boot=%s\n' "$(gf_offload_boot_read "$DATA/offload-boot.conf" 2>/dev/null || echo invalid)"
             printf 'native_l3_boot=%s\n' "$(gf_native_l3_boot_read "$DATA/native-l3-boot.conf" 2>/dev/null || echo invalid)"

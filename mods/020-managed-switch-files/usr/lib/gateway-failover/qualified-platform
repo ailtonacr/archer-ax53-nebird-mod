@@ -596,6 +596,7 @@ case "${1:-}" in
     prepare-ecm|verify-offload-off) "$QUAL" "$1"; exit $?;;
     prepare-control-linux|remove-control-linux|recover-control-linux|restore-control-boot|cleanup-control-boot|verify-writers-quiescent) "$QUAL" "$1"; exit $?;;
     commission-token) boot_recovery_profile && "$QUAL" commission-token; exit $?;;
+    ecm-runtime-plan) boot_recovery_profile && "$QUAL" ecm-runtime-plan; exit $?;;
     wan-indicator) boot_recovery_profile && "$QUAL" wan-indicator; exit $?;;
     health-detailed) boot_recovery_profile && "$QUAL" health-detailed; exit $?;;
     process-dhcp-events)
