@@ -55,6 +55,8 @@ test-firmware:
 	bash scripts/test-rtl-ownership.sh
 	sh scripts/test-fallback-reset-recovery.sh
 	sh scripts/test-offload-policy.sh
+	sh scripts/test-offload-ecm.sh
+	sh -n scripts/collect-ecm-qualification.sh
 	bash scripts/test-offload-boot.sh
 	bash scripts/test-native-l3-boot.sh
 	bash scripts/test-wan-led-bridge.sh
