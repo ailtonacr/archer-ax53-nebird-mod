@@ -149,7 +149,7 @@ def prepare_verification(root, inputs, results, receipt, args):
         "-w", "/verify", image, "python3", "-c", VERIFY_BOOTSTRAP,
         receipt["source_archive_sha256"], image, str(args.build_number),
     ]
-    write_new(root / "verify-command.sh", "#!/bin/sh\\nset -eu\\nexec " + shlex.join(argv) + "\\n")
+    write_new(root / "verify-command.sh", "#!/bin/sh\nset -eu\nexec " + shlex.join(argv) + "\n")
 
 
 def prepare(args):
