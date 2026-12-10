@@ -53,7 +53,7 @@ cleanup() {
     if [ "$attempted" = 1 ]; then
         # Once insertion was attempted, preserve isolation/guards until a
         # deliberate cold boot. Counters alone cannot prove hardware drain.
-        if gf_ecm_drain_bounded "$stage" "$base" 5000 &&
+        if gf_ecm_drain_report "$stage" "$base" 5000 &&
             [ "$(gf_ecm_number "$redirect")" = 0 ]; then
             echo 'ECM counters drained; physical datapath still unqualified.'
         else
@@ -101,7 +101,7 @@ attempted=1
 # unrestricted stock start (which can also load SFE and enable Wi-Fi redirect).
 # Insertion itself may briefly enable frontends; PHYSICAL isolation is required.
 timeout -k 1 10 insmod "$module" front_end_selection=1 || die 'ECM insertion failed or timed out'
-gf_ecm_drain_bounded "$stage" "$base" 5000 || die 'initial ECM suspension unverified'
+gf_ecm_drain_report "$stage" "$base" 5000 || die 'initial ECM suspension unverified'
 [ "$(gf_ecm_number "$redirect")" = 0 ] || die 'unexpected redirect after insertion'
 timeout -k 0.2 2 sh -c '
     . "$1/offload-ecm.sh"

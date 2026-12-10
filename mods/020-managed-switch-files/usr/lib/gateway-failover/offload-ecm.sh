@@ -79,6 +79,39 @@ gf_ecm_drain_bounded() {
     ' sh "$lib" "$base" "$budget"
 }
 
+# Measure the complete native drain invocation, including process overhead.
+# Preserve its status. A clock failure is an unknown result, not success.
+gf_ecm_drain_report() {
+    local start elapsed rc=0
+    start=$(gf_poll_now) || return 1
+    gf_ecm_drain_bounded "$@" || rc=$?
+    if elapsed=$(_gf_poll_elapsed_ms "$start"); then
+        printf 'ecm_drain_elapsed_ms=%s\n' "$elapsed"
+    else
+        printf 'ecm_drain_elapsed_ms=unknown\n'
+        [ "$rc" -ne 0 ] || rc=1
+    fi
+    printf 'ecm_drain_rc=%s\n' "$rc"
+    return "$rc"
+}
+
+# Bound diagnostics independently of the controller's broader timeout.
+# Never expose partial inventory as a successful observation.
+gf_ecm_observe_bounded() {
+    local lib="$1" report
+    shift
+    if report=$(timeout -k 0.2 2 sh -c '
+        . "$1/offload-ecm.sh" || exit 1
+        shift
+        gf_ecm_observe "$@"
+    ' sh "$lib" "$@" 2>/dev/null); then
+        printf '%s\n' "$report"
+    else
+        printf 'ecm_observation=unknown\n'
+        return 1
+    fi
+}
+
 # Observational status only, never sufficient for authorizing a transition.
 # Accept the exact known NSS frontend inventory, and refuse competing engines.
 # "stopped-empty" means ECM's own counters are zero, NOT proof of hardware drain.

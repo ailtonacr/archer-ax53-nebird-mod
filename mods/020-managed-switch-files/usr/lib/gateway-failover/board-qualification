@@ -851,7 +851,7 @@ bq_dispatch() {
             if offload_off 2>/dev/null; then echo offload=off; else echo offload=active-or-unverified; fi
             if [ -r "$LIB/offload-ecm.sh" ]; then
                 . "$LIB/offload-ecm.sh"
-                gf_ecm_observe /proc/modules /sys/module /sys/kernel/debug/ecm || :
+                gf_ecm_observe_bounded "$LIB" /proc/modules /sys/module /sys/kernel/debug/ecm || :
             else
                 echo ecm_observation=unknown
             fi
