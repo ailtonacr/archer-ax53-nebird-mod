@@ -849,6 +849,12 @@ bq_dispatch() {
             if [ -e "$DATA/control.pending" ]; then echo control_transaction=pending; fi
             if [ -n "$GF_CONTROL_VID" ] && m=$(layout_state 2>/dev/null); then printf 'layout=%s\n' "$m"; fi
             if offload_off 2>/dev/null; then echo offload=off; else echo offload=active-or-unverified; fi
+            if [ -r "$LIB/offload-ecm.sh" ]; then
+                . "$LIB/offload-ecm.sh"
+                gf_ecm_observe /proc/modules /sys/module /sys/kernel/debug/ecm || :
+            else
+                echo ecm_observation=unknown
+            fi
             if native_off 2>/dev/null; then echo native_services=off; else echo native_services=unverified; fi
             if gf_l3_off 2>/dev/null; then echo l3_fallback=off; else echo l3_fallback=active-or-unverified; fi
             printf 'dns_mode=%s\n' "$(gf_l3_dns_mode_active 2>/dev/null || echo off)"

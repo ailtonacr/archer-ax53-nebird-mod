@@ -37,14 +37,15 @@ gf_ecm_counters_drained() {
 # exclude competing engines/writers; this does not establish those conditions.
 # Do not call from a production transition until the physical ABI is proven.
 gf_ecm_suspend_and_drain() {
-    local base="$1" budget="$2" start now polls=0
+    local base="$1" budget="$2" start polls=0
     case "$budget" in ''|*[!0-9]*|0*) return 1;; esac
     [ "${#budget}" -le 4 ] && [ "$budget" -le 5000 ] || return 1
     gf_ecm_inventory "$base" >/dev/null || return 1
     [ -f "$base/ecm_db/defunct_all" ] &&
         [ ! -L "$base/ecm_db/defunct_all" ] &&
         [ -w "$base/ecm_db/defunct_all" ] || return 1
-    start=$(gf_mono_now) || return 1
+    start=$(gf_poll_now) || return 1
+    gf_poll_fresh "$start" "$budget" || return 1
     printf '1\n' > "$base/front_end_ipv4_stop" || return 1
     printf '1\n' > "$base/front_end_ipv6_stop" || return 1
     [ "$(gf_ecm_number "$base/front_end_ipv4_stop")" = 1 ] &&
@@ -53,11 +54,70 @@ gf_ecm_suspend_and_drain() {
     # Bounded polling; never assume that a fixed delay drained hardware.
     # Outer timeout is also required for production, as debugfs I/O may block.
     while [ "$polls" -lt 100 ]; do
-        now=$(gf_mono_now) || return 1
-        [ "$(gf_mono_diff_ms "$start" "$now")" -lt "$budget" ] || return 1
-        gf_ecm_counters_drained "$base" && return 0
+        gf_poll_fresh "$start" "$budget" || return 1
+        if gf_ecm_counters_drained "$base"; then
+            gf_poll_fresh "$start" "$budget"
+            return $?
+        fi
         polls=$((polls+1))
-        sleep 0.05 || return 1
+        gf_sleep_ms 50 || return 1
     done
     return 1
+}
+
+# Use the already qualified GNU timeout rather than inventing a watchdog.
+# Lab callers must hold ownership/fencing for the entire child lifetime.
+# A timeout/nonzero result is UNKNOWN; it never authorizes reconnection.
+gf_ecm_drain_bounded() {
+    local lib="$1" base="$2" budget="$3"
+    case "$budget" in ''|*[!0-9]*|0*) return 1;; esac
+    [ "${#budget}" -le 4 ] && [ "$budget" -le 5000 ] || return 1
+    timeout -k 0.2 6 sh -c '
+        . "$1/process-lock.sh" || exit 1
+        . "$1/offload-ecm.sh" || exit 1
+        gf_ecm_suspend_and_drain "$2" "$3"
+    ' sh "$lib" "$base" "$budget"
+}
+
+# Observational status only, never sufficient for authorizing a transition.
+# Accept the exact known NSS frontend inventory, and refuse competing engines.
+# "stopped-empty" means ECM's own counters are zero, NOT proof of hardware drain.
+gf_ecm_observe() {
+    local modules="$1" sys="$2" base="$3" snapshot loaded mod present report after
+    [ -d "$sys" ] && [ ! -L "$sys" ] || { echo ecm_observation=unknown; return 1; }
+    snapshot=$(cat "$modules") || { echo ecm_observation=unknown; return 1; }
+    for mod in ecm ecm_ovs qca_nss_ecm qca_nss_mscs shortcut_fe shortcut_fe_cm shortcut_fe_ipv6 shortcut_fe_drv fast_classifier sfe nf_sc qca_nss_ppe ppe_drv; do
+        loaded=0; present=0
+        if printf '%s\n' "$snapshot" | grep -Eq "^$mod[[:space:]]"; then loaded=1; fi
+        [ ! -d "$sys/$mod" ] || present=1
+        if [ "$loaded" != "$present" ] || { [ "$mod" != ecm ] && [ "$loaded" = 1 ]; }; then
+            echo ecm_observation=unknown; return 1
+        fi
+    done
+    if [ ! -d "$sys/ecm" ]; then
+        [ ! -e "$base" ] && [ ! -L "$base" ] &&
+            [ "$(cat "$modules")" = "$snapshot" ] || { echo ecm_observation=unknown; return 1; }
+        echo ecm_observation=absent
+        return 0
+    fi
+    if [ -d "$base/ecm_sfe_ipv4" ] || [ -d "$base/ecm_sfe_ipv6" ]; then
+        echo ecm_observation=unknown; return 1
+    fi
+    report=$(gf_ecm_inventory "$base") || { echo ecm_observation=unknown; return 1; }
+    # Second observation is required even though these are diagnostics;
+    # counters may change asynchronously. Do not infer quiescence from drift.
+    after=$(cat "$modules") || { echo ecm_observation=unknown; return 1; }
+    [ "$after" = "$snapshot" ] || { echo ecm_observation=unknown; return 1; }
+    if printf '%s\n' "$report" | awk -F= '
+        $1~/^front_end_ipv[46]_stop$/ && $2==1 {stopped++}
+        $1~/^(ipv4|ipv6)\.(accelerated_count|pending_accel_count|pending_decel_count)$/ && $2==0 {empty++}
+        END{exit !(stopped==2 && empty==6)}'; then
+        if gf_ecm_counters_drained "$base"; then echo ecm_observation=stopped-empty
+        else echo ecm_observation=unknown; return 1; fi
+    elif printf '%s\n' "$report" | grep -Fxq front_end_ipv4_stop=0; then
+        echo ecm_observation=ipv4-enabled
+    else
+        echo ecm_observation=not-drained
+    fi
+    printf '%s\n' "$report"
 }

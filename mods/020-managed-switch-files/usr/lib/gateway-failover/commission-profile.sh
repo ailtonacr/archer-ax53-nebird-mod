@@ -7,7 +7,7 @@ gf_commission_paths() {
     # stock writer entrypoints — NOT to board.conf or platform.conf (so WAN IP,
     # DHCP mode, DNS, or gateway changes do not force full lab re-commissioning).
     printf '%s\n' "$data/../managed-switch/config"
-    for name in board-adapter qualified-platform board-qualification rtl-readback rtl-ownership rtl-readback.awk rtl-getter-probe rtl-full-diagnostic rtl-vlan-batch.awk rtl-snapshot.awk rtl-getter.awk rtl-log-delta.awk control-profile.sh control-contract.sh gf-health health-client.sh telemetry.sh core.sh layout.sh rtl8367s.sh vid1-transition.sh transition.sh vendor-guard.sh platform-l3.sh primary-probe.sh process-lock.sh transaction-profile.sh offload-policy.sh offload-boot.sh native-l3-boot.sh wan-led-bridge.sh led-shim/ledcli managed-profile.sh commission-profile.sh disarmed-boot.sh control-autostart.sh wan-dhcp.script; do
+    for name in board-adapter qualified-platform board-qualification rtl-readback rtl-ownership rtl-readback.awk rtl-getter-probe rtl-full-diagnostic rtl-vlan-batch.awk rtl-snapshot.awk rtl-getter.awk rtl-log-delta.awk control-profile.sh control-contract.sh gf-health health-client.sh telemetry.sh core.sh layout.sh rtl8367s.sh vid1-transition.sh transition.sh vendor-guard.sh platform-l3.sh primary-probe.sh process-lock.sh transaction-profile.sh offload-policy.sh offload-boot.sh offload-ecm.sh native-l3-boot.sh wan-led-bridge.sh led-shim/ledcli managed-profile.sh commission-profile.sh disarmed-boot.sh control-autostart.sh wan-dhcp.script; do
         printf '%s\n' "$lib/$name"
     done
     for name in etc/partition_config/soft-version etc/managed-switch-build \

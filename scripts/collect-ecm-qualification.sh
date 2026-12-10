@@ -3,6 +3,13 @@
 # No module changes, debugfs mounts, offload policy writes or packet injection.
 set -eu
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+samples=1
+if [ "$#" -ne 0 ]; then
+    [ "$#" -eq 2 ] && [ "$1" = --samples ] || exit 2
+    samples="$2"
+fi
+case "$samples" in ''|*[!0-9]*|0*) exit 2;; esac
+[ "${#samples}" -le 2 ] && [ "$samples" -le 60 ] || exit 2
 printf 'kernel=%s\n' "$(uname -r)"
 grep '^build=' /etc/managed-switch-build
 if [ -r /tp_data/gateway-failover/offload-boot.conf ]; then
@@ -40,9 +47,20 @@ if [ -r /proc/sys/dev/nss/general/redirect ]; then
     printf 'nss_redirect='
     cat /proc/sys/dev/nss/general/redirect
 fi
-echo '=== per-CPU snapshot ==='
-awk '/^cpu[0-9]+ /{print}' /proc/stat
-echo '=== networking softirq snapshot ==='
-grep -E 'NET_RX:|NET_TX:' /proc/softirqs || :
-echo '=== interface counters ==='
-awk '$1~/^(br-lan|eth1|eth1\.4094|eth1\.2|eth1\.99):$/{print}' /proc/net/dev
+# Raw snapshots retain monotonic timestamps and cumulative native counters.
+# A client-side speed test can run concurrently; no traffic generated here.
+i=0
+while [ "$i" -lt "$samples" ]; do
+    i=$((i+1))
+    printf '=== sample=%s uptime=' "$i"
+    cat /proc/uptime
+    printf 'journal='
+    cat /tp_data/gateway-failover/journal
+    echo '=== per-CPU snapshot ==='
+    awk '/^cpu[0-9]+ /{print}' /proc/stat
+    echo '=== networking softirq snapshot ==='
+    grep -E 'NET_RX:|NET_TX:' /proc/softirqs || :
+    echo '=== interface counters ==='
+    awk '$1~/^(br-lan|eth1|eth1\.4094|eth1\.2|eth1\.99):$/{print}' /proc/net/dev
+    [ "$i" -eq "$samples" ] || sleep 1
+done
