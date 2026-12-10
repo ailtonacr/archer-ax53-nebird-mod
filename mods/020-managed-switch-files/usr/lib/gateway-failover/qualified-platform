@@ -19,6 +19,7 @@ DRIVER=/proc/driver/rtl8367s
 . "$LIB/process-lock.sh"
 . "$LIB/transaction-profile.sh"
 . "$LIB/managed-profile.sh"
+. "$LIB/offload-policy.sh"
 . "$LIB/transition.sh"
 
 fail() { echo "AX53 platform: $*" >&2; exit 1; }
@@ -613,9 +614,11 @@ case "${1:-}" in
                 "$QUAL" verify-recovery-ownership &&
                 gf_wan_service_runtime
         else
-            # Not in active FAILOVER (e.g. failback or recovery started):
-            # stop any late DHCP client and discard queued events safely.
-            gf_l3_wan_dhcp_stop
+            # A late callback cannot authorize changes to the WAN when an
+            # optional datapath is present or its inventory cannot be read.
+            # The normal active path already checks verify-recovery-ownership.
+            gf_offload_mutation_allowed /proc/modules /sys/module &&
+                gf_l3_wan_dhcp_stop
         fi
         exit $?;;
     preflight-local) "$QUAL" preflight-local; exit $?;;
@@ -623,6 +626,10 @@ case "${1:-}" in
     recover-isolated|recover-primary)
         export GF_RECOVERY_ACTIVE=1
         if [ "$1" = recover-isolated ] && boot_recovery_profile; then
+            # This legacy cleanup runs before normal board preflight.
+            # Never allow its best-effort error handling to bypass admission.
+            gf_offload_mutation_allowed /proc/modules /sys/module ||
+                fail "offload inventory unverified; retain recovery isolation"
             cleanup_stock_wan_lease >/dev/null 2>&1 || :
         fi ;;
     diagnostics)

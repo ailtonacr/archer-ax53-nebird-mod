@@ -145,7 +145,7 @@ primary_lan_health() {
 }
 
 offload_off() {
-    gf_offload_absent /proc/modules /sys/module ||
+    gf_offload_mutation_allowed /proc/modules /sys/module ||
         { reject "optional acceleration inventory is active or unverified"; return 1; }
 }
 

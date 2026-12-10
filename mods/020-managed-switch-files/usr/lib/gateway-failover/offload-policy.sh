@@ -53,6 +53,27 @@ gf_offload_absent() {
     [ -z "$active" ] || { printf 'offload: active modules: %s\n' "$active" >&2; return 1; }
 }
 
+# Lifecycle policy is deliberately separate from observed ECM counters.
+# This is the candidate's build-bound admission policy, not a user flag.
+# Do not change it until the exact native ABI and external datapath drain
+# have been qualified on hardware. No persisted receipt can enable it.
+gf_ecm_runtime_policy() {
+    printf '%s\n' software-only
+}
+
+# Single runtime admission for L3/ASIC mutation. The current qualified
+# backend only accepts software-only operation with absent optional engines.
+# Future managed acceleration must supply a distinct, physically qualified
+# admission contract here; neither debugfs zero counters nor a lab log suffice.
+gf_offload_mutation_allowed() {
+    local modules="$1" sys="$2" policy
+    policy=$(gf_ecm_runtime_policy) || return 1
+    case "$policy" in
+        software-only) gf_offload_absent "$modules" "$sys";;
+        *) echo "offload: runtime policy not qualified" >&2; return 1;;
+    esac
+}
+
 # Read-only planner for the exact documented vendor stop order. No module
 # unloads or service commands here. Unknown holders/refcounts and residual
 # datapaths cannot be made safe by partially stopping connection managers.

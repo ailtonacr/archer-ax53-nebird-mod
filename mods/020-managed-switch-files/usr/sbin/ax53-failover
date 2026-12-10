@@ -162,7 +162,7 @@ acquire() {
     # An unresolved physical migration blocks configuration and ownership
     # changes, but not inspection or stopping a monitor.
     case "${requested_command:-}" in
-        status|diagnostics|lock-status|diagnose-full-layout|diagnose-vid1-state|diagnose-rtl|stop-monitor|observer-stop|install-vid1|remove-vid1|restore-vid1-normal-boot|boot-policy-stage|boot-fallback-fence|restore-fallback-boot) ;;
+        status|diagnostics|ecm-runtime-plan|lock-status|diagnose-full-layout|diagnose-vid1-state|diagnose-rtl|stop-monitor|observer-stop|install-vid1|remove-vid1|restore-vid1-normal-boot|boot-policy-stage|boot-fallback-fence|restore-fallback-boot) ;;
         *) [ ! -e "$DATA/gateway-failover/vid1.pending" ] && [ ! -L "$DATA/gateway-failover/vid1.pending" ] ||
             die "VID1 migration pending; preserve local recovery state";;
     esac
@@ -826,7 +826,7 @@ monitor_active() {
 # lock, including against stock writers and a surviving worker after a crash.
 controller_command() {
     case "$1" in
-        set-*|init|boot-*|request-*|clear-lab-recover-request|stop-monitor|observer-stop|authorize-auto|manual-*|reconcile-*|recover-*|restore-*|install-vid1|remove-vid1|prepare-*|remove-control-linux|cleanup-control-boot|tick|tick-observe|tick-auto|process-dhcp-events|diagnose-rtl|diagnose-full-layout|diagnose-vid1-state) return 0;;
+        set-*|init|boot-*|request-*|clear-lab-recover-request|stop-monitor|observer-stop|authorize-auto|manual-*|reconcile-*|recover-*|restore-*|install-vid1|remove-vid1|prepare-*|remove-control-linux|cleanup-control-boot|tick|tick-observe|tick-auto|process-dhcp-events|ecm-runtime-plan|diagnose-rtl|diagnose-full-layout|diagnose-vid1-state) return 0;;
         *) return 1;;
     esac
 }

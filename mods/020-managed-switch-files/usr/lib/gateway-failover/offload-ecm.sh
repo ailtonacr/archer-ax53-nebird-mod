@@ -192,14 +192,6 @@ gf_ecm_lab_ipv4_report() {
     printf '%s\n' "$report"
 }
 
-# Lifecycle policy is deliberately separate from observed ECM counters.
-# This is the candidate's build-bound admission policy, not a user flag.
-# Do not change it until the exact native ABI and external datapath drain
-# have been qualified on hardware. No persisted receipt can enable it.
-gf_ecm_runtime_policy() {
-    printf '%s\n' software-only
-}
-
 # Classify an observation, not the physical datapath. In particular,
 # stopped-empty cannot be used as authorization to reconnect the primary.
 gf_ecm_runtime_state() {
