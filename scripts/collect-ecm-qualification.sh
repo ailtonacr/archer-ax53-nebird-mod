@@ -24,6 +24,14 @@ printf 'journal='
 cat /tp_data/gateway-failover/journal
 echo '=== modules (name, refcount, holders) ==='
 awk '$1~/^(ecm|ecm_ovs|shortcut_fe|shortcut_fe_cm|shortcut_fe_ipv6|shortcut_fe_drv|fast_classifier|qca_nss.*|nf_sc|sfe|ppe_drv)$/{print $1,$3,$4}' /proc/modules
+echo '=== frontend parameter ==='
+if [ -r /sys/module/ecm/parameters/front_end_selection ]; then
+    cat /sys/module/ecm/parameters/front_end_selection
+else
+    echo unavailable
+fi
+echo '=== debugfs mount ==='
+awk '$2=="/sys/kernel/debug" && $3=="debugfs"{print $2,$3}' /proc/mounts
 echo '=== stock module hashes ==='
 for file in /lib/modules/4.4.60/ecm.ko /lib/modules/iplatform/shortcut-fe.ko /lib/modules/iplatform/shortcut-fe-ipv6.ko /lib/modules/iplatform/shortcut-fe-cm.ko; do
     [ ! -f "$file" ] || sha256sum "$file"
@@ -31,7 +39,21 @@ done
 base=/sys/kernel/debug/ecm
 if [ -d "$base" ]; then
     echo ecm_debugfs=present
-    for f in front_end_ipv4_stop front_end_ipv6_stop ecm_nss_ipv4/accelerated_count ecm_nss_ipv4/pending_accel_count ecm_nss_ipv4/pending_decel_count ecm_nss_ipv4/register_L3_hook ecm_nss_ipv6/accelerated_count ecm_nss_ipv6/pending_accel_count ecm_nss_ipv6/pending_decel_count ecm_nss_ipv6/register_L3_hook; do
+    for af in ipv4 ipv6; do
+        for engine in nss sfe; do
+            if [ -d "$base/ecm_$engine"_"$af" ]; then
+                printf 'frontend.%s.%s=present\n' "$engine" "$af"
+            else
+                printf 'frontend.%s.%s=absent\n' "$engine" "$af"
+            fi
+        done
+    done
+    if [ -f "$base/ecm_db/defunct_all" ] && [ ! -L "$base/ecm_db/defunct_all" ] && [ -w "$base/ecm_db/defunct_all" ]; then
+        echo defunct_all=writable
+    else
+        echo defunct_all=unverified
+    fi
+    for f in front_end_ipv4_stop front_end_ipv6_stop ecm_nss_ipv4/accelerated_count ecm_nss_ipv4/pending_accel_count ecm_nss_ipv4/pending_decel_count ecm_nss_ipv4/register_L3_hook ecm_nss_ipv4/vlan_passthrough_set ecm_nss_ipv6/accelerated_count ecm_nss_ipv6/pending_accel_count ecm_nss_ipv6/pending_decel_count ecm_nss_ipv6/register_L3_hook ecm_nss_ipv6/vlan_passthrough_set; do
         if [ -f "$base/$f" ] && [ -r "$base/$f" ]; then
             v=$(cat "$base/$f") || v=unreadable
             case "$v" in ''|*[!0-9]*) v=invalid;; esac
