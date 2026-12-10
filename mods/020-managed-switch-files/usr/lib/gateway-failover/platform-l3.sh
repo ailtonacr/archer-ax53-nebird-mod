@@ -430,21 +430,26 @@ gf_l3_wan_active_load() {
 }
 
 # Strict identity of controller-owned udhcpc: PID + proc start time + cmdline.
-gf_l3_wan_dhcp_pid() {
+# Return the verified identity itself instead of reopening a pid/identity
+# record after validating it. Both public accessors use the same snapshot.
+gf_l3_wan_dhcp_identity() {
     local pid recorded
     [ -f "$GF_RUN/udhcpc.pid" ] && [ ! -L "$GF_RUN/udhcpc.pid" ] || return 1
     [ -f "$GF_RUN/udhcpc.identity" ] && [ ! -L "$GF_RUN/udhcpc.identity" ] || return 1
     pid=$(cat "$GF_RUN/udhcpc.pid" 2>/dev/null) || return 1
     case "$pid" in ''|0*|*[!0-9]*) return 1;; esac
-    [ "$pid" -gt 1 ] || return 1
+    [ "${#pid}" -le 10 ] && [ "$pid" -gt 1 ] && [ "$pid" -le 2147483647 ] || return 1
     recorded=$(cat "$GF_RUN/udhcpc.identity" 2>/dev/null) || return 1
     gf_wan_client_matches "$pid" "$recorded" || return 1
-    printf '%s\n' "$pid"
+    [ "$(cat "$GF_RUN/udhcpc.pid" 2>/dev/null)" = "$pid" ] &&
+        [ "$(cat "$GF_RUN/udhcpc.identity" 2>/dev/null)" = "$recorded" ] || return 1
+    printf '%s\n' "$recorded"
 }
 
-gf_l3_wan_dhcp_identity() {
-    gf_l3_wan_dhcp_pid >/dev/null || return 1
-    cat "$GF_RUN/udhcpc.identity"
+gf_l3_wan_dhcp_pid() {
+    local identity
+    identity=$(gf_l3_wan_dhcp_identity) || return 1
+    printf '%s\n' "${identity%% *}"
 }
 
 # A process that no longer exists, has been reaped/reused, or is a zombie
@@ -500,8 +505,8 @@ gf_l3_wan_dhcp_stop() {
     local pid id f name found_other=0
     # Stop the recorded client first, then check for orphaned clients. Keep
     # ownership and queue records if any verified client cannot be stopped.
-    if pid=$(gf_l3_wan_dhcp_pid 2>/dev/null); then
-        id=$(gf_identity "$pid") || return 1
+    if id=$(gf_l3_wan_dhcp_identity 2>/dev/null); then
+        pid="${id%% *}"
         gf_wan_client_stop "$pid" "$id" || return 1
     fi
     for f in /proc/[0-9]*/comm; do
