@@ -24,12 +24,13 @@ stage=$(CDPATH= cd -- "$(dirname "$0")" && pwd)
 . "$lib/vendor-guard.sh"
 # The bounded drain uses this staged directory; verify it can source the
 # same native runtime helper before attempting module insertion.
-for f in "$stage/process-lock.sh" "$stage/offload-ecm.sh"; do
+for f in "$stage/process-lock.sh" "$stage/offload-policy.sh" "$stage/offload-ecm.sh"; do
     [ -f "$f" ] && [ ! -L "$f" ] && [ -r "$f" ] || die 'incomplete lab kit'
 done
 staged=$(sha256sum "$stage/process-lock.sh") || die 'cannot hash lab helper'
 installed=$(sha256sum "$lib/process-lock.sh") || die 'cannot hash runtime helper'
 [ "${staged%% *}" = "${installed%% *}" ] || die 'runtime helper differs from lab kit'
+. "$stage/offload-policy.sh"
 . "$stage/offload-ecm.sh"
 base=/sys/kernel/debug/ecm
 redirect=/proc/sys/dev/nss/general/redirect
@@ -117,11 +118,13 @@ timeout -k 1 10 insmod "$module" front_end_selection=1 || die 'ECM insertion fai
 gf_ecm_drain_report "$stage" "$base" 5000 || die 'initial ECM suspension unverified'
 [ "$(gf_ecm_number "$redirect")" = 0 ] || die 'unexpected redirect after insertion'
 timeout -k 0.2 2 sh -c '
+    . "$1/offload-policy.sh" || exit 1
     . "$1/offload-ecm.sh"
     gf_ecm_observe /proc/modules /sys/module /sys/kernel/debug/ecm
 ' sh "$stage" || die 'cannot observe loaded frontend'
 if [ "$seconds" -gt 0 ]; then
     timeout -k 0.2 6 sh -c '
+        . "$1/offload-policy.sh" || exit 1
         . "$1/offload-ecm.sh"
         gf_ecm_lab_resume_ipv4 /proc/modules /sys/module /sys/kernel/debug/ecm /proc/sys/dev/nss/general/redirect
     ' sh "$stage" || die 'IPv4 resume unverified'
@@ -132,6 +135,7 @@ if [ "$seconds" -gt 0 ]; then
     while gf_poll_fresh "$trial_start" "$budget"; do
         printf 'trial_uptime=%s\n' "$(gf_poll_now)"
         timeout -k 0.2 2 sh -c '
+            . "$1/offload-policy.sh" || exit 1
             . "$1/offload-ecm.sh"
             gf_ecm_lab_ipv4_report /proc/modules /sys/module /sys/kernel/debug/ecm /proc/sys/dev/nss/general/redirect
         ' sh "$stage" || die 'trial observation changed or unverified'

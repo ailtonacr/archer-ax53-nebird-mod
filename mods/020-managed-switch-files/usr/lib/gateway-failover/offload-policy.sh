@@ -1,16 +1,64 @@
+# One inventory contract for normal admission, stock stop planning and ECM
+# observations. No writes, no loading/unloading, no hardware drain claim.
+gf_offload_module_names() {
+    printf '%s\n' 'shortcut_fe_cm fast_classifier ecm_ovs ecm qca_nss_mscs shortcut_fe shortcut_fe_ipv6 shortcut_fe_drv qca_nss_ecm sfe nf_sc qca_nss_ppe ppe_drv'
+}
+
+gf_offload_inventory_snapshot() (
+    local snapshot="$1" root="$2" names loaded result="" mod present listed
+    [ -d "$root" ] && [ ! -L "$root" ] || return 1
+    names=$(gf_offload_module_names) || return 1
+    loaded=$(printf '%s\n' "$snapshot" | LC_ALL=C awk -v names="$names" '
+        BEGIN {n=split(names,ordered," ");for(i=1;i<=n;i++)known[ordered[i]]=1}
+        tolower($1) in known {
+            if($1!=tolower($1) || NF<3 || seen[$1]++) bad=1
+        }
+        END {
+            if(bad)exit 1
+            for(i=1;i<=n;i++)if(seen[ordered[i]])print ordered[i]
+        }') || return 1
+    loaded=$(printf '%s' "$loaded" | tr '\n' ' ') || return 1
+    for mod in $names; do
+        present=0; listed=0
+        if [ -e "$root/$mod" ] || [ -L "$root/$mod" ]; then
+            [ -d "$root/$mod" ] && [ ! -L "$root/$mod" ] || return 1
+            present=1
+        fi
+        case " $loaded " in *" $mod "*) listed=1;; esac
+        [ "$listed" = "$present" ] || { echo "offload: inconsistent or built-in $mod" >&2; return 1; }
+        if [ "$listed" = 1 ]; then result="$result $mod"; fi
+    done
+    if [ -n "$result" ]; then printf '%s\n' "${result# }"; fi
+)
+
+gf_offload_inventory() (
+    local modules="$1" root="$2" before after first second
+    before=$(cat "$modules") || return 1
+    first=$(gf_offload_inventory_snapshot "$before" "$root") || return 1
+    after=$(cat "$modules") || return 1
+    [ "$before" = "$after" ] || return 1
+    second=$(gf_offload_inventory_snapshot "$after" "$root") || return 1
+    [ "$first" = "$second" ] || return 1
+    if [ -n "$first" ]; then printf '%s\n' "$first"; fi
+)
+
+# Strict existing software-only policy. Missing modules alone do not prove
+# that a previously active ECM datapath has drained; do not use this as
+# a substitute for physical qualification of managed acceleration.
+gf_offload_absent() {
+    local active
+    active=$(gf_offload_inventory "$1" "$2") || return 1
+    [ -z "$active" ] || { printf 'offload: active modules: %s\n' "$active" >&2; return 1; }
+}
+
 # Read-only planner for the exact documented vendor stop order. No module
 # unloads or service commands here. Unknown holders/refcounts and residual
 # datapaths cannot be made safe by partially stopping connection managers.
 gf_offload_stop_plan() (
-    local modules="$1" root="$2" snapshot final mod loaded present ref count h holder order target sfe=0 ecm=0
-    [ -r "$modules" ] && [ -d "$root" ] || return 1
+    local modules="$1" root="$2" snapshot final mod inventory verified ref count h holder order target sfe=0 ecm=0
     snapshot=$(cat "$modules") || return 1
-    for mod in shortcut_fe_cm fast_classifier ecm_ovs ecm qca_nss_mscs shortcut_fe shortcut_fe_ipv6 shortcut_fe_drv qca_nss_ecm sfe nf_sc qca_nss_ppe ppe_drv; do
-        loaded=0; present=0
-        if printf '%s\n' "$snapshot" | grep -Eq "^$mod[[:space:]]"; then loaded=1; fi
-        if [ -d "$root/$mod" ]; then present=1; fi
-        [ "$loaded" = "$present" ] || { echo "offload: inconsistent or built-in $mod" >&2; return 1; }
-        [ "$loaded" = 1 ] || continue
+    inventory=$(gf_offload_inventory_snapshot "$snapshot" "$root") || return 1
+    for mod in $inventory; do
         # These modules are not removed by the known stock stop scripts.
         case "$mod" in
             shortcut_fe_cm) order=1; sfe=1;;
@@ -45,7 +93,9 @@ gf_offload_stop_plan() (
     # Stock ECM stop returns early if ecm itself is not present.
     [ ! -d "$root/ecm_ovs" ] || [ -d "$root/ecm" ] || return 1
     final=$(cat "$modules") || return 1
-    [ "$final" = "$snapshot" ] || { echo "offload: module inventory changed" >&2; return 1; }
+    verified=$(gf_offload_inventory_snapshot "$final" "$root") || return 1
+    [ "$final" = "$snapshot" ] && [ "$verified" = "$inventory" ] || {
+        echo "offload: module inventory changed" >&2; return 1; }
     if [ "$sfe" = 1 ]; then printf '%s\n' stop-shortcut-fe; fi
     if [ "$ecm" = 1 ]; then printf '%s\n' stop-qca-nss-ecm; fi
     return 0

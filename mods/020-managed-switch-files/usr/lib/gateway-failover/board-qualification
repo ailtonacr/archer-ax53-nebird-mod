@@ -145,13 +145,8 @@ primary_lan_health() {
 }
 
 offload_off() {
-    local modules mod active
-    modules=$(cat /proc/modules) || { reject "cannot read /proc/modules"; return 1; }
-    active=$(printf '%s\n' "$modules" | awk 'tolower($1) ~ /^(ecm|ecm_ovs|qca_nss_ecm|qca_nss_mscs|shortcut_fe|shortcut_fe_cm|shortcut_fe_ipv6|shortcut_fe_drv|fast_classifier|sfe|nf_sc|qca_nss_ppe|ppe_drv)$/ {print $1; exit}')
-    [ -z "$active" ] || { reject "offload active in /proc/modules: $active"; return 1; }
-    for mod in ecm ecm_ovs qca_nss_ecm qca_nss_mscs shortcut_fe shortcut_fe_cm shortcut_fe_ipv6 shortcut_fe_drv fast_classifier sfe nf_sc qca_nss_ppe ppe_drv; do
-        [ ! -d "/sys/module/$mod" ] || { reject "offload module present: /sys/module/$mod"; return 1; }
-    done
+    gf_offload_absent /proc/modules /sys/module ||
+        { reject "optional acceleration inventory is active or unverified"; return 1; }
 }
 
 prepare_ecm() {
