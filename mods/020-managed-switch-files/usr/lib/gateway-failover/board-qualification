@@ -855,6 +855,27 @@ bq_dispatch() {
             else
                 echo ecm_observation=unknown
             fi
+            # Native software connection-tracking statistics are independent
+            # of hardware offload. Never dump flow endpoints or flush entries.
+            for node in nf_conntrack_count nf_conntrack_max; do
+                value=$(cat "/proc/sys/net/netfilter/$node" 2>/dev/null) || value=unknown
+                case "$value" in ''|*[!0-9]*) value=unknown;; esac
+                printf '%s=%s\n' "$node" "$value"
+            done
+            if command -v conntrack >/dev/null 2>&1; then
+                stats=$(timeout -k 0.2 2 conntrack -S 2>/dev/null) || stats=""
+                if [ -n "$stats" ]; then
+                    printf '%s\n' "$stats" | awk '
+                        NF==2 && $1~/^(entries|insert_failed|drop|early_drop|invalid|search_restart)$/ && $2~/^[0-9]+$/ {
+                            print "conntrack." $1 "=" $2; seen=1
+                        }
+                        END{if(!seen) print "conntrack_stats=unknown"}'
+                else
+                    echo conntrack_stats=unknown
+                fi
+            else
+                echo conntrack_stats=unavailable
+            fi
             if native_off 2>/dev/null; then echo native_services=off; else echo native_services=unverified; fi
             if gf_l3_off 2>/dev/null; then echo l3_fallback=off; else echo l3_fallback=active-or-unverified; fi
             printf 'dns_mode=%s\n' "$(gf_l3_dns_mode_active 2>/dev/null || echo off)"
