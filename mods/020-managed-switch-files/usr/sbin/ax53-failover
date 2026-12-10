@@ -815,7 +815,7 @@ supervisor_matches() {
     [ "${#pid}" -le 10 ] && [ "$pid" -gt 1 ] && [ "$pid" -le 2147483647 ] || return 1
     current=$(gf_proc_start "$pid") || return 1
     [ "$current" = "$birth" ] && [ "$(gf_proc_parent "$pid")" = 1 ] || return 1
-    tr '\\000' '\\n' < "/proc/$pid/cmdline" | awk -v cli="$cli" '
+    tr '\000' '\n' < "/proc/$pid/cmdline" | awk -v cli="$cli" '
         $0==cli || $0=="/usr/sbin/ax53-failover" {script=1}
         $0=="supervise" {verb=1}
         END{exit !(script&&verb)}' || return 1
