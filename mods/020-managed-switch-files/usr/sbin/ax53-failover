@@ -805,20 +805,38 @@ tick() {
             esac;;
     esac
 }
+# Shared native /proc validation for the init-respawned supervisor.
+# The recorded PID/starttime must survive the command-line observation.
+# Only read process metadata; never signal or restart a process here.
+supervisor_matches() {
+    local pid="$1" birth="$2" cli="$3" current
+    case "$pid" in ''|0*|*[!0-9]*) return 1;; esac
+    case "$birth" in ''|0*|*[!0-9]*) return 1;; esac
+    [ "${#pid}" -le 10 ] && [ "$pid" -gt 1 ] && [ "$pid" -le 2147483647 ] || return 1
+    current=$(gf_proc_start "$pid") || return 1
+    [ "$current" = "$birth" ] && [ "$(gf_proc_parent "$pid")" = 1 ] || return 1
+    tr '\\000' '\\n' < "/proc/$pid/cmdline" | awk -v cli="$cli" '
+        $0==cli || $0=="/usr/sbin/ax53-failover" {script=1}
+        $0=="supervise" {verb=1}
+        END{exit !(script&&verb)}' || return 1
+    [ "$(gf_proc_start "$pid")" = "$birth" ] && [ "$(gf_proc_parent "$pid")" = 1 ]
+}
 monitor_active() {
-    local pid birth selected extra current requested
-    [ -r "$MONITOR_REQUEST" ] && [ -r "$MONITOR_ACTIVE" ] || return 1
-    read -r pid birth selected extra < "$MONITOR_ACTIVE" || return 1
-    [ -z "$extra" ] || return 1
+    local pid birth selected extra requested record
+    [ -f "$MONITOR_REQUEST" ] && [ ! -L "$MONITOR_REQUEST" ] &&
+        [ -f "$MONITOR_ACTIVE" ] && [ ! -L "$MONITOR_ACTIVE" ] || return 1
+    IFS= read -r record < "$MONITOR_ACTIVE" || return 1
+    IFS=' ' read -r pid birth selected extra <<EOF
+$record
+EOF
+    [ -z "$extra" ] && [ "$record" = "$pid $birth $selected" ] || return 1
     case "$selected" in observe|auto) ;; *) return 1;; esac
     requested=$(cat "$MONITOR_REQUEST") || return 1
     [ "$requested" = "$selected" ] || return 1
     [ -z "${1:-}" ] || [ "$1" = "$selected" ] || return 1
-    current=$(gf_proc_start "$pid") || return 1
-    [ "$current" = "$birth" ] && [ "$(gf_proc_parent "$pid")" = 1 ] || return 1
-    tr '\000' '\n' < "/proc/$pid/cmdline" | awk -v needle=/usr/sbin/ax53-failover '$0==needle {found=1} END{exit !found}' || return 1
-    tr '\000' '\n' < "/proc/$pid/cmdline" | awk -v needle=supervise '$0==needle {found=1} END{exit !found}' || return 1
-    [ "$(gf_proc_start "$pid")" = "$birth" ]
+    supervisor_matches "$pid" "$birth" /usr/sbin/ax53-failover || return 1
+    [ "$(cat "$MONITOR_ACTIVE")" = "$record" ] &&
+        [ "$(cat "$MONITOR_REQUEST")" = "$requested" ]
 }
 
 # Runtime command admission. The init-owned supervisor is the only scheduler
@@ -834,14 +852,12 @@ controller_identity() {
     local file="$RUN/gateway-failover.controller" pid birth extra
     [ "$(gf_owner_state "$file")" = live ] || return 1
     read -r pid birth extra < "$file" || return 1
-    [ "$(gf_proc_parent "$pid")" = 1 ] || return 1
-    tr '\000' '\n' < "/proc/$pid/cmdline" | awk -v cli="$0" '
-        $0==cli || $0=="/usr/sbin/ax53-failover" {script=1}
-        $0=="supervise" {verb=1}
-        END{exit !(script&&verb)}' || return 1
-    [ "$(gf_proc_start "$pid")" = "$birth" ] || return 1
+    [ -z "$extra" ] || return 1
+    supervisor_matches "$pid" "$birth" "$0" || return 1
+    [ "$(cat "$file")" = "$pid $birth" ] || return 1
     printf '%s %s\n' "$pid" "$birth"
 }
+
 controller_submit() {
     local epoch="$1" queue="$RUN/gateway-failover.queue" stage job arg rc t0="" t1="" dt_ms=0
     shift
