@@ -42,6 +42,7 @@ def read_router(path):
     raw = path.read_text()
     blocks = re.split(r"^=== sample=(\d+) uptime=([0-9.]+) [0-9.]+\s*$", raw, flags=re.M)
     samples = []
+    ecm_samples = []
     for i in range(1, len(blocks), 3):
         number, uptime, body = blocks[i:i+3]
         cpu = {}
@@ -58,6 +59,11 @@ def read_router(path):
         journal = re.findall(r"^journal=(.+)$", body, re.M)
         if len(journal) != 1 or not cpu or not interfaces:
             raise ValueError(f"{path}: incomplete sample {number}")
+        states = re.findall(r"^sample_ecm=(present|absent)$", body, re.M)
+        if len(states) != 1:
+            raise ValueError(f"{path}: missing or duplicate ECM sample")
+        fields = dict(re.findall(r"^sample_ecm\.([\w/]+)=(\d+)$", body, re.M))
+        ecm_samples.append((states[0], {k:int(v) for k,v in fields.items()}))
         samples.append((float(uptime), journal[0], cpu, interfaces))
     if len(samples) < 2:
         raise ValueError(f"{path}: need at least two router samples")
@@ -83,7 +89,27 @@ def read_router(path):
             if min(delta) < 0:
                 raise ValueError(f"{path}: interface counter reset")
             rates.setdefault(name, []).append([delta[0]*8/elapsed/1e6, delta[8]*8/elapsed/1e6])
+    states = {state for state, _ in ecm_samples}
+    if len(states) != 1:
+        raise ValueError(f"{path}: ECM presence changed during measurement")
+    ecm_summary = {"presence": next(iter(states))}
+    if states == {"present"}:
+        required = {"front_end_ipv4_stop", "front_end_ipv6_stop"}
+        required.update(f"ecm_nss_{af}/{field}" for af in ("ipv4","ipv6")
+                        for field in ("accelerated_count","pending_accel_count","pending_decel_count"))
+        if any(set(fields) != required for _, fields in ecm_samples):
+            raise ValueError(f"{path}: incomplete ECM counter sample")
+        for _, fields in ecm_samples:
+            if fields["front_end_ipv4_stop"] != 0 or fields["front_end_ipv6_stop"] != 1:
+                raise ValueError(f"{path}: unexpected ECM frontend state")
+            if any(fields[k] for k in required if k.startswith("ecm_nss_ipv6/")):
+                raise ValueError(f"{path}: IPv6 acceleration counter nonzero")
+        ecm_summary["ipv4_peak_accelerated_count"] = max(
+            fields["ecm_nss_ipv4/accelerated_count"] for _, fields in ecm_samples)
+        if not ecm_summary["ipv4_peak_accelerated_count"]:
+            raise ValueError(f"{path}: no accelerated IPv4 connections observed")
     return {
+        "ecm_samples": ecm_summary,
         "journal": samples[0][1],
         "sample_seconds": round(samples[-1][0]-samples[0][0], 2),
         "cpu_busy_median_percent": {k: round(statistics.median(v),2) for k,v in load.items()},
@@ -119,7 +145,7 @@ def main():
             expected = "stable:NORMAL" if label == "normal" else "stable:FAILOVER"
             if run["router"]["journal"] != expected:
                 raise ValueError(f"{label}: unexpected journal")
-            if label in ("software", "ecm") and run["router"]["ecm_initial_observation"] != (
+            if label in ("software", "ecm") and run["router"]["ecm_samples"]["presence"] != (
                 "absent" if label == "software" else "present"
             ):
                 raise ValueError(f"{label}: unexpected initial ECM observation")
