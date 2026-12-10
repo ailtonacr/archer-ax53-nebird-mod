@@ -7,18 +7,30 @@ gf_led_bridge_policy() {
     gf_led_bridge_enabled "$1" || return 1
     echo managed
 }
-gf_led_bridge_enabled() {
-    local file="$1" size value
+# One canonical line from a volatile state file. Retain byte-count
+# verification so embedded NULs, trailing records and missing newlines
+# cannot be accepted by the shell read builtin.
+gf_led_read_line() {
+    local file="$1" value bytes
     [ -f "$file" ] && [ ! -L "$file" ] || return 1
-    size=$(wc -c < "$file") || return 1
-    [ "$size" -eq 8 ] || return 1
     IFS= read -r value < "$file" || return 1
+    bytes=$(wc -c < "$file") || return 1
+    [ "$bytes" -eq "$((${#value}+1))" ] || return 1
+    printf '%s\n' "$value"
+}
+
+gf_led_bridge_enabled() {
+    local value
+    value=$(gf_led_read_line "$1") || return 1
     [ "$value" = enabled ]
 }
+
 gf_led_observation() {
-    local file="$1" journal="$2" boot="$3" now="$4" phase color stamp id extra bytes expected number
-    [ -f "$file" ] && [ ! -L "$file" ] || return 1
-    IFS=' ' read -r id phase stamp color extra < "$file" || return 1
+    local file="$1" journal="$2" boot="$3" now="$4" phase color stamp id extra number record
+    record=$(gf_led_read_line "$file") || return 1
+    IFS=' ' read -r id phase stamp color extra <<EOF
+$record
+EOF
     [ -z "$extra" ] && [ "$id" = "$boot" ] && [ "$phase" = "$journal" ] || return 1
     case "$phase" in none|stable:NORMAL|stable:FAILOVER|pending:takeover) ;; *) return 1;; esac
     case "$color" in green|orange) ;; *) return 1;; esac
@@ -26,9 +38,7 @@ gf_led_observation() {
         case "$number" in ''|0[0-9]*|*[!0-9]*) return 1;; esac
         [ "${#number}" -le 9 ] || return 1
     done
-    bytes=$(wc -c < "$file") || return 1
-    expected=$(printf '%s %s %s %s\n' "$id" "$phase" "$stamp" "$color" | wc -c) || return 1
-    [ "$bytes" -eq "$expected" ] && [ "$(cat "$file")" = "$id $phase $stamp $color" ] || return 1
+    [ "$record" = "$id $phase $stamp $color" ] || return 1
     [ "$now" -ge "$stamp" ] && [ $((now-stamp)) -le 15 ] || return 1
     printf '%s\n' "$color"
 }
