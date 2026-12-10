@@ -1129,29 +1129,40 @@ gf_l3_dns_mode_active() {
     return 1
 }
 
-gf_l3_prepare_dns_stage() {
-    local dhcp_mode="${1:-full}" tmp_conf=""
+# Stage only validated native dnsmasq configuration in the controller-owned
+# runtime directory. Both initial takeover and DHCP promotion use this path.
+gf_dns_stage_file() {
+    local mode="$1" target="$2" tmp_conf
+    case "$target" in "$GF_RUN/dnsmasq.conf.staged"|"$GF_RUN/dnsmasq.conf.next") ;; *) return 1;; esac
+    [ ! -L "$target" ] && { [ ! -e "$target" ] || [ -f "$target" ]; } || return 1
     mkdir -p "$GF_RUN" || return 1
-    umask 077
-    tmp_conf=$(mktemp "$GF_RUN/dnsmasq.conf.staged.XXXXXX" 2>/dev/null) || return 1
-    if chmod 0600 "$tmp_conf" 2>/dev/null &&
-        gf_dns_config "$dhcp_mode" > "$tmp_conf" 2>/dev/null &&
-        gf_dnsmasq --test -C "$tmp_conf" >/dev/null 2>&1 &&
-        mv "$tmp_conf" "$GF_RUN/dnsmasq.conf.staged" 2>/dev/null; then
+    [ -d "$GF_RUN" ] && [ ! -L "$GF_RUN" ] || return 1
+    tmp_conf=$(mktemp "$target.XXXXXX") || return 1
+    if chmod 0600 "$tmp_conf" &&
+        gf_dns_config "$mode" > "$tmp_conf" &&
+        gf_dnsmasq --test -C "$tmp_conf" &&
+        mv "$tmp_conf" "$target"; then
         return 0
     fi
-    rm -f "$tmp_conf" "$GF_RUN/dnsmasq.conf.staged" 2>/dev/null || :
+    rm -f "$tmp_conf" "$target" || :
     return 1
 }
 
+gf_l3_prepare_dns_stage() {
+    gf_dns_stage_file "${1:-full}" "$GF_RUN/dnsmasq.conf.staged" >/dev/null 2>&1
+}
+
 gf_l3_start_dns_mode() {
-    local dhcp_mode="${1:-full}" t0="" t1="" dt_ms=0 staged_ok=0
+    local dhcp_mode="${1:-full}" t0="" t1="" dt_ms=0 staged_ok=0 f
     case "$dhcp_mode" in
         full|dns-only) ;;
         *) return 1;;
     esac
-    [ ! -e "$GF_RUN/dnsmasq.pid" ] && [ ! -e "$GF_RUN/dnsmasq.identity" ] || return 1
-    mkdir -p "$GF_RUN" || return 1
+    for f in "$GF_RUN/dnsmasq.pid" "$GF_RUN/dnsmasq.identity"; do
+        [ ! -e "$f" ] && [ ! -L "$f" ] || return 1
+    done
+    [ ! -L "$GF_RUN/dnsmasq.conf" ] && { [ ! -e "$GF_RUN/dnsmasq.conf" ] || [ -f "$GF_RUN/dnsmasq.conf" ]; } || return 1
+    mkdir -p "$GF_RUN" && [ ! -L "$GF_RUN" ] || return 1
     umask 077
     if command -v gf_mono_now_safe >/dev/null 2>&1; then t0=$(gf_mono_now_safe); fi
     gf_dns_config "$dhcp_mode" > "$GF_RUN/dnsmasq.conf" || return 1
@@ -1185,11 +1196,8 @@ gf_l3_promote_dhcp() {
     [ ! -L "$GF_RUN/dnsmasq.conf" ] || return 1
     mkdir -p "$GF_RUN" || return 1
     if command -v gf_mono_now_safe >/dev/null 2>&1; then t0=$(gf_mono_now_safe); fi
-    tmp_conf=$(mktemp "$GF_RUN/dnsmasq.conf.next.XXXXXX") || return 1
-    if ! gf_dns_config full > "$tmp_conf" || ! gf_dnsmasq --test -C "$tmp_conf"; then
-        rm -f "$tmp_conf"
-        return 1
-    fi
+    tmp_conf="$GF_RUN/dnsmasq.conf.next"
+    gf_dns_stage_file full "$tmp_conf" || return 1
     if ! gf_l3_stop_dns; then
         rm -f "$tmp_conf"
         return 1
