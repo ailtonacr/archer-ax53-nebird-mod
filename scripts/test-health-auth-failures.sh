@@ -1,7 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
-. "$root/mods/020-managed-switch-files/usr/lib/gateway-failover/health-auth.sh"
+. "$root/openwrt/gateway-failover/health-auth.sh"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 umask 077

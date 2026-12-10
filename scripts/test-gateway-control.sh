@@ -4,7 +4,7 @@ ROOT=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
 LIB="$ROOT/mods/020-managed-switch-files/usr/lib/gateway-failover"
 . "$LIB/control-profile.sh"
 . "$LIB/control-contract.sh"
-. "$LIB/health-auth.sh"
+. "$ROOT/openwrt/gateway-failover/health-auth.sh"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 gf_hmac_selftest

@@ -20,7 +20,7 @@ BOARD
 sh "$ROOT/openwrt/gateway-failover/install-files.sh" "$fixture/stage"
 peer="$fixture/stage/usr/lib/ax53-gateway-control"
 cmp "$peer/health-legacy-handler.sh" "$ROOT/openwrt/gateway-failover/health-legacy-handler.sh"
-. "$LIB/health-auth.sh"
+. "$ROOT/openwrt/gateway-failover/health-auth.sh"
 . "$LIB/control-profile.sh"
 . "$LIB/platform-l3.sh"
 umask 077

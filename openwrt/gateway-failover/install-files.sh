@@ -7,7 +7,7 @@ dest=$(CDPATH= cd -- "$1" && pwd)
 here=$(CDPATH= cd -- "$(dirname "$0")" && pwd)
 lib="$here/../../mods/020-managed-switch-files/usr/lib/gateway-failover"
 mkdir -p "$dest/usr/lib/ax53-gateway-control/www/cgi-bin" "$dest/etc/ax53-gateway-control" "$dest/etc/init.d"
-cp "$lib/control-profile.sh" "$lib/health-auth.sh" "$lib/platform-l3.sh" "$here/control-runtime.sh" "$here/health-legacy-handler.sh" "$here/health-monitor.sh" "$dest/usr/lib/ax53-gateway-control/"
+cp "$lib/control-profile.sh" "$here/health-auth.sh" "$lib/platform-l3.sh" "$here/control-runtime.sh" "$here/health-legacy-handler.sh" "$here/health-monitor.sh" "$dest/usr/lib/ax53-gateway-control/"
 cp "$here/health-profile.conf.example" "$dest/etc/ax53-gateway-control/"
 [ ! -L "$dest/etc/ax53-gateway-control/health-profile.conf" ] || {
     echo "refusing symlinked health profile" >&2
