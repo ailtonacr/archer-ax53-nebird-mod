@@ -721,43 +721,50 @@ gf_wan_lease_apply() {
 # context_mode:
 #   claim    — called during takeover/restore claim-gateway (before start-routing)
 #   runtime  — called during active stable:FAILOVER
-gf_wan_event_valid() {
+gf_wan_event_read() {
+    [ -f "$1" ] && [ ! -L "$1" ] || return 1
     local file="$1" name="${1##*/}" bytes
     [ "${#name}" -eq 11 ] && [ "${name#ev-}" != "$name" ] || return 1
     case "${name#ev-}" in *[!0-9]*|'') return 1;; esac
     bytes=$(wc -c < "$file") || return 1
     [ "$bytes" -gt 0 ] && [ "$bytes" -le 512 ] || return 1
-    LC_ALL=C awk -F= -v seq="${name#ev-}" -v wan="$GF_WAN" '
+    LC_ALL=C awk -F= -v bytes="$bytes" -v seq="${name#ev-}" -v wan="$GF_WAN" '
         NR==1 {keys[1]="seq";keys[2]="event";keys[3]="client_identity";
                keys[4]="interface";keys[5]="ip";keys[6]="subnet";
                keys[7]="router";keys[8]="dns";keys[9]="lease";keys[10]="timestamp"}
-        {if (NF!=2 || $1!=keys[NR]) bad=1; v[$1]=$2}
+        {if (NF!=2 || $1!=keys[NR]) bad=1; v[$1]=$2; lines[NR]=$0; size+=length($0)+1}
         END {
-            if(NR!=10 || bad || ("x" v["seq"])!=("x" seq) ||
+            if(NR!=10 || size!=bytes || bad || ("x" v["seq"])!=("x" seq) ||
                v["client_identity"]!~/^[1-9][0-9]* [1-9][0-9]*$/ ||
                v["interface"]!=wan ||
                v["event"]!~/^(bound|renew|deconfig|leasefail|nak)$/ ||
                v["timestamp"]!~/^[0-9]+$/ ||
                (v["lease"]!="" && v["lease"]!~/^[0-9]+$/)) exit 1
+            for(i=1;i<=10;i++) print lines[i]
         }' "$file"
 }
+# Compatibility predicate for existing callers/fixtures.
+gf_wan_event_valid() { gf_wan_event_read "$1" >/dev/null; }
+
 gf_wan_process_events() {
-    local context_mode="${1:-runtime}" qdir="$GF_RUN/dhcp-events" active_id evf
+    local context_mode="${1:-runtime}" qdir="$GF_RUN/dhcp-events" active_id evf record
     local ev="" cid="" iface="" eip="" esub="" egw="" edns="" elease="" ets="" k v pre="" rc=0 last_rc=0 deadline
+    case "$context_mode" in claim|runtime) ;; *) return 1;; esac
     [ "$GF_WAN_MODE" = dhcp ] || return 0
+    [ ! -L "$qdir" ] || return 1
     [ -d "$qdir" ] || return 0
     active_id=$(gf_l3_wan_dhcp_identity 2>/dev/null || echo "")
 
     for evf in "$qdir"/ev-*; do
         [ -f "$evf" ] && [ ! -L "$evf" ] || continue
-        if ! gf_wan_event_valid "$evf"; then
-            rm -f "$evf"
+        if ! record=$(gf_wan_event_read "$evf"); then
+            rm -f "$evf" || return 1
             last_rc=1
             continue
         fi
         # If DHCP client was stopped or we are no longer in claim/FAILOVER, discard stale events.
         if [ -z "$active_id" ]; then
-            rm -f "$evf"
+            rm -f "$evf" || return 1
             continue
         fi
         ev="" cid="" iface="" eip="" esub="" egw="" edns="" elease="" ets=""
@@ -773,7 +780,9 @@ gf_wan_process_events() {
                 lease) elease=$v;;
                 timestamp) ets=$v;;
             esac
-        done < "$evf"
+        done <<EOF
+$record
+EOF
 
         # Keep the event until the mutation/compensation finishes. If the
         # controller is killed before the reconcile marker is written, the
