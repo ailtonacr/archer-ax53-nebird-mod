@@ -201,79 +201,105 @@ rtl_verify_pre() {
     return 0
 }
 
-rtl_write() (
-    local node="$1" native_lock="$RUN/switch-set.lock" ownership_control t0="" t1="" dt_ms=0 rc=0
-    shift
-    case "$node" in vlan|port) ;; *) return 1;; esac
-    gf_lock_owned_by_ancestor "$RUN/ax53-network.lock" || return 1
-    if [ -n "${control:-}" ]; then
-        ownership_control=$control
-    else
-        ownership_control=$("$QUAL" control-vid) || return 1
-    fi
-    if [ -x "$LIB/rtl-ownership" ] && command -v gf_ownership_assert_transition >/dev/null 2>&1; then
-        gf_ownership_assert_transition "$ownership_control" || return 1
-    else
-        "$LIB/rtl-ownership" assert-transition "$ownership_control" || return 1
-    fi
-    [ -f "$native_lock" ] && [ ! -L "$native_lock" ] || return 1
-    [ -e "$DRIVER/$node" ] && [ -w "$DRIVER/$node" ] || return 1
-    if command -v gf_mono_now_safe >/dev/null 2>&1; then t0=$(gf_mono_now_safe); fi
-    exec 9<>"$native_lock"
-    flock -n -x 9 || return 1
-    printf '%s\n' "$*" > "$DRIVER/$node" || rc=$?
-    if command -v gf_telemetry_emit >/dev/null 2>&1; then
-        t1=$(gf_mono_now_safe)
-        dt_ms=$(gf_mono_diff_ms "$t0" "$t1")
-        gf_telemetry_emit asic write "rtl-write:$node" "$rc" "$dt_ms"
-    fi
-    return "$rc"
+# Native driver commands are limited to the exact qualified operation set.
+# The transition engine still owns ordering, intent, fence and readback.
+# This validator is not an authorization and must precede every write.
+rtl_command_valid() (
+    local ctrl="$1" node="$2" cmd="$3" original
+    original="$cmd"
+    set -f
+    set -- $cmd
+    [ "$*" = "$original" ] || return 1
+    case "$node" in
+        vlan)
+            [ "$#" -eq 4 ] && [ "$1" = set ] || return 1
+            case "$2:$3:$4" in
+                1:0:0|1:196639:196639|2:65564:28|2:65566:28|4094:1:1|4094:3:1|4094:65537:1) return 0;;
+            esac
+            [ "$2" = "$ctrl" ] &&
+                { [ "$3:$4" = 65538:0 ] || [ "$3:$4" = 0:0 ]; }
+            ;;
+        port)
+            case "$1" in
+                ptype)
+                    [ "$#" -eq 4 ] && [ "$2" = set ] || return 1
+                    case "$3:$4" in 1:0|1:1|16:1) return 0;; *) return 1;; esac;;
+                pvid)
+                    [ "$#" -eq 5 ] && [ "$2" = set ] && [ "$5" = 0 ] || return 1
+                    case "$3:$4" in 0:4094|1:2|2:2|3:2|4:2) return 0;; esac
+                    [ "$3" = 1 ] && [ "$4" = "$ctrl" ];;
+                *) return 1;;
+            esac;;
+        *) return 1;;
+    esac
 )
 
-rtl_write_batch() (
-    local native_lock="$RUN/switch-set.lock" ownership_control node cmd t0="" t1="" dt_ms=0 rc=0
-    [ "$#" -ge 2 ] && [ $(( $# % 2 )) -eq 0 ] || return 1
+# Single native flock writer for a one-command write or a qualified batch.
+# No regrouping of transitions: the caller's readback boundaries are intact.
+# Refuse the whole batch before the first write if any command is invalid.
+rtl_write_commands() (
+    local kind="$1" native_lock="$RUN/switch-set.lock" ownership_control
+    local node cmd t0="" t1="" dt_ms=0 rc=0 step
+    shift
+    [ "$#" -ge 2 ] && [ $(( $# % 2 )) -eq 0 ] && [ "$#" -le 4 ] || return 1
+    case "$kind" in
+        single) [ "$#" -eq 2 ] || return 1; step="rtl-write:$1";;
+        batch) step=rtl-write-batch;;
+        *) return 1;;
+    esac
     gf_lock_owned_by_ancestor "$RUN/ax53-network.lock" || return 1
     if [ -n "${control:-}" ]; then
         ownership_control=$control
     else
         ownership_control=$("$QUAL" control-vid) || return 1
     fi
+    gf_layout primary "$ownership_control" >/dev/null || return 1
     if [ -x "$LIB/rtl-ownership" ] && command -v gf_ownership_assert_transition >/dev/null 2>&1; then
         gf_ownership_assert_transition "$ownership_control" || return 1
     else
         "$LIB/rtl-ownership" assert-transition "$ownership_control" || return 1
     fi
     [ -f "$native_lock" ] && [ ! -L "$native_lock" ] || return 1
-    # Validate all (node, cmd) pairs and proc targets before taking native lock.
-    local _chk_is_node=1 _chk_arg=""
-    for _chk_arg in "$@"; do
-        if [ "$_chk_is_node" = 1 ]; then
-            case "$_chk_arg" in vlan|port) ;; *) return 1;; esac
-            [ -e "$DRIVER/$_chk_arg" ] && [ -w "$DRIVER/$_chk_arg" ] || return 1
-            _chk_is_node=0
-        else
-            [ -n "$_chk_arg" ] || return 1
-            _chk_is_node=1
-        fi
-    done
+    # Subshell preserves caller's positional parameters while checking.
+    (
+        while [ "$#" -gt 0 ]; do
+            rtl_command_valid "$ownership_control" "$1" "$2" || return 1
+            [ -e "$DRIVER/$1" ] && [ -w "$DRIVER/$1" ] || return 1
+            shift 2
+        done
+    ) || return 1
+    # The sole existing multi-write fence batch is W1 then W2. No other
+    # grouping is admitted merely because two independent setters are valid.
+    if [ "$#" -eq 4 ]; then
+        [ "$1:$2:$3:$4" = "vlan:set 4094 1 1:vlan:set 2 65564 28" ] || return 1
+    fi
     if command -v gf_mono_now_safe >/dev/null 2>&1; then t0=$(gf_mono_now_safe); fi
     exec 9<>"$native_lock"
     flock -n -x 9 || return 1
+    [ -f "$native_lock" ] && [ ! -L "$native_lock" ] || return 1
     while [ "$#" -ge 2 ]; do
         node=$1 cmd=$2
         shift 2
-        case "$node" in vlan|port) ;; *) rc=1; break;; esac
         [ -e "$DRIVER/$node" ] && [ -w "$DRIVER/$node" ] || { rc=1; break; }
         printf '%s\n' "$cmd" > "$DRIVER/$node" || { rc=1; break; }
     done
     if command -v gf_telemetry_emit >/dev/null 2>&1; then
         t1=$(gf_mono_now_safe)
         dt_ms=$(gf_mono_diff_ms "$t0" "$t1")
-        gf_telemetry_emit asic write "rtl-write-batch" "$rc" "$dt_ms"
+        gf_telemetry_emit asic write "$step" "$rc" "$dt_ms"
     fi
     return "$rc"
 )
+
+rtl_write() {
+    local node="$1"
+    shift
+    rtl_write_commands single "$node" "$*"
+}
+
+rtl_write_batch() {
+    rtl_write_commands batch "$@"
+}
 
 rtl_verify() {
     GF_TXN_ASIC_STATE=""
