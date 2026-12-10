@@ -751,23 +751,8 @@ gf_wan_lease_apply() {
         gf_policy_precedence "$rules" || { gf_wan_deconfig_apply >/dev/null 2>&1 || :; return 1; }
         gf_rule_remove_owned "$((GF_RULE+1))" "" || { gf_wan_deconfig_apply >/dev/null 2>&1 || :; return 1; }
         gf_table_clear_owned || { gf_wan_deconfig_apply >/dev/null 2>&1 || :; return 1; }
-        if ! {
-            gf_ip -4 route add "$GF_NET" dev "$GF_LAN" scope link table "$GF_TABLE" &&
-            gf_ip -4 route add "$new_net" dev "$GF_WAN" scope link table "$GF_TABLE" &&
-            gf_ip -4 route add default via "$new_gw" dev "$GF_WAN" table "$GF_TABLE" &&
-            { [ -n "$(gf_rule_at "$rules" "$GF_RULE")" ] || gf_ip -4 rule add priority "$GF_RULE" from "$GF_NET" lookup "$GF_TABLE"; } &&
-            gf_ip -4 rule add priority "$((GF_RULE+1))" from "$new_ip/32" lookup "$GF_TABLE"
-        }; then
-            gf_wan_deconfig_apply >/dev/null 2>&1 || :
-            return 1
-        fi
-    fi
-
-    if [ "$want_routing" = 1 ]; then
-        # Verify the candidate against the kernel without reading a previous
-        # applied record while reconciliation is in progress.
         GF_WAN_IP=$new_ip GF_WAN_PREFIX=$new_prefix GF_WAN_NET=$new_net GF_UPSTREAM=$new_gw
-        if ! gf_routing_verify current; then
+        if ! gf_routing_install_current; then
             gf_wan_deconfig_apply >/dev/null 2>&1 || :
             return 1
         fi
@@ -1328,20 +1313,40 @@ gf_l3_claim() {
     fi
 }
 
+# Shared native route/rule installer for takeover and lease reconciliation.
+# The caller has already established exclusive ownership and isolation.
+# Only accept an empty owned table and either an absent or exact LAN rule.
+# No global flush, route replacement, or alteration of foreign priorities.
+gf_routing_install_current() {
+    local rules routes lan_rule wan_rule network
+    network=$(gf_wan_lease_validate "$GF_WAN_IP" "$GF_WAN_PREFIX" "$GF_UPSTREAM") || return 1
+    [ "$network" = "$GF_WAN_NET" ] || return 1
+    gf_wan_addr_exact "$GF_WAN_IP/$GF_WAN_PREFIX" || return 1
+    rules=$(gf_rules_read) || return 1
+    routes=$(gf_table_read) || return 1
+    [ -z "$routes" ] && gf_policy_precedence "$rules" || return 1
+    lan_rule=$(gf_rule_at "$rules" "$GF_RULE") || return 1
+    wan_rule=$(gf_rule_at "$rules" "$((GF_RULE+1))") || return 1
+    [ -z "$wan_rule" ] || return 1
+    if [ -n "$lan_rule" ]; then
+        gf_rule_matches "$lan_rule" "$GF_RULE" "$GF_NET" || return 1
+    fi
+    gf_ip -4 route add "$GF_NET" dev "$GF_LAN" scope link table "$GF_TABLE" &&
+        gf_ip -4 route add "$GF_WAN_NET" dev "$GF_WAN" scope link table "$GF_TABLE" &&
+        gf_ip -4 route add default via "$GF_UPSTREAM" dev "$GF_WAN" table "$GF_TABLE" &&
+        { [ -n "$lan_rule" ] || gf_ip -4 rule add priority "$GF_RULE" from "$GF_NET" lookup "$GF_TABLE"; } &&
+        gf_ip -4 rule add priority "$((GF_RULE+1))" from "$GF_WAN_IP/32" lookup "$GF_TABLE" &&
+        gf_routing_verify current
+}
+
 gf_l3_start_routing() {
-    local rules
     if [ "$GF_WAN_MODE" = dhcp ]; then
         gf_wan_process_events claim >/dev/null 2>&1 || :
     fi
     gf_l3_wan_active_load || return 1
-    rules=$(gf_rules_read) || return 1
-    gf_routing_off && gf_policy_precedence "$rules" || return 1
-    gf_ip route add "$GF_NET" dev "$GF_LAN" scope link table "$GF_TABLE" &&
-    gf_ip route add "$GF_WAN_NET" dev "$GF_WAN" scope link table "$GF_TABLE" &&
-    gf_ip route add default via "$GF_UPSTREAM" dev "$GF_WAN" table "$GF_TABLE" &&
-    gf_ip rule add priority "$GF_RULE" from "$GF_NET" lookup "$GF_TABLE" &&
-    gf_ip rule add priority "$((GF_RULE+1))" from "$GF_WAN_IP/32" lookup "$GF_TABLE" &&
-    gf_forwarding_set 1
+    gf_routing_off && [ "$(gf_forwarding_get)" = 0 ] || return 1
+    gf_routing_install_current && gf_forwarding_set 1 &&
+        [ "$(gf_forwarding_get)" = 1 ]
 }
 
 gf_l3_dns_pid() {
