@@ -161,7 +161,7 @@ def prepare(args):
     if pending:
         raise ValueError("build gate closed: " + ", ".join(i for i, _ in pending))
     commit = command("git", "-C", repo, "rev-parse", "HEAD")
-    if commit != args.commit or command("git", "-C", repo, "branch", "--show-current") != context.manifest.branch_for_build(args.build_number):
+    if commit != args.commit or command("git", "-C", repo, "branch", "--show-current") != context.manifest.BRANCH:
         raise ValueError("source commit/branch changed")
     if command("git", "-C", repo, "status", "--porcelain", "--untracked-files=all"):
         raise ValueError("source checkout is not clean")

@@ -17,13 +17,6 @@ HEX40 = re.compile(r"[0-9a-f]{40}")
 HEX64 = re.compile(r"[0-9a-f]{64}")
 IMAGE = re.compile(r"sha256:[0-9a-f]{64}")
 BRANCH = "feat/managed-switch-router-on-a-stick"
-NATIVE_BRANCH = "feat/build19-native-first"
-
-
-def branch_for_build(number):
-    if type(number) is not int or number < 1:
-        raise ValueError("invalid build number")
-    return NATIVE_BRANCH if number >= 19 else BRANCH
 
 
 def digest(path):
@@ -57,8 +50,7 @@ def record(repo, commit, archive, stock, image_id, build_number):
         raise ValueError("invalid build number")
     if git(repo, "rev-parse", "HEAD") != commit:
         raise ValueError("source HEAD differs from requested commit")
-    branch = branch_for_build(build_number)
-    if git(repo, "branch", "--show-current") != branch:
+    if git(repo, "branch", "--show-current") != BRANCH:
         raise ValueError("unexpected source branch")
     if git(repo, "status", "--porcelain", "--untracked-files=all"):
         raise ValueError("source checkout must be clean")
@@ -67,7 +59,7 @@ def record(repo, commit, archive, stock, image_id, build_number):
         raise ValueError("source archive differs from the committed tree")
     return {
         "schema_version": 1,
-        "branch": branch,
+        "branch": BRANCH,
         "commit": commit,
         "tree": git(repo, "rev-parse", "HEAD^{tree}"),
         "build_number": build_number,
@@ -84,7 +76,7 @@ def verify(manifest, archive, stock, image_id, build_number):
         raise ValueError("invalid manifest fields")
     if type(manifest["schema_version"]) is not int or manifest["schema_version"] != 1:
         raise ValueError("unsupported manifest schema")
-    if manifest["branch"] != branch_for_build(build_number):
+    if manifest["branch"] != BRANCH:
         raise ValueError("unexpected branch")
     for key in ("commit", "tree"):
         if not isinstance(manifest[key], str) or not HEX40.fullmatch(manifest[key]):

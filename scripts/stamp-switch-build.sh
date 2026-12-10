@@ -33,15 +33,13 @@ case "${1:-}" in
     [ -f "$4" ] && [ ! -L "$4" ] || { echo "Error: verified metadata file required" >&2; exit 1; }
     # The build-context verifier writes only these seven non-secret fields.
     # Parse as data, never as shell syntax; reject missing/duplicate fields.
-    expected_branch=feat/managed-switch-router-on-a-stick
-    if [ "$build_no" -ge 19 ]; then expected_branch=feat/build19-native-first; fi
-    identity="$(LC_ALL=C awk -v branch="$expected_branch" -F= '
+    identity="$(LC_ALL=C awk -F= '
       {lines[NR]=$0}
       NF!=2 || seen[$1]++ {bad=1; next}
       $1=="git_commit" || $1=="git_tree" {
         if(length($2)!=40 || $2!~/^[0-9a-f]+$/)bad=1; next
       }
-      $1=="git_branch" {if($2!=branch)bad=1; next}
+      $1=="git_branch" {if($2!="feat/managed-switch-router-on-a-stick")bad=1; next}
       $1=="source_archive_sha256" || $1=="stock_sha256" || $1=="timeout_receipt_sha256" {
         if(length($2)!=64 || $2!~/^[0-9a-f]+$/)bad=1; next
       }
