@@ -157,6 +157,7 @@ assert_ip 192.168.0.92
 # process identity and kernel I/O are adapted; the publisher's validation,
 # sequencing, serialization and event format are unmodified.
 stage="$tmp/stage"
+export GF_WAN_FIXTURE_LIB="$root/mods/020-managed-switch-files/usr/lib/gateway-failover"
 mkdir -p "$stage" "$tmp/data/gateway-failover" "$tmp/runroot"
 cp "$root/mods/020-managed-switch-files/usr/lib/gateway-failover/wan-dhcp.script" "$stage/"
 : > "$tmp/data/gateway-failover/platform.conf"
@@ -169,6 +170,7 @@ cat > "$stage/control-profile.sh" <<'EOF'
 gf_control_load() { GF_CONTROL_IP=192.168.250.1; }
 EOF
 cat > "$stage/platform-l3.sh" <<'EOF'
+. "$GF_WAN_FIXTURE_LIB/platform-l3.sh"
 gf_l3_load() { GF_WAN_MODE=dhcp GF_WAN=eth1.4094; }
 gf_l3_wan_dhcp_identity() { printf '111 222\n'; }
 EOF
@@ -368,6 +370,7 @@ gf_proc_parent() { printf '111\n'; }
 gf_identity() { [ "$1" = 111 ] && printf '111 222\n'; }
 EOF
     cat > "$stage/platform-l3.sh" <<'EOF'
+. "$GF_WAN_FIXTURE_LIB/platform-l3.sh"
 gf_l3_load() { GF_WAN_MODE=dhcp GF_WAN=eth1.4094; }
 gf_l3_wan_dhcp_identity() {
     cat "$GF_RUN_ROOT/active" || return 1

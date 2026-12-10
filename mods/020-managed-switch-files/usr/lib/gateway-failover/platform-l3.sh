@@ -531,18 +531,32 @@ gf_l3_wan_dhcp_stop() {
         gf_wan_queue_reset
 }
 
-# Keep the publisher lock inode for the entire boot. An already-running
-# callback may still hold/open it after its DHCP parent has exited.
-gf_wan_queue_reset() (
-    local qdir="$GF_RUN/dhcp-events" lock
-    [ ! -L "$qdir" ] || return 1
-    [ -d "$qdir" ] || return 0
-    lock="$qdir/.seq.lock"
+# Single native flock contract for the publisher and queue reset.
+# Callers own FD 8 until publication/reset completes. Never unlink the
+# lock inode while a previous-generation callback might still hold it.
+gf_wan_queue_lock() {
+    local qdir="$1" lock="$1/.seq.lock"
+    [ -d "$qdir" ] && [ ! -L "$qdir" ] || return 1
     [ ! -L "$lock" ] && { [ ! -e "$lock" ] || [ -f "$lock" ]; } || return 1
     : >> "$lock" || return 1
-    exec 8<>"$lock"
-    flock -x 8 || return 1
-    rm -f "$qdir"/ev-* "$qdir"/.ev.tmp.* "$qdir"/.seq.tmp.* "$qdir/.seq"
+    exec 8<>"$lock" || return 1
+    if ! flock -x 8; then
+        exec 8>&-
+        return 1
+    fi
+    if [ ! -f "$lock" ] || [ -L "$lock" ]; then
+        exec 8>&-
+        return 1
+    fi
+    return 0
+}
+
+gf_wan_queue_reset() (
+    local qdir="$GF_RUN/dhcp-events"
+    [ ! -L "$qdir" ] || return 1
+    [ -d "$qdir" ] || return 0
+    gf_wan_queue_lock "$qdir" || return 1
+    rm -f "$qdir"/ev-* "$qdir"/.ev.tmp.* "$qdir"/.seq.tmp.* "$qdir"/.seq
 )
 
 gf_l3_wan_dhcp_start() {

@@ -41,13 +41,10 @@ active_id=$(gf_l3_wan_dhcp_identity 2>/dev/null || echo "")
 caller_id=$(gf_identity "$client_pid" 2>/dev/null || echo "")
 [ -n "$caller_id" ] && [ "$caller_id" = "$active_id" ] || exit 0
 
-mkdir -p "$QDIR" || exit 1
+[ ! -L "$QDIR" ] && mkdir -p "$QDIR" || exit 1
 
 seq_file="$QDIR/.seq"
-seq_lock="$QDIR/.seq.lock"
 [ ! -L "$seq_file" ] && { [ ! -e "$seq_file" ] || [ -f "$seq_file" ]; } || exit 1
-[ ! -L "$seq_lock" ] && { [ ! -e "$seq_lock" ] || [ -f "$seq_lock" ]; } || exit 1
-: >> "$seq_lock"
 
 sanitize_token() {
     printf '%s' "${1:-}" | tr -cd '0-9A-Za-z._/: -' | awk '{$1=$1; print substr($0,1,64)}'
@@ -64,13 +61,12 @@ gw_clean=$(sanitize_token "$gw")
 dns_clean=$(sanitize_token "${dns:-}")
 lease_clean="${lease:-}"
 case "$lease_clean" in *[!0-9]*) lease_clean="";; esac
-up_now=$(awk 'NR==1&&$1~/^[0-9]+([.][0-9]+)?$/{sub(/[.].*/,"",$1);print $1;exit}' "${GF_CLOCK_FILE:-/proc/uptime}" 2>/dev/null) || exit 1
+up_now=$(gf_wan_now) || exit 1
 [ -n "$up_now" ] || exit 1
 
 # Serialize assignment AND publication: otherwise a later callback can
 # publish/consume seq N+1 before a delayed callback publishes seq N.
-exec 8<>"$seq_lock"
-flock -x 8 || exit 1
+gf_wan_queue_lock "$QDIR" || exit 1
 # The client may have been terminated while this callback waited on the
 # queue lock. Revalidate before assigning a sequence or publishing anything.
 [ "$(gf_l3_wan_dhcp_identity 2>/dev/null || :)" = "$active_id" ] || exit 0
