@@ -36,7 +36,9 @@ gf_offload_inventory() (
     before=$(cat "$modules") || return 1
     first=$(gf_offload_inventory_snapshot "$before" "$root") || return 1
     after=$(cat "$modules") || return 1
-    [ "$before" = "$after" ] || return 1
+    # Unrelated Wi-Fi/kernel module reference counts can vary. Admission
+    # compares the relevant acceleration inventory, not unrelated modules.
+    # Stop planning below still requires the full unchanged snapshot.
     second=$(gf_offload_inventory_snapshot "$after" "$root") || return 1
     [ "$first" = "$second" ] || return 1
     if [ -n "$first" ]; then printf '%s\n' "$first"; fi
