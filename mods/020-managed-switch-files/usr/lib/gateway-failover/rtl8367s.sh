@@ -9,29 +9,35 @@ rtl_pre_verify() {
         rtl_verify "$1" "$2"
     fi
 }
-_rtl_emit_batch() (
+# Parse canonical VLAN commands without shell expansion or losing callback
+# state in a subshell. This preserves the sourceable adapter contract.
+rtl_emit_vlan_command() {
+    local cmd="$1" verb vid members untag extra field
+    read -r verb vid members untag extra <<EOF
+$cmd
+EOF
+    [ "$verb" = set ] && [ -z "$extra" ] &&
+        [ "$cmd" = "set $vid $members $untag" ] || return 1
+    for field in "$vid" "$members" "$untag"; do
+        case "$field" in ''|*[!0-9]*) return 1;; esac
+    done
+    rtl_write vlan set "$vid" "$members" "$untag"
+}
+
+_rtl_emit_batch() {
+    [ "$#" -eq 4 ] && [ "$1" = vlan ] && [ "$3" = vlan ] || return 1
     if command -v rtl_write_batch >/dev/null 2>&1; then
         rtl_write_batch "$@"
         return $?
     fi
-    [ "$#" -ge 2 ] && [ $(( $# % 2 )) -eq 0 ] || return 1
-    set -f
-    while [ "$#" -ge 2 ]; do
-        # Word-split matches rtl_write "$node" arg... convention cleanly.
-        # shellcheck disable=SC2086
-        rtl_write "$1" $2 || return 1
-        shift 2
-    done
-)
-# These helpers only generate typed operations from a validated target.
-# Every transition below retains the existing intermediate readback.
-rtl_layout_vlan() (
+    rtl_emit_vlan_command "$2" && rtl_emit_vlan_command "$4"
+}
+
+rtl_layout_vlan() {
     local cmd
     cmd=$(gf_layout_vlan_command "$1" "$2" "$3") || return 1
-    set -f
-    set -- $cmd
-    rtl_write vlan "$@"
-)
+    rtl_emit_vlan_command "$cmd"
+}
 
 rtl_layout_trunk() {
     local pvid
