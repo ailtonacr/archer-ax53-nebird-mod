@@ -685,6 +685,8 @@ ecm_owner_eligibility() (
     local run="${GF_RUN_ROOT:-/var/run}" boot token pending current
     gf_lock_owned_by_ancestor "$run/ax53-network.lock" || return 1
     gf_journal_is "$DATA/journal" stable:FAILOVER || return 1
+    [ -f "$DATA/config" ] && [ ! -L "$DATA/config" ] || return 1
+    [ "$(sed -n 's/^mode=//p' "$DATA/config")" = auto ] || return 1
     [ "$(gf_offload_boot_read "$DATA/offload-boot.conf")" = software-only ] &&
         [ "$(gf_native_l3_boot_read "$DATA/native-l3-boot.conf")" = l2-only ] || return 1
     for pending in "$DATA/control.pending" "$DATA/vid1.pending" \

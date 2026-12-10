@@ -1388,7 +1388,7 @@ case "${1:-}" in
         ;;
     ecm-runtime-plan)
         [ "$#" -eq 1 ] || die "unexpected arguments"
-        acquire; read_conf
+        acquire
         bounded_adapter 25 ecm-runtime-plan
         ;;
     offload-boot-policy)
