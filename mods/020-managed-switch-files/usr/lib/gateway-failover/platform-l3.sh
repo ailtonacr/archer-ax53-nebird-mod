@@ -902,31 +902,78 @@ gf_chain_create() {
     gf_ipt -t "$1" -N "$2"
 }
 
-gf_l3_prepare_firewall() {
-    local input_pos=1 forward_pos=1 rules
-    [ "$(gf_forwarding_get)" = 0 ] || return 1
-    if [ -n "${GF_CONTROL_IF:-}" ]; then
-        gf_control_firewall_verify || return 1
-        input_pos=2; forward_pos=3
+# Canonical controller-owned firewall operations. No kernel writes here.
+# Inputs come from the validated platform/control profile.
+gf_firewall_operations() {
+    local input_pos=1 forward_pos=1
+    if [ -n "${GF_CONTROL_IF:-}" ]; then input_pos=2; forward_pos=3; fi
+    printf '%s\n' \
+        'filter -N AX53GF_IN' \
+        'filter -N AX53GF_FWD' \
+        'nat -N AX53GF_NAT' \
+        "filter -A AX53GF_IN -i $GF_WAN -m state --state ESTABLISHED,RELATED -j ACCEPT" \
+        "filter -A AX53GF_IN -i $GF_WAN -j DROP" \
+        "filter -A AX53GF_IN -i $GF_LAN -d $GF_GW -p udp --dport 53 -j ACCEPT" \
+        "filter -A AX53GF_IN -i $GF_LAN -d $GF_GW -p tcp --dport 53 -j ACCEPT"
+    if [ -n "$GF_LEGACY_DNS" ]; then
+        printf '%s\n' \
+            "filter -A AX53GF_IN -i $GF_LAN -d $GF_LEGACY_DNS -p udp --dport 53 -j ACCEPT" \
+            "filter -A AX53GF_IN -i $GF_LAN -d $GF_LEGACY_DNS -p tcp --dport 53 -j ACCEPT"
     fi
+    printf '%s\n' \
+        "filter -A AX53GF_IN -i $GF_LAN -p udp --dport 67 -j ACCEPT" \
+        'filter -A AX53GF_IN -j RETURN' \
+        "filter -A AX53GF_FWD -i $GF_LAN -o $GF_WAN -s $GF_NET -j ACCEPT" \
+        "filter -A AX53GF_FWD -i $GF_WAN -o $GF_LAN -d $GF_NET -m state --state ESTABLISHED,RELATED -j ACCEPT" \
+        'filter -A AX53GF_FWD -j DROP' \
+        "nat -A AX53GF_NAT -s $GF_NET -o $GF_WAN -j MASQUERADE" \
+        "filter -I INPUT $input_pos -j AX53GF_IN" \
+        "filter -I FORWARD $forward_pos -j AX53GF_FWD" \
+        'nat -I POSTROUTING 1 -j AX53GF_NAT'
+}
+
+# Native iptables-restore --noflush candidate, one COMMIT per table.
+# Rendering does not grant permission to apply; kernel semantics still
+# require isolated qualification. Never emit global chain policies/flushes.
+gf_firewall_restore_plan() {
+    local table="$1" ops
+    case "$table" in filter|nat) ;; *) return 1;; esac
+    ops=$(gf_firewall_operations) || return 1
+    printf '%s\n' "$ops" | awk -v table="$table" '
+        BEGIN {print "*" table}
+        $1==table {
+            sub(/^[^ ]+ /,"")
+            if ($1=="-N") print ":" $2 " - [0:0]"
+            else print
+        }
+        END {print "COMMIT"}'
+}
+
+gf_l3_prepare_firewall() {
+    local rules ops line table
+    [ "$(gf_forwarding_get)" = 0 ] || return 1
+    if [ -n "${GF_CONTROL_IF:-}" ]; then gf_control_firewall_verify || return 1; fi
     rules=$(gf_rules_read) && gf_policy_precedence "$rules" || return 1
-    gf_chain_create filter AX53GF_IN &&
-    gf_chain_create filter AX53GF_FWD &&
-    gf_chain_create nat AX53GF_NAT &&
-    gf_ipt -A AX53GF_IN -i "$GF_WAN" -m state --state ESTABLISHED,RELATED -j ACCEPT &&
-    gf_ipt -A AX53GF_IN -i "$GF_WAN" -j DROP &&
-    gf_ipt -A AX53GF_IN -i "$GF_LAN" -d "$GF_GW" -p udp --dport 53 -j ACCEPT &&
-    gf_ipt -A AX53GF_IN -i "$GF_LAN" -d "$GF_GW" -p tcp --dport 53 -j ACCEPT &&
-    gf_legacy_firewall &&
-    gf_ipt -A AX53GF_IN -i "$GF_LAN" -p udp --dport 67 -j ACCEPT &&
-    gf_ipt -A AX53GF_IN -j RETURN &&
-    gf_ipt -A AX53GF_FWD -i "$GF_LAN" -o "$GF_WAN" -s "$GF_NET" -j ACCEPT &&
-    gf_ipt -A AX53GF_FWD -i "$GF_WAN" -o "$GF_LAN" -d "$GF_NET" -m state --state ESTABLISHED,RELATED -j ACCEPT &&
-    gf_ipt -A AX53GF_FWD -j DROP &&
-    gf_ipt -t nat -A AX53GF_NAT -s "$GF_NET" -o "$GF_WAN" -j MASQUERADE &&
-    gf_ipt -I INPUT "$input_pos" -j AX53GF_IN &&
-    gf_ipt -I FORWARD "$forward_pos" -j AX53GF_FWD &&
-    gf_ipt -t nat -I POSTROUTING 1 -j AX53GF_NAT
+    ops=$(gf_firewall_operations) || return 1
+    # Keep imperative backend until the native restore backend is qualified.
+    # Disable glob expansion and split only the generated, validated tokens.
+    (
+        set -f
+        while IFS= read -r line; do
+            set -- $line
+            table="$1"; shift
+            case "$table" in filter|nat) ;; *) return 1;; esac
+            if [ "$1" = -N ]; then
+                gf_chain_create "$table" "$2" || return 1
+            elif [ "$table" = filter ]; then
+                gf_ipt "$@" || return 1
+            else
+                gf_ipt -t "$table" "$@" || return 1
+            fi
+        done <<EOF
+$ops
+EOF
+    )
 }
 
 gf_legacy_off() {
@@ -966,11 +1013,7 @@ gf_legacy_announce() {
     [ -z "$GF_LEGACY_DNS" ] && return 0
     gf_arp_announce_ip "$GF_LEGACY_DNS"
 }
-gf_legacy_firewall() {
-    [ -z "$GF_LEGACY_DNS" ] && return 0
-    gf_ipt -A AX53GF_IN -i "$GF_LAN" -d "$GF_LEGACY_DNS" -p udp --dport 53 -j ACCEPT &&
-        gf_ipt -A AX53GF_IN -i "$GF_LAN" -d "$GF_LEGACY_DNS" -p tcp --dport 53 -j ACCEPT
-}
+
 
 gf_l3_claim() {
     local n=0 t0="" t1="" dt_ms=0 start_sec="" now_sec="" elapsed_s=0 poll_t0=""
