@@ -23,6 +23,7 @@ REQUIRED_NATIVE = {
     "usr/sbin/conntrack", "sbin/netifd", "bin/busybox", "usr/bin/flock",
     "lib/modules/4.4.60/ecm.ko",
     "lib/modules/4.4.60/qca-ssdk.ko",
+    "usr/bin/ledcli", "usr/bin/switch_led", "etc/init.d/switch_led",
 }
 REQUIRED_RUNTIME = {
     "etc/init.d/ax53-control-recovery",

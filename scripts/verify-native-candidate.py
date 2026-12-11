@@ -26,6 +26,7 @@ NATIVE = (
     "usr/sbin/xtables-multi", "usr/sbin/dnsmasq", "usr/sbin/ip",
     "usr/sbin/conntrack", "sbin/netifd", "bin/busybox", "usr/bin/flock",
     "lib/modules/4.4.60/ecm.ko", "lib/modules/4.4.60/qca-ssdk.ko",
+    "usr/bin/ledcli", "usr/bin/switch_led",
 )
 NATIVE_LINKS = {
     "sbin/udhcpc": "../bin/busybox",
@@ -217,6 +218,21 @@ def verify_spa(fw, source):
     return {module: sha(regular(fw, module)), bundle: sha(regular(fw, bundle))}
 
 
+def verify_native_led_service(fw, stock):
+    """Only the private PATH wrapper may differ from the stock daemon."""
+    rel = "etc/init.d/switch_led"
+    original = regular(stock, rel).read_bytes()
+    old = b"\tservice_start /usr/bin/switch_led"
+    new = (b"\t(export PATH=/usr/lib/gateway-failover/led-shim:$PATH; "
+           b"service_start /usr/bin/switch_led) # AX53_WAN_LED_BRIDGE")
+    require(original.count(old) == 1, "unexpected stock LED service")
+    observed = regular(fw, rel)
+    require(observed.read_bytes() == original.replace(old, new),
+            "stock LED service differs beyond private PATH integration")
+    require(observed.stat().st_mode & 0o111, "LED service is not executable")
+    return sha(observed)
+
+
 def verify_native(fw, stock):
     verify_links(stock, NATIVE_LINKS)
     verify_links(fw, NATIVE_LINKS)
@@ -225,6 +241,7 @@ def verify_native(fw, stock):
         hashes[rel] = same(regular(fw, rel), regular(stock, rel), rel)
         if rel in STOCK_MODULES:
             require(hashes[rel] == STOCK_MODULES[rel], f"wrong qualified stock module: {rel}")
+    hashes["etc/init.d/switch_led"] = verify_native_led_service(fw, stock)
     # Preserve all regular stock kernel modules, not merely the selected ECM.
     reference = {p.relative_to(stock).as_posix() for p in (stock / "lib/modules").rglob("*.ko")
                  if p.is_file() and not p.is_symlink()}
