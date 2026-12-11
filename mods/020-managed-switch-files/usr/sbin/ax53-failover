@@ -893,13 +893,15 @@ controller_command() {
     esac
 }
 controller_identity() {
-    local file="$RUN/gateway-failover.controller" pid birth extra
-    [ "$(gf_owner_state "$file")" = live ] || return 1
-    read -r pid birth extra < "$file" || return 1
-    [ -z "$extra" ] || return 1
+    local file="$RUN/gateway-failover.controller" pid birth record
+    record=$(gf_owner_record_read "$file") || return 1
+    pid=${record%% *}; birth=${record#* }
+    # supervisor_matches independently checks starttime, PID1 parent and
+    # command line, before and after observation. Avoid repeating the
+    # generic owner-state lookup before the stronger admission check.
     supervisor_matches "$pid" "$birth" "$0" || return 1
-    [ "$(cat "$file")" = "$pid $birth" ] || return 1
-    printf '%s %s\n' "$pid" "$birth"
+    [ "$(gf_owner_record_read "$file")" = "$record" ] || return 1
+    printf '%s\n' "$record"
 }
 
 # A request is a private, atomically published directory. Validate its

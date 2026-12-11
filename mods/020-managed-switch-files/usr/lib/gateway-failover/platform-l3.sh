@@ -1504,7 +1504,11 @@ gf_legacy_announce() {
 # queue, client identity, receipt and exact address must agree before
 # the caller proceeds to the next ownership stage.
 gf_wan_claim_ready() {
-    [ "$(gf_wan_queue_state)" = empty ] &&
+    # During the acquisition poll there is no candidate to inspect until
+    # an applied receipt exists. Avoid repeated procfs/kernel reads.
+    [ -f "$GF_RUN/wan.applied" ] && [ ! -L "$GF_RUN/wan.applied" ] &&
+        [ ! -e "$GF_RUN/wan.reconcile" ] && [ ! -L "$GF_RUN/wan.reconcile" ] &&
+        [ "$(gf_wan_queue_state)" = empty ] &&
         gf_l3_wan_dhcp_identity >/dev/null &&
         gf_wan_applied_load &&
         gf_wan_addr_exact "$GF_WAN_IP/$GF_WAN_PREFIX" &&
@@ -2140,10 +2144,27 @@ gf_wan_routing_degraded_verify() {
         gf_routing_table_inventory "$routes" lan >/dev/null
 }
 
+# A lost lease and a stopped DHCP client have separate postconditions.
+# Include every receipt and reject dangling links, not just live files.
+gf_wan_lease_records_absent() {
+    local name
+    for name in wan.applied wan.received wan.lease wan.reconcile; do
+        [ ! -e "$GF_RUN/$name" ] && [ ! -L "$GF_RUN/$name" ] || return 1
+    done
+}
+
+gf_wan_client_records_absent() {
+    local name
+    for name in udhcpc.pid udhcpc.identity; do
+        [ ! -e "$GF_RUN/$name" ] && [ ! -L "$GF_RUN/$name" ] || return 1
+    done
+    [ "$(gf_wan_queue_state)" = empty ]
+}
+
 gf_l3_verify_lease_lost() {
     local dns_mode="${1:-full}"
     [ "$GF_WAN_MODE" = dhcp ] || return 1
-    [ ! -e "$GF_RUN/wan.applied" ] && [ ! -e "$GF_RUN/wan.lease" ] && [ ! -e "$GF_RUN/wan.reconcile" ] || return 1
+    gf_wan_lease_records_absent || return 1
     gf_wan_routing_degraded_verify || return 1
     gf_has_addr "$GF_LAN" "$GF_GW/24" && gf_legacy_verify &&
     [ "$(gf_forwarding_get)" = 1 ] &&
@@ -2156,8 +2177,8 @@ gf_l3_addresses_services_off() {
     gf_no_addr "$GF_LAN" "$GF_GW/24" &&
     {
         if [ "$GF_WAN_MODE" = dhcp ]; then
-            [ ! -e "$GF_RUN/wan.applied" ] && [ ! -e "$GF_RUN/wan.lease" ] &&
-                [ ! -e "$GF_RUN/wan.reconcile" ] && [ ! -e "$GF_RUN/udhcpc.pid" ] &&
+            gf_wan_lease_records_absent &&
+                gf_wan_client_records_absent &&
                 gf_wan_ipv4_empty
         else
             gf_no_addr "$GF_WAN" "$GF_WAN_IP/$GF_WAN_PREFIX"
