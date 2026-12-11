@@ -11,7 +11,8 @@ fi
 case "$samples" in ''|*[!0-9]*|0*) exit 2;; esac
 [ "${#samples}" -le 2 ] && [ "$samples" -le 60 ] || exit 2
 printf 'kernel=%s\n' "$(uname -r)"
-grep '^build=' /etc/managed-switch-build
+grep -E '^(build|git_commit|git_tree)=' /etc/managed-switch-build
+printf 'boot_id=%s\n' "$(cat /proc/sys/kernel/random/boot_id)"
 if [ -r /tp_data/gateway-failover/offload-boot.conf ]; then
     case "$(cat /tp_data/gateway-failover/offload-boot.conf)" in
         mode=software-only) echo offload_boot=software-only;;
@@ -84,6 +85,7 @@ while [ "$i" -lt "$samples" ]; do
     i=$((i+1))
     printf '=== sample=%s uptime=' "$i"
     cat /proc/uptime
+    printf 'sample_boot_id=%s\n' "$(cat /proc/sys/kernel/random/boot_id)"
     printf 'journal='
     cat /tp_data/gateway-failover/journal
     echo '=== per-CPU snapshot ==='

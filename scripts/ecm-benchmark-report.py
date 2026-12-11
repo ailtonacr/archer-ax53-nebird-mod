@@ -7,6 +7,9 @@ import re
 import statistics
 from pathlib import Path
 
+BOOT = r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
+MODULE_SHA = "92fb905d00b98b60e4797bf5b80a6c3b42bc0036b83868b2117c5ab01079db52"
+
 
 def read_iperf(path):
     data = json.loads(path.read_text())
@@ -26,11 +29,14 @@ def read_iperf(path):
     if not connected:
         raise ValueError(f"{path}: missing test endpoint")
     endpoints = {(c["remote_host"], c["remote_port"]) for c in connected}
-    if len(endpoints) != 1:
+    clients = {c["local_host"] for c in connected}
+    streams = int(config["num_streams"])
+    if len(endpoints) != 1 or len(clients) != 1 or not 1 <= streams <= 128 or len(connected) != streams:
         raise ValueError(f"{path}: inconsistent endpoints")
     return {
         "server": list(next(iter(endpoints))),
-        "streams": int(config["num_streams"]),
+        "streams": streams,
+        "client": next(iter(clients)),
         "reverse": bool(config.get("reverse", 0)),
         "duration": duration,
         "mbps": round(rate / 1e6, 2),
@@ -38,32 +44,67 @@ def read_iperf(path):
     }
 
 
+def capture_identity(header):
+    identity = {}
+    for key, pattern in (("build", r"[0-9]+"), ("git_commit", r"[0-9a-f]{40}"),
+                         ("git_tree", r"[0-9a-f]{40}"), ("kernel", r"4\.4\.60"),
+                         ("boot_id", BOOT)):
+        values = re.findall(r"^" + key + r"=(.*)$", header, re.M)
+        if len(values) != 1 or not re.fullmatch(pattern, values[0]):
+            raise ValueError(f"missing or invalid router identity: {key}")
+        identity[key] = values[0]
+    modules = re.findall(r"^([0-9a-f]{64})\s+/lib/modules/4\.4\.60/ecm\.ko$", header, re.M)
+    if modules != [MODULE_SHA]:
+        raise ValueError("missing or mismatched stock ECM module hash")
+    identity["ecm_module_sha256"] = modules[0]
+    return identity
+
+
+def counter_map(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate counter: {key}")
+        result[key] = int(value)
+    return result
+
+
 def read_router(path):
     raw = path.read_text()
     blocks = re.split(r"^=== sample=(\d+) uptime=([0-9.]+) [0-9.]+\s*$", raw, flags=re.M)
+    identity = capture_identity(blocks[0])
     samples = []
     ecm_samples = []
     for i in range(1, len(blocks), 3):
         number, uptime, body = blocks[i:i+3]
+        if int(number) != len(samples) + 1:
+            raise ValueError(f"{path}: non-contiguous sample sequence")
+        if re.findall(r"^sample_boot_id=(.*)$", body, re.M) != [identity["boot_id"]]:
+            raise ValueError(f"{path}: router reboot or missing boot identity")
         cpu = {}
         interfaces = {}
         for line in body.splitlines():
             if re.match(r"^cpu\d+ ", line):
                 name, *fields = line.split()
+                if name in cpu or len(fields) < 8 or not all(x.isdecimal() for x in fields[:8]):
+                    raise ValueError(f"{path}: malformed or duplicate CPU counters")
                 cpu[name] = list(map(int, fields[:8]))
             match = re.match(r"^\s*(br-lan|eth1(?:\.(?:2|99|4094))?):\s*(.*)$", line)
             if match:
                 fields = list(map(int, match[2].split()))
-                if len(fields) == 16:
-                    interfaces[match[1]] = fields
+                if len(fields) != 16 or min(fields) < 0 or match[1] in interfaces:
+                    raise ValueError(f"{path}: malformed or duplicate interface counters")
+                interfaces[match[1]] = fields
         journal = re.findall(r"^journal=(.+)$", body, re.M)
         if len(journal) != 1 or not cpu or not interfaces:
             raise ValueError(f"{path}: incomplete sample {number}")
         states = re.findall(r"^sample_ecm=(present|absent)$", body, re.M)
         if len(states) != 1:
             raise ValueError(f"{path}: missing or duplicate ECM sample")
-        fields = dict(re.findall(r"^sample_ecm\.([\w/]+)=(\d+)$", body, re.M))
-        ecm_samples.append((states[0], {k:int(v) for k,v in fields.items()}))
+        fields = counter_map(re.findall(r"^sample_ecm\.([\w/]+)=(\d+)$", body, re.M))
+        if states[0] == "absent" and fields:
+            raise ValueError(f"{path}: counters present despite absent ECM")
+        ecm_samples.append((states[0], fields))
         samples.append((float(uptime), journal[0], cpu, interfaces))
     if len(samples) < 2:
         raise ValueError(f"{path}: need at least two router samples")
@@ -75,8 +116,8 @@ def read_router(path):
     rates = {}
     for before, after in zip(samples, samples[1:]):
         elapsed = after[0] - before[0]
-        if elapsed <= 0:
-            raise ValueError(f"{path}: clock regressed")
+        if not 0 < elapsed <= 5:
+            raise ValueError(f"{path}: clock regression or sampling gap")
         if before[2].keys() != after[2].keys() or before[3].keys() != after[3].keys():
             raise ValueError(f"{path}: CPU/interface inventory changed")
         for name, counters in before[2].items():
@@ -109,6 +150,8 @@ def read_router(path):
         if not ecm_summary["ipv4_peak_accelerated_count"]:
             raise ValueError(f"{path}: no accelerated IPv4 connections observed")
     return {
+        "identity": identity,
+        "sample_count": len(samples),
         "ecm_samples": ecm_summary,
         "journal": samples[0][1],
         "sample_seconds": round(samples[-1][0]-samples[0][0], 2),
@@ -213,10 +256,15 @@ def main():
             if pair:
                 results[label] = {"iperf": read_iperf(pair[0]), "router": read_router(pair[1])}
         reference = results["normal"]["iperf"]
+        reference_identity = results["normal"]["router"]["identity"]
         for label, run in results.items():
             measured = run["iperf"]
-            if any(measured[k] != reference[k] for k in ("server", "streams", "reverse")):
-                raise ValueError(f"{label}: endpoint, direction or stream count differs")
+            if any(measured[k] != reference[k] for k in ("server", "client", "streams", "reverse")):
+                raise ValueError(f"{label}: client/server endpoint, direction or stream count differs")
+            identity = run["router"]["identity"]
+            if any(identity[k] != reference_identity[k] for k in
+                   ("build", "git_commit", "git_tree", "kernel", "ecm_module_sha256")):
+                raise ValueError(f"{label}: firmware or stock engine differs")
             if abs(measured["duration"]-reference["duration"]) > 2:
                 raise ValueError(f"{label}: measurement duration differs")
             if run["router"]["sample_seconds"] < measured["duration"] * 0.8:
