@@ -906,6 +906,41 @@ EOF
 # Derive one lease lifecycle state from the actual records and native client.
 # Read only: callers retain the exclusive gateway lock for recovery.
 # A missing applied record is normal only while no WAN resources remain.
+# Canonical sequence counter shared by the event publisher and reader.
+# A missing counter represents generation zero only; an existing counter
+# must contain exactly one decimal record, with no trailing data.
+gf_wan_sequence_read() {
+    local file="$1" bytes
+    [ ! -L "$file" ] || return 1
+    if [ ! -e "$file" ]; then echo 0; return 0; fi
+    [ -f "$file" ] && [ -r "$file" ] || return 1
+    bytes=$(wc -c < "$file") || return 1
+    [ "$bytes" -ge 2 ] && [ "$bytes" -le 9 ] || return 1
+    LC_ALL=C awk -v bytes="$bytes" '
+        NR==1 && $0~/^[1-9][0-9]*$/ && length($0)+1==bytes {value=$0;ok=1}
+        END{if(NR!=1||!ok)exit 1;print value}' "$file"
+}
+
+# Only the publisher calls this under its queue flock. Refuse reuse of an
+# existing sequence or regression behind queued events. Gaps from an
+# interrupted publication are allowed; sequence numbers are not receipts.
+gf_wan_sequence_next() {
+    local qdir="$1" cur event name digits value
+    gf_wan_queue_files_owned "$qdir" || return 1
+    cur=$(gf_wan_sequence_read "$qdir/.seq") || return 1
+    [ "$cur" -lt 99999999 ] || return 1
+    for event in "$qdir"/ev-*; do
+        [ -e "$event" ] || [ -L "$event" ] || continue
+        name=${event##*/}
+        digits=${name#ev-}
+        [ "${#digits}" -eq 8 ] || return 1
+        case "$digits" in *[!0-9]*) return 1;; esac
+        value=$(printf '%s\n' "$digits" | awk '{printf "%.0f\n",$0+0}')
+        [ "$value" -gt 0 ] && [ "$value" -le "$cur" ] || return 1
+    done
+    printf '%s\n' "$((cur+1))"
+}
+
 gf_wan_queue_state() {
     local qdir="$GF_RUN/dhcp-events" event pending=0 corrupt=0 seq
     if [ -L "$qdir" ]; then printf '%s\n' invalid; return 0; fi
@@ -918,16 +953,10 @@ gf_wan_queue_state() {
     # The publisher uses atomic rename for the generation counter.
     # Reject unreadable or exhausted generations instead of treating
     # an empty queue as healthy while future callbacks cannot publish.
-    if [ -e "$qdir/.seq" ] || [ -L "$qdir/.seq" ]; then
-        if [ ! -f "$qdir/.seq" ] || [ -L "$qdir/.seq" ] ||
-            ! seq=$(cat "$qdir/.seq"); then
-            echo invalid
-            return 0
-        fi
-        case "$seq" in ''|0*|*[!0-9]*) corrupt=1;; esac
-        if [ "$corrupt" = 0 ]; then
-            if [ "${#seq}" -gt 8 ] || [ "$seq" -ge 99999999 ]; then corrupt=1; fi
-        fi
+    if ! seq=$(gf_wan_sequence_read "$qdir/.seq"); then
+        corrupt=1
+    elif [ "$seq" -ge 99999999 ]; then
+        corrupt=1
     fi
     if [ -L "$qdir/.seq.lock" ] ||
         { [ -e "$qdir/.seq.lock" ] && [ ! -f "$qdir/.seq.lock" ]; }; then

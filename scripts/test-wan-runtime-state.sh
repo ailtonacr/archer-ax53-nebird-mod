@@ -61,4 +61,22 @@ state reconcile
 rm "$GF_RUN/wan.reconcile"
 printf '120.00 0.00\n' > "$GF_CLOCK_FILE"
 state lease-invalid
+# Pure queue generation fixtures. Publisher and reader share the parser.
+q="$GF_RUN/dhcp-events"
+[ "$(gf_wan_sequence_read "$q/.seq")" = 0 ]
+[ "$(gf_wan_sequence_next "$q")" = 1 ]
+printf '7\n' > "$q/.seq"
+: > "$q/ev-00000007"
+[ "$(gf_wan_sequence_next "$q")" = 8 ]
+: > "$q/ev-00000008"
+if gf_wan_sequence_next "$q"; then echo 'sequence reuse accepted' >&2; exit 1; fi
+rm "$q/ev-00000008"
+printf '7\n\n' > "$q/.seq"
+if gf_wan_sequence_read "$q/.seq"; then echo 'extra record accepted' >&2; exit 1; fi
+printf '7' > "$q/.seq"
+if gf_wan_sequence_read "$q/.seq"; then echo 'missing newline accepted' >&2; exit 1; fi
+printf '99999999\n' > "$q/.seq"
+if gf_wan_sequence_next "$q"; then echo 'generation overflow accepted' >&2; exit 1; fi
+rm "$q/.seq"
+if gf_wan_sequence_next "$q"; then echo 'lost generation accepted' >&2; exit 1; fi
 echo 'OK: WAN runtime state classification with private kernel readers'
