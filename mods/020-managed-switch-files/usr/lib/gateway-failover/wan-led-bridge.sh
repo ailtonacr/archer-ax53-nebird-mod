@@ -25,36 +25,49 @@ gf_led_bridge_enabled() {
     [ "$value" = enabled ]
 }
 
-gf_led_observation() {
-    local file="$1" journal="$2" boot="$3" now="$4" phase color stamp id extra number record
-    record=$(gf_led_read_line "$file") || return 1
+# Shared canonical record parser for both publication and consumption.
+# A valid observation is strictly bound to a kernel UUID, journal phase,
+# integer monotonic timestamp and one of the two stock WAN colors.
+gf_led_record_parse() {
+    local record="$1" id phase stamp color extra h='[0-9a-f]' h4 h8 h12
     IFS=' ' read -r id phase stamp color extra <<EOF
 $record
 EOF
-    [ -z "$extra" ] && [ "$id" = "$boot" ] && [ "$phase" = "$journal" ] || return 1
+    [ -z "$extra" ] && [ "$record" = "$id $phase $stamp $color" ] || return 1
+    h4=$h$h$h$h h8=$h$h$h$h$h$h$h$h h12=$h8$h4
+    case "$id" in $h8-$h4-$h4-$h4-$h12) ;; *) return 1;; esac
     case "$phase" in none|stable:NORMAL|stable:FAILOVER|pending:takeover) ;; *) return 1;; esac
     case "$color" in green|orange) ;; *) return 1;; esac
-    for number in "$stamp" "$now"; do
-        case "$number" in ''|0[0-9]*|*[!0-9]*) return 1;; esac
-        [ "${#number}" -le 9 ] || return 1
-    done
-    [ "$record" = "$id $phase $stamp $color" ] || return 1
+    case "$stamp" in ''|0[0-9]*|*[!0-9]*) return 1;; esac
+    [ "${#stamp}" -le 9 ] || return 1
+    printf '%s\n' "$record"
+}
+
+gf_led_observation() {
+    local file="$1" journal="$2" boot="$3" now="$4" record id phase stamp color
+    record=$(gf_led_read_line "$file") || return 1
+    record=$(gf_led_record_parse "$record") || return 1
+    IFS=' ' read -r id phase stamp color <<EOF
+$record
+EOF
+    [ "$id" = "$boot" ] && [ "$phase" = "$journal" ] || return 1
+    case "$now" in ''|0[0-9]*|*[!0-9]*) return 1;; esac
+    [ "${#now}" -le 9 ] || return 1
     [ "$now" -ge "$stamp" ] && [ $((now-stamp)) -le 15 ] || return 1
     printf '%s\n' "$color"
 }
+
 gf_led_publish() (
     umask 077
     local f="$1" boot="$2" phase="$3" stamp="$4" color="$5"
     tmp=""
     [ ! -L "$f" ] && { [ ! -e "$f" ] || [ -f "$f" ]; } || return 1
-    case "$phase:$color" in
-        none:green|none:orange|stable:NORMAL:green|stable:NORMAL:orange|stable:FAILOVER:green|stable:FAILOVER:orange|pending:takeover:green|pending:takeover:orange) ;;
-        *) return 1;;
-    esac
+    local record
+    record=$(gf_led_record_parse "$boot $phase $stamp $color") || return 1
     tmp=$(mktemp "$f.tmp.XXXXXX") || return 1
     trap 'rm -f "${tmp:-}"' EXIT
     trap 'exit 1' HUP INT TERM
-    printf '%s %s %s %s\n' "$boot" "$phase" "$stamp" "$color" > "$tmp" &&
+    printf '%s\n' "$record" > "$tmp" &&
         gf_led_observation "$tmp" "$phase" "$boot" "$stamp" >/dev/null &&
         mv "$tmp" "$f" && {
         tmp=""
