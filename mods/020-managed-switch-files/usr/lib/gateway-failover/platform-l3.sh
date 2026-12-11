@@ -102,6 +102,8 @@ gf_rule_matches() {
 gf_rule_remove_owned() {
     local priority="$1" expected_src="${2:-}" rules entry actual_src
     rules=$(gf_rules_read) || return 1
+    gf_routing_refs_owned "$rules" || return 1
+    case "$priority" in "$GF_RULE"|"$((GF_RULE+1))") ;; *) return 1;; esac
     entry=$(gf_rule_at "$rules" "$priority") || return 1
     [ -n "$entry" ] || return 0
     [ "$(printf '%s\n' "$entry" | wc -l)" -eq 1 ] || return 1
@@ -122,40 +124,111 @@ gf_rule_remove() {
     gf_rule_remove_owned "$1" "$2"
 }
 
+# Interpret only the shapes owned by the fallback route plan. In recovery
+# the applied lease can be absent, so addresses are checked structurally
+# rather than inferred from the receipt. Preserve the native row for exact
+# deletion and reject duplicates, aliases and unknown attributes.
+gf_routing_table_inventory() {
+    local listing="$1" mode="${2:-partial}"
+    printf '%s\n' "$listing" | LC_ALL=C awk \
+        -v wan="$GF_WAN" -v lan="$GF_LAN" -v net="$GF_NET" \
+        -v upstream="${GF_WAN_NET:-}" -v gateway="${GF_UPSTREAM:-}" -v mode="$mode" '
+        function ipv4(s, a,i){
+            if(split(s,a,".")!=4)return 0
+            for(i=1;i<=4;i++)if(a[i]!~/^(0|[1-9][0-9]?[0-9]?)$/||a[i]+0>255)return 0
+            return 1
+        }
+        function cidr(s, a,p){
+            if(split(s,a,"/")!=2||!ipv4(a[1])||a[2]!~/^[1-9][0-9]?$/)return 0
+            p=a[2]+0
+            return p>=8&&p<=30
+        }
+        NF==0 {next}
+        {
+            kind=""
+            if(NF==5&&$1=="default"&&$2=="via"&&ipv4($3)&&$4=="dev"&&$5==wan){
+                kind="default"
+                if(mode=="full"&&$3!=gateway)bad=1
+            } else if(NF==5&&cidr($1)&&$2=="dev"&&$3==wan&&$4=="scope"&&$5=="link"){
+                kind="wan"
+                if(mode=="full"&&$1!=upstream)bad=1
+            } else if(NF==5&&$1==net&&$2=="dev"&&$3==lan&&$4=="scope"&&$5=="link"){
+                kind="lan"
+            } else {bad=1;next}
+            if(seen[kind]++)bad=1
+            records[kind]=$0
+        }
+        END{
+            if(mode=="full"&&(!seen["default"]||!seen["wan"]||!seen["lan"]))bad=1
+            else if(mode=="empty"&&(seen["default"]||seen["wan"]||seen["lan"]))bad=1
+            else if(mode=="lan"&&(!seen["lan"]||seen["wan"]||seen["default"]))bad=1
+            else if(mode!="partial"&&mode!="empty"&&mode!="lan"&&mode!="full")bad=1
+            if(bad)exit 1
+            if(seen["default"])print records["default"]
+            if(seen["wan"])print records["wan"]
+            if(seen["lan"])print records["lan"]
+        }'
+}
+
+# Confirm that no other policy rule references our private table. Unlike
+# forwarding admission, recovery does not require a complete RPDB baseline.
+gf_routing_refs_owned() {
+    local rules="$1"
+    printf '%s\n' "$rules" | LC_ALL=C awk -v first="$GF_RULE" -v second="$((GF_RULE+1))" -v table="$GF_TABLE" -v lan="$GF_NET" '
+        function host(s,a,i){
+            sub(/\/32$/,"",s)
+            if(split(s,a,".")!=4)return 0
+            for(i=1;i<=4;i++)if(a[i]!~/^(0|[1-9][0-9]?[0-9]?)$/||a[i]+0>255)return 0
+            return 1
+        }
+        NF==0 {next}
+        $1!~/^[0-9]+:$/ {bad=1;next}
+        {
+            p=$1;sub(/:$/,"",p);p+=0
+            if(p==first||p==second){
+                if(NF!=5||$2!="from"||$4!="lookup"||$5!=table||seen[p]++)bad=1
+                if(p==first&&$3!=lan)bad=1
+                if(p==second&&!host($3))bad=1
+            } else for(i=2;i<NF;i++)
+                if(($i=="lookup"||$i=="table")&&$(i+1)==table)bad=1
+        }
+        END{exit bad}'
+}
+
 gf_routing_off() {
     local table rules
     table=$(gf_table_read) || return 1
     rules=$(gf_rules_read) || return 1
-    [ -z "$table" ] && [ -z "$(gf_rule_at "$rules" "$GF_RULE")" ] &&
+    gf_routing_table_inventory "$table" empty >/dev/null &&
+        gf_routing_refs_owned "$rules" &&
+        [ -z "$(gf_rule_at "$rules" "$GF_RULE")" ] &&
         [ -z "$(gf_rule_at "$rules" "$((GF_RULE+1))")" ]
 }
 
 gf_route_remove() {
-    local dest="$1" output entry
+    local dest="$1" output entry expected
     shift
     output=$(gf_table_read) || return 1
     entry=$(printf '%s\n' "$output" | awk -v d="$dest" '$1==d {print}')
     [ -n "$entry" ] || return 0
-    [ "$(printf '%s\n' "$entry" | wc -l)" -eq 1 ] || return 1
+    # The native deletion must match the complete observed route. Merely
+    # matching a destination is insufficient to establish ownership.
+    expected="$dest $*"
+    [ "$entry" = "$expected" ] || return 1
     gf_ip -4 route del "$dest" "$@" table "$GF_TABLE" || return 1
     output=$(gf_table_read) || return 1
     [ -z "$(printf '%s\n' "$output" | awk -v d="$dest" '$1==d {print}')" ]
 }
 
-# Remove all controller-owned routes from dedicated table 203 by inspecting
-# actual kernel routes on GF_WAN / GF_LAN, without relying on wan.applied!
-# Refuses foreign routes on unexpected interfaces.
+# Do not flush or infer ownership from a table number. Reconcile only the
+# validated native rows, and confirm absence by a fresh kernel read.
 gf_table_clear_owned() {
-    local output line d v dev
+    local output snapshot rules line
+    rules=$(gf_rules_read) || return 1
+    gf_routing_refs_owned "$rules" || return 1
     output=$(gf_table_read) || return 1
-    [ -n "$output" ] || return 0
-    printf '%s\n' "$output" | awk -v wan="$GF_WAN" -v lan="$GF_LAN" -v lan_net="$GF_NET" '
-        NF==0 {next}
-        NF==5 && $1=="default" && $2=="via" && $4=="dev" && $5==wan {next}
-        NF==5 && $2=="dev" && $3==wan && $4=="scope" && $5=="link" {next}
-        NF==5 && $1==lan_net && $2=="dev" && $3==lan && $4=="scope" && $5=="link" {next}
-        {bad=1}
-        END {exit bad}' || return 1
+    snapshot=$(gf_routing_table_inventory "$output" partial) || return 1
+    [ -n "$snapshot" ] || return 0
     while IFS= read -r line; do
         [ -n "$line" ] || continue
         set -- $line
@@ -165,10 +238,10 @@ gf_table_clear_owned() {
             gf_ip -4 route del "$1" dev "$3" scope link table "$GF_TABLE" || return 1
         fi
     done <<EOF
-$output
+$snapshot
 EOF
     output=$(gf_table_read) || return 1
-    [ -z "$output" ]
+    gf_routing_table_inventory "$output" empty >/dev/null
 }
 
 gf_addr_remove() {
@@ -1001,23 +1074,19 @@ gf_wan_queue_state() {
 # In the lease acquisition window, the owned LAN rule/route can still be
 # present but the WAN address, WAN source rule and default route must not be.
 gf_wan_unleased_kernel_verify() {
-    local rules routes entry expected=0
+    local rules routes entry expected=empty
     gf_wan_ipv4_empty || return 1
     rules=$(gf_rules_read) || return 1
     routes=$(gf_table_read) || return 1
     entry=$(gf_rule_at "$rules" "$((GF_RULE+1))") || return 1
     [ -z "$entry" ] || return 1
-    gf_policy_precedence "$rules" || return 1
+    gf_policy_precedence "$rules" && gf_routing_refs_owned "$rules" || return 1
     entry=$(gf_rule_at "$rules" "$GF_RULE") || return 1
     if [ -n "$entry" ]; then
         gf_rule_matches "$entry" "$GF_RULE" "$GF_NET" || return 1
-        expected=1
+        expected=lan
     fi
-    printf '%s\n' "$routes" | awk -v lan="$GF_LAN" -v net="$GF_NET" -v expected="$expected" '
-        NF==0 {next}
-        NF==5 && $1==net && $2=="dev" && $3==lan && $4=="scope" && $5=="link" {n++;next}
-        {bad=1}
-        END {exit !(n==expected&&!bad)}'
+    gf_routing_table_inventory "$routes" "$expected" >/dev/null
 }
 
 gf_wan_runtime_state() (
@@ -1920,15 +1989,10 @@ gf_routing_verify() {
     rules=$(gf_rules_read) || return 1
     routes=$(gf_table_read) || return 1
     gf_policy_precedence "$rules" &&
-    gf_rule_matches "$(gf_rule_at "$rules" "$GF_RULE")" "$GF_RULE" "$GF_NET" &&
-    gf_rule_matches "$(gf_rule_at "$rules" "$((GF_RULE+1))")" "$((GF_RULE+1))" "$GF_WAN_IP/32" &&
-    printf '%s\n' "$routes" | awk -v lan="$GF_LAN" -v wan="$GF_WAN" -v gw="$GF_UPSTREAM" -v net="$GF_NET" -v upstream_net="$GF_WAN_NET" '
-        NF==0 {next}
-        NF==5 && $1=="default" && $2=="via" && $3==gw && $4=="dev" && $5==wan {seen["default"]++;next}
-        NF==5 && $1==upstream_net && $2=="dev" && $3==wan && $4=="scope" && $5=="link" {seen["wan"]++;next}
-        NF==5 && $1==net && $2=="dev" && $3==lan && $4=="scope" && $5=="link" {seen["lan"]++;next}
-        {bad=1}
-        END{exit !(seen["default"]==1&&seen["wan"]==1&&seen["lan"]==1&&!bad)}'
+        gf_routing_refs_owned "$rules" &&
+        gf_rule_matches "$(gf_rule_at "$rules" "$GF_RULE")" "$GF_RULE" "$GF_NET" &&
+        gf_rule_matches "$(gf_rule_at "$rules" "$((GF_RULE+1))")" "$((GF_RULE+1))" "$GF_WAN_IP/32" &&
+        gf_routing_table_inventory "$routes" full >/dev/null
 }
 
 gf_route_via_wan() {
@@ -1988,12 +2052,10 @@ gf_wan_routing_degraded_verify() {
     rules=$(gf_rules_read) || return 1
     routes=$(gf_table_read) || return 1
     gf_policy_precedence "$rules" &&
+        gf_routing_refs_owned "$rules" &&
         gf_rule_matches "$(gf_rule_at "$rules" "$GF_RULE")" "$GF_RULE" "$GF_NET" &&
         [ -z "$(gf_rule_at "$rules" "$((GF_RULE+1))")" ] &&
-        printf '%s\n' "$routes" | awk -v net="$GF_NET" -v lan="$GF_LAN" '
-            NF==5 && $1==net && $2=="dev" && $3==lan && $4=="scope" && $5=="link" {n++;next}
-            NF!=0 {bad=1}
-            END{exit !(n==1&&!bad)}'
+        gf_routing_table_inventory "$routes" lan >/dev/null
 }
 
 gf_l3_verify_lease_lost() {
