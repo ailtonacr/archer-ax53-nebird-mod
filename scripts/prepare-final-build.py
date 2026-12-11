@@ -127,6 +127,31 @@ subprocess.run([sys.executable, str(stage / "verify-native-candidate.py"),
 """
 
 
+def build_launcher(argv, results):
+    """Record the actual container exit status; refuse reuse of output.
+
+    The host marker is written even if Docker fails before its telemetry
+    process starts. A missing marker remains an incomplete build.
+    """
+    result_dir = shlex.quote(str(results))
+    command_line = shlex.join(argv)
+    return (
+        "#!/bin/sh\nset -eu\numask 077\n"
+        f"results={result_dir}\n"
+        '[ -d "$results" ] && [ ! -L "$results" ] || exit 1\n'
+        # Atomic directory claim serializes invocations of this launcher.
+        'mkdir "$results/.build-started" || exit 1\n'
+        '[ ! -e "$results/build.exit" ] && [ ! -L "$results/build.exit" ] || exit 1\n'
+        '[ ! -e "$results/Archer-AX53-Failover-final.bin" ] && '
+        '[ ! -L "$results/Archer-AX53-Failover-final.bin" ] || exit 1\n'
+        'rc=0\n' + command_line + ' || rc=$?\n'
+        'tmp=$(mktemp "$results/build.exit.tmp.XXXXXX") || exit 1\n'
+        'trap \'rm -f "$tmp"\' EXIT\n'
+        'printf "%s\\n" "$rc" > "$tmp" && mv "$tmp" "$results/build.exit" || exit 1\n'
+        'exit "$rc"\n'
+    )
+
+
 def prepare_verification(root, inputs, results, receipt, args):
     # Keep the historical Build14/17 workspaces unchanged.
     if args.build_number < 18:
@@ -229,7 +254,9 @@ def prepare(args):
              "bash", "-euc",
              "make tools && make firmware BUILD_WORKSPACE_CONFIRMED=1 STOCK=/inputs/stock "
              "FIRMWARE_OUTPUT=/results/Archer-AX53-Failover-final.bin"]
-    write_new(root / "build-command.sh", "#!/bin/sh\nset -eu\nexec " + shlex.join(argv) + "\n")
+    launcher = build_launcher(argv, results) if args.build_number >= 18 else (
+        "#!/bin/sh\nset -eu\nexec " + shlex.join(argv) + "\n")
+    write_new(root / "build-command.sh", launcher)
     prepare_verification(root, inputs, results, receipt, args)
     # Not executable by default. Operator explicitly runs it when ready.
     print("Prepared:", root, "commit:", commit, "image:", image_id)
