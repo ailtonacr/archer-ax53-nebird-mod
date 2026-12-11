@@ -1152,23 +1152,33 @@ controller_dispatch_one() {
     done
     return 1
 }
+# Use one supervisor-lifetime service schedule in both the dispatch loop
+# and idle pause. Administrative ownership still wins; do not steal a lock
+# or mark a deferred (75) request as serviced.
+controller_service_wan_due() {
+    local now rc=0
+    now=$(monotonic_now) || return 1
+    if [ "$now" -ge "$dhcp_last_service" ] &&
+        [ $((now-dhcp_last_service)) -lt 5 ]; then return 0; fi
+    if ! gf_journal_is "$JOURNAL" stable:FAILOVER &&
+        ! { gf_journal_is "$JOURNAL" pending:takeover &&
+            [ -f "$RUN/ax53-fallback/dnsmasq.conf" ]; }; then
+        dhcp_last_service=$now
+        return 0
+    fi
+    "$0" process-dhcp-events supervised >/dev/null 2>&1 || rc=$?
+    [ "$rc" -eq 75 ] || dhcp_last_service=$now
+    return 0
+}
+
 controller_pause() {
-    local remaining="$1" now slice=0 fast_sleep=0
+    local remaining="$1" slice=0 fast_sleep=0
     if command -v usleep >/dev/null 2>&1; then
         case "$(command -v sleep 2>/dev/null || :)" in /*) fast_sleep=1;; esac
     fi
     while [ "$remaining" -gt 0 ]; do
+        controller_service_wan_due || return 1
         controller_has_requests && return 0
-        # Use a supervisor-lifetime clock, not a counter reset on each pause.
-        # Repeated one-second pauses must still service the WAN.
-        now=$(monotonic_now)
-        if [ "$now" -lt "$dhcp_last_service" ] || [ $((now-dhcp_last_service)) -ge 5 ]; then
-            dhcp_last_service=$now
-            if gf_journal_is "$JOURNAL" stable:FAILOVER ||
-                { gf_journal_is "$JOURNAL" pending:takeover && [ -f "$RUN/ax53-fallback/dnsmasq.conf" ]; }; then
-                "$0" process-dhcp-events supervised >/dev/null 2>&1 || :
-            fi
-        fi
         if [ "$fast_sleep" -eq 1 ]; then
             slice=0
             while [ "$slice" -lt 5 ]; do
@@ -1234,6 +1244,7 @@ supervise() {
     led_worker="" led_identity="" led_last_launch=0
     dhcp_last_service=0
     while :; do
+        controller_service_wan_due || exit 1
         if controller_dispatch_one "$controller_epoch"; then continue; fi
         if gf_admin_waiting_present "$RUN"; then
             controller_pause 1; continue
