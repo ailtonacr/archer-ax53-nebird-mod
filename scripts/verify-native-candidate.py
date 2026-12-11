@@ -257,13 +257,38 @@ def runtime_source_map(patch):
     return files
 
 
+def audit_runtime_sources(source):
+    """Check the frozen packaging/commissioning closure without executing shell."""
+    mapping = runtime_source_map(regular(source, "mods/020-managed-switch.sh").read_text())
+    package_members = {rel for rel in mapping if rel.startswith(RUNTIME + "/")}
+    source_lib = source / MOD / RUNTIME
+    actual = {f"{RUNTIME}/{path.relative_to(source_lib).as_posix()}"
+              for path in source_lib.rglob("*") if not path.is_dir() or path.is_symlink()}
+    expected = package_members - set(GENERATED)
+    require(actual == expected,
+            f"runtime source closure differs: missing={sorted(expected - actual)} "
+            f"unpackaged={sorted(actual - expected)}")
+    for rel in mapping.values():
+        require(regular(source, rel).stat().st_size > 0, f"empty runtime source: {rel}")
+    commission = regular(source, f"{MOD}/{RUNTIME}/commission-profile.sh").read_text()
+    lists = re.findall(r"^    for name in (board-adapter .*?); do$", commission, re.M)
+    require(len(lists) == 1, "ambiguous commissioning library allowlist")
+    names = lists[0].split()
+    require(len(names) == len(set(names)), "duplicate commissioning library member")
+    commissioned = {f"{RUNTIME}/{name}" for name in names}
+    require(commissioned == package_members,
+            f"commissioning coverage differs: missing={sorted(package_members - commissioned)} "
+            f"extra={sorted(commissioned - package_members)}")
+    return mapping
+
+
 def context_digest(context):
     canonical = json.dumps(context, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
     return hashlib.sha256(canonical.encode("ascii")).hexdigest()
 
 
 def verify_runtime(fw, source, inputs, context, number, package):
-    files = runtime_source_map(regular(source, "mods/020-managed-switch.sh").read_text())
+    files = audit_runtime_sources(source)
     actual = {p.relative_to(fw).as_posix() for p in (fw / RUNTIME).rglob("*")
               if not p.is_dir() or p.is_symlink()}
     require(actual == {rel for rel in files if rel.startswith(RUNTIME + "/")},

@@ -72,6 +72,31 @@ class NativeCandidateTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             candidate.verify_links(self.fw, {"escape": "../outside"})
 
+    def test_packaging_commissioning_closure(self):
+        patch = "for file in board-adapter commission-profile.sh; do"
+        self.write(self.source, "mods/020-managed-switch.sh", patch.encode())
+        mapping = candidate.runtime_source_map(patch)
+        for rel in mapping.values():
+            self.write(self.source, rel, b"source")
+        names = [rel.removeprefix(candidate.RUNTIME + "/") for rel in mapping
+                 if rel.startswith(candidate.RUNTIME + "/")]
+        commission = f"{candidate.MOD}/{candidate.RUNTIME}/commission-profile.sh"
+        self.write(self.source, commission, ("    for name in board-adapter " +
+                   " ".join(x for x in names if x != "board-adapter") + "; do\n").encode())
+        self.assertEqual(candidate.audit_runtime_sources(self.source), mapping)
+        extra = f"{candidate.MOD}/{candidate.RUNTIME}/unpackaged.sh"
+        self.write(self.source, extra, b"unexpected")
+        with self.assertRaises(ValueError):
+            candidate.audit_runtime_sources(self.source)
+        (self.source / extra).unlink()
+        self.write(self.source, commission, b"    for name in board-adapter; do\n")
+        with self.assertRaises(ValueError):
+            candidate.audit_runtime_sources(self.source)
+
+    def test_current_source_closure(self):
+        mapping = candidate.audit_runtime_sources(Path(__file__).resolve().parent.parent)
+        self.assertIn(f"{candidate.RUNTIME}/offload-ecm.sh", mapping)
+
 
 if __name__ == "__main__":
     unittest.main()
