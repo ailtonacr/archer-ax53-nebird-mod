@@ -19,7 +19,7 @@ digest=$2
 image="$dir/output/Archer-AX53-Failover-final.bin"
 meta="$dir/source/rootfs/etc/managed-switch-build"
 [[ -f $image && -f $meta ]] || die "missing firmware or build metadata"
-[[ $(cat "$dir/output/build.exit") == 0 && $(cat "$dir/output/verify.exit") == 0 ]] || die "build or independent verification failed"
+[[ $(cat "$dir/output/build.exit") == 0 ]] || die "build failed"
 python3 "$dir/source/scripts/check-build-gate.py" "$dir/source/CHECKLIST.md" --phase build || die "candidate build gate is blocked"
 [[ $(sha256sum "$image" | cut -d' ' -f1) == "$digest" ]] || die "firmware SHA256 mismatch"
 field() { awk -F= -v k="$2" '$1==k {n++;v=substr($0,length(k)+2)} END{if(n!=1||v=="")exit 1;print v}' "$1"; }
@@ -28,6 +28,15 @@ target_commit=$(field "$meta" git_commit)
 target_stock=$(field "$meta" stock_sha256)
 [[ $target_build =~ ^[1-9][0-9]{0,5}$ && $target_commit =~ ^[a-f0-9]{40}$ ]] || die "invalid target metadata"
 [[ $(field "$meta" git_branch) == feat/managed-switch-router-on-a-stick ]] || die "unexpected branch"
+# Build18 uses the structured independent verification receipt. The
+# legacy marker remains supported only for historical candidate images.
+repo=$(cd "$(dirname "$0")/.." && pwd)
+if (( target_build >= 18 )); then
+    python3 "$repo/scripts/verify-release-evidence.py" "$dir" "$digest" ||
+        die "candidate evidence does not bind the frozen image"
+else
+    [[ $(cat "$dir/output/verify.exit") == 0 ]] || die "independent verification failed"
+fi
 
 ax() {
     ssh -i "$HOME/.ssh/ax53_recovery" -o IdentitiesOnly=yes -o BatchMode=yes \
@@ -41,10 +50,23 @@ old_build=$(live_field build)
 [[ $(live_field stock_sha256) == "$target_stock" ]] || die "different stock base"
 [[ $(ax 'grep "^product_name:" /etc/partition_config/product-info') == 'product_name:Archer AX53' ]] || die "wrong model"
 [[ $(ax 'grep "^hw_ver:" /etc/partition_config/product-info') == 'hw_ver:00000001' ]] || die "wrong hardware revision"
-# Known, independently verified Build16 rollback image for this physical device.
-rollback="$HOME/projects/router_turbo/ax53-final-build16-2d0a9fd/output/Archer-AX53-Failover-final.bin"
-[[ $old_build == 16 && $(live_field git_commit) == 2d0a9fd55d79fcf0059ed50276ec3c4fe225ef63 ]] || die "rollback must be reviewed for current build"
-[[ -f $rollback && $(sha256sum "$rollback" | cut -d' ' -f1) == 038fa4663b2474e5cf7f975fe5844205b9287f1c01449767d083a079865cfcaa ]] || die "verified rollback image absent"
+# Exact known rollback images for this device. A newly observed running
+# revision requires a separately reviewed recovery artifact; never guess.
+case "$old_build:$(live_field git_commit)" in
+    16:2d0a9fd55d79fcf0059ed50276ec3c4fe225ef63)
+        rollback_dir="$HOME/projects/router_turbo/ax53-final-build16-2d0a9fd"
+        rollback_sha=038fa4663b2474e5cf7f975fe5844205b9287f1c01449767d083a079865cfcaa;;
+    17:7878eb6f87072ecbe38adee069e0757d7520ff1a)
+        rollback_dir="$HOME/projects/router_turbo/ax53-final-build17-7878eb6"
+        rollback_sha=a86bdf80704652d7b6f79ca7f14a94d475e1e0ee1097b19b89801ffac2bb29c7;;
+    *) die "rollback must be reviewed for current build";;
+esac
+rollback="$rollback_dir/output/Archer-AX53-Failover-final.bin"
+[[ -f $rollback && $(sha256sum "$rollback" | cut -d' ' -f1) == "$rollback_sha" ]] ||
+    die "verified rollback image absent"
+[[ $(cat "$rollback_dir/output/build.exit") == 0 &&
+   $(cat "$rollback_dir/output/verify.exit") == 0 ]] ||
+    die "rollback build or independent verification evidence missing"
 status=$(ax 'export PATH=/usr/sbin:/usr/bin:/sbin:/bin; /usr/sbin/ax53-failover status --verify')
 for required in phase=NORMAL journal=stable:NORMAL running=no dhcp_state=off adapter=qualified; do
     grep -Fxq "$required" <<< "$status" || die "unsafe router state: expected $required"
