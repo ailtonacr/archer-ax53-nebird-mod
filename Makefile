@@ -92,6 +92,7 @@ test-firmware:
 	$(PYTHON) scripts/test-prepare-final-build.py
 	$(PYTHON) scripts/test-native-candidate-contract.py
 	$(PYTHON) scripts/test-release-evidence.py
+	$(PYTHON) scripts/test-ecm-benchmark-report.py
 	$(PYTHON) scripts/test-package-timeout.py
 	sh scripts/test-timeout-contract.sh timeout
 	bash -n scripts/prepare-arm-timeout.sh
