@@ -526,15 +526,14 @@ gf_txn_ctx_discard() {
 
 gf_txn_ctx_write() {
     local file="$1" lock="$2" data="$3" journal="$4" state="$5"
-    local owner boot digest record observed_ts="${6:-}" observed_digest="${7:-}"
+    local owner boot record observed_ts="${6:-}" observed_digest="${7:-}"
     [ "$#" -eq 7 ] || return 1
     gf_txn_ctx_transition_valid "$journal" "$journal" "$state" || return 1
     gf_lock_owned_by_ancestor "$lock" || return 1
     IFS= read -r owner < "$lock/owner" 2>/dev/null || return 1
     boot=$(gf_boot_id_current) || return 1
-    digest=$(gf_txn_ctx_digest "$data") || return 1
-    [ "$observed_digest" = "$digest" ] && [ -n "$observed_ts" ] || return 1
-    record="$owner $boot $digest $journal $journal $state $observed_ts"
+    [ -n "$observed_digest" ] && [ -n "$observed_ts" ] || return 1
+    record="$owner $boot $observed_digest $journal $journal $state $observed_ts"
     gf_txn_ctx_live_matches "$lock" "$data" "$journal" 3000 "$record" || return 1
     gf_txn_ctx_publish "$file" "$record"
 }

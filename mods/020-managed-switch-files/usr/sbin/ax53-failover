@@ -32,22 +32,44 @@ RECEIPT="$DATA/gateway-failover/commissioned.digest"
 LAB_RECEIPT="$DATA/gateway-failover/lab-return.digest"
 die() { echo "ax53-failover: $*" >&2; exit 1; }
 say() { logger -t ax53-failover "$*" 2>/dev/null || :; echo "$*"; }
-atomic() {
-    target=$1; shift
-    printf '%s\n' "$*" > "$target.tmp.$$" && mv "$target.tmp.$$" "$target"
-}
-durable_atomic() {
-    local target="$1" tmp
-    shift
+# Publish only regular records in their own directory. Volatile records do
+# not require flash synchronization; persistent policy does.
+record_publish() {
+    local target="$1" persistence="$2" payload="$3" parent tmp
+    parent=${target%/*}
+    [ "$parent" != "$target" ] && [ -d "$parent" ] && [ ! -L "$parent" ] || return 1
+    [ ! -L "$target" ] && { [ ! -e "$target" ] || [ -f "$target" ]; } || return 1
+    case "$persistence" in volatile|durable) ;; *) return 1;; esac
     tmp=$(mktemp "$target.tmp.XXXXXX") || return 1
-    if ! chmod 0600 "$tmp" || ! printf '%s\n' "$*" > "$tmp" || ! gf_durable_install "$tmp" "$target"; then
+    if ! chmod 0600 "$tmp" || ! printf '%s\n' "$payload" > "$tmp"; then
         rm -f "$tmp"
         return 1
     fi
+    if [ "$persistence" = durable ]; then
+        gf_durable_install "$tmp" "$target" || { rm -f "$tmp"; return 1; }
+    else
+        mv "$tmp" "$target" || { rm -f "$tmp"; return 1; }
+    fi
+}
+atomic() {
+    local target="$1"; shift
+    record_publish "$target" volatile "$*"
+}
+durable_atomic() {
+    local target="$1"; shift
+    record_publish "$target" durable "$*"
 }
 init() {
-    mkdir -p "$DATA/gateway-failover" "$RUN"
-    [ -f "$CONF" ] || { cp "$ETC/gateway-failover/default.conf" "$CONF.tmp.$$" && mv "$CONF.tmp.$$" "$CONF"; }
+    local default="$ETC/gateway-failover/default.conf" payload
+    mkdir -p "$DATA/gateway-failover" "$RUN" || return 1
+    [ ! -L "$DATA/gateway-failover" ] && [ ! -L "$RUN" ] || return 1
+    if [ -e "$CONF" ] || [ -L "$CONF" ]; then
+        gf_controller_policy_read "$CONF" >/dev/null
+        return $?
+    fi
+    gf_controller_policy_read "$default" >/dev/null || return 1
+    payload=$(cat "$default") || return 1
+    durable_atomic "$CONF" "$payload"
 }
 read_conf() {
     local config_file="$CONF" row
@@ -57,7 +79,7 @@ read_conf() {
             config_file="$ETC/gateway-failover/default.conf"
         fi
     else
-        init
+        init || die "cannot initialize controller configuration"
     fi
     row=$(gf_controller_policy_read "$config_file") || die "invalid controller configuration"
     IFS=' ' read -r mode interval fail_samples recovery_samples auto_return <<EOF
@@ -208,11 +230,17 @@ auto_reset_allowed() {
     [ "$(gf_commission_receipt_read "$RECEIPT")" = "$token" ] &&
         [ "$(gf_commission_receipt_read "$LAB_RECEIPT")" = "$token" ]
 }
+persist_policy() {
+    local row
+    durable_atomic "$CONF" "$(printf 'mode=%s\ninterval=%s\nfail_samples=%s\nrecovery_samples=%s\nauto_return=%s' "$mode" "$interval" "$fail_samples" "$recovery_samples" "$auto_return")" || return 1
+    row=$(gf_controller_policy_read "$CONF") || return 1
+    [ "$row" = "$mode $interval $fail_samples $recovery_samples $auto_return" ]
+}
 save_policy() {
     _GF_AUTO_ALLOWED_OWNER=""
-    durable_atomic "$CONF" "$(printf 'mode=%s\ninterval=%s\nfail_samples=%s\nrecovery_samples=%s\nauto_return=%s' "$mode" "$interval" "$fail_samples" "$recovery_samples" "$auto_return")" || die "cannot persist policy"
-    rm -f "$STATE" "$RUN/ax53-wan-led.state"
-    case "$mode" in disabled|lab) rm -f "$MONITOR_REQUEST";; esac
+    persist_policy || die "cannot persist policy"
+    rm -f "$STATE" "$RUN/ax53-wan-led.state" || die "cannot retire previous runtime state"
+    case "$mode" in disabled|lab) rm -f "$MONITOR_REQUEST" || die "cannot retire monitor request";; esac
 }
 writers_quiescent() {
     if [ "$1" = diagnostic ]; then
@@ -284,29 +312,47 @@ block() {
     phase=ERROR; reset_samples; action=blocked; save_state
     die "$*"
 }
+# Interpret a complete volatile state record before either the scheduler or
+# a policy consumer trusts its phase and sample count.
+read_runtime_state() {
+    local file="$1" bytes row p n observed decision t first cfg duration extra
+    [ -f "$file" ] && [ ! -L "$file" ] || return 1
+    bytes=$(wc -c < "$file") || return 1
+    [ "$bytes" -gt 0 ] && [ "$bytes" -le 512 ] || return 1
+    IFS= read -r row < "$file" || return 1
+    [ "$bytes" -eq $((${#row}+1)) ] || return 1
+    IFS=' ' read -r p n observed decision t first cfg duration extra <<EOF
+$row
+EOF
+    [ -z "$extra" ] && [ -n "$cfg" ] || return 1
+    # Build17 may have omitted the last duration field.
+    if [ -z "$duration" ]; then
+        [ "$row" = "$p $n $observed $decision $t $first $cfg" ] || return 1
+        duration=0
+    else
+        [ "$row" = "$p $n $observed $decision $t $first $cfg $duration" ] || return 1
+    fi
+    case "$p" in NORMAL|SUSPECT|FAILOVER|RECOVERY|ERROR) ;; *) return 1;; esac
+    case "$n" in ''|0[0-9]*|*[!0-9]*) return 1;; esac
+    case "$duration" in ''|*[!0-9]*) return 1;; esac
+    [ "${#n}" -le 4 ] && [ "${#duration}" -le 5 ] || return 1
+    state_time_valid "$t" && state_time_valid "$first" || return 1
+    LC_ALL=C awk -v since="$first" -v last="$t" 'BEGIN{exit !(since<=last)}' </dev/null || return 1
+    case "$observed" in unknown|healthy|ready|down|degraded|upstream-down|local-reachable|local-unreachable) ;; *) return 1;; esac
+    case "$decision" in none|takeover|return|blocked) ;; *) return 1;; esac
+    printf '%s\n' "$p $n $observed $decision $t $first $cfg $duration"
+}
 load_state() {
+    local row previous_policy previous_duration
     phase=NORMAL count=0 probe=unknown action=none last=0 since=0 probe_duration_ms=0
     policy="$mode:$interval:$fail_samples:$recovery_samples:$auto_return"
-    if [ -f "$STATE" ]; then
-        read -r phase count probe action last since previous_policy previous_duration extra < "$STATE" || die "invalid runtime state"
-        [ -z "${extra:-}" ] || die "invalid runtime state fields"
-        # Never automatically trust a previous state from an older format.
-        [ -n "${last:-}" ] && [ -n "${since:-}" ] && [ -n "${previous_policy:-}" ] || die "old state format requires reconciliation"
-        case "$phase" in NORMAL|SUSPECT|FAILOVER|RECOVERY|ERROR) ;; *) die "invalid phase";; esac
-        case "$count" in ''|0[0-9]*|*[!0-9]*) die "invalid count";; esac
-        [ "${#count}" -le 4 ] || die "invalid count size"
-        case "${previous_duration:-0}" in ''|*[!0-9]*) die "invalid probe duration";; esac
-        [ "${#previous_duration}" -le 5 ] || die "invalid probe duration size"
-        probe_duration_ms=${previous_duration:-0}
-        for number in "$last" "$since"; do
-            state_time_valid "$number" || die "invalid sample time"
-        done
+    if [ -e "$STATE" ] || [ -L "$STATE" ]; then
+        row=$(read_runtime_state "$STATE") || die "invalid runtime state"
+        IFS=' ' read -r phase count probe action last since previous_policy previous_duration <<EOF
+$row
+EOF
+        probe_duration_ms=$previous_duration
         if [ "$previous_policy" != "$policy" ]; then reset_samples; fi
-        awk -v since="$since" -v last="$last" 'BEGIN{exit !(since<=last)}' || die "invalid sample chronology"
-        case "$probe" in unknown|healthy|ready|down|degraded|upstream-down|local-reachable|local-unreachable) ;; *) die "invalid probe state";; esac
-        case "$action" in none|takeover|return|blocked) ;; *) die "invalid action state";; esac
-        # Pre-upgrade recovery samples used healthy for readiness. Never carry
-        # that counter into the new contract or permit a stale manual return.
         if [ "$phase" = RECOVERY ] && [ "$probe" != ready ]; then phase=FAILOVER; reset_samples; fi
     fi
 }
@@ -864,7 +910,11 @@ controller_job_files_valid() (
         case "${entry##*/}" in caller|controller|argv|started|stdout|stderr|result|result.tmp) ;;
             *) return 1;;
         esac
-        [ -f "$entry" ] && [ ! -L "$entry" ] || return 1
+        [ ! -L "$entry" ] || return 1
+        if [ ! -f "$entry" ]; then
+            # result.tmp may disappear during atomic result publication.
+            [ "${entry##*/}" = result.tmp ] && [ ! -e "$entry" ] && [ ! -L "$entry" ] || return 1
+        fi
     done
 )
 
@@ -983,7 +1033,8 @@ controller_submit() {
                 echo "controller restarted; inspect status/journal before retrying" >&2
                 return 75
             fi
-            if [ "$(controller_job_state "$job")" = invalid ]; then
+            if [ "$(controller_job_state "$job")" = invalid ] &&
+                [ "$(controller_job_state "$job")" = invalid ]; then
                 echo "invalid controller request; inspect status/journal before retrying" >&2
                 return 75
             fi
@@ -1370,8 +1421,9 @@ status_snapshot() {
         running=no
         if monitor_active "$mode" || gf_observer_pid "$RUNNER" "$mode" >/dev/null; then running=yes; fi
         printf 'running=%s\nauto_return=%s\n' "$running" "$auto_return"
-        if [ -f "$DATA/gateway-failover/boot-desired.conf" ]; then
-            printf 'desired_mode=%s\n' "$(gf_controller_policy_mode "$DATA/gateway-failover/boot-desired.conf" desired)"
+        if [ -e "$DATA/gateway-failover/boot-desired.conf" ] || [ -L "$DATA/gateway-failover/boot-desired.conf" ]; then
+            desired_mode=$(gf_controller_policy_mode "$DATA/gateway-failover/boot-desired.conf" desired) || desired_mode=invalid
+            printf 'desired_mode=%s\n' "$desired_mode"
         else
             printf 'desired_mode=%s\n' "$mode"
         fi
@@ -2212,9 +2264,7 @@ case "${1:-}" in
         # publication: a power loss must not revive an abandoned auto policy.
         gf_durable_remove "$DATA/gateway-failover/boot-desired.conf"
         # Only policy/volatile state; no L2/L3 mutation and no auto activation.
-        durable_atomic "$CONF" "$(printf 'mode=%s\ninterval=%s\nfail_samples=%s\nrecovery_samples=%s\nauto_return=%s' "$mode" "$interval" "$fail_samples" "$recovery_samples" "$auto_return")" || die "cannot save policy"
-        rm -f "$STATE" "$RUN/ax53-wan-led.state"
-        if [ "$mode" = disabled ]; then rm -f "$MONITOR_REQUEST"; fi
+        save_policy
         ;;
     status)
         # Read-only inspection WITHOUT acquiring ax53-network.lock unless caller
