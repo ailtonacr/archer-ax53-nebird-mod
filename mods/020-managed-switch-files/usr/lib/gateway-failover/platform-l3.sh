@@ -568,10 +568,11 @@ gf_l3_wan_dhcp_identity() {
     pid=$(cat "$GF_RUN/udhcpc.pid" 2>/dev/null) || return 1
     case "$pid" in ''|0*|*[!0-9]*) return 1;; esac
     [ "${#pid}" -le 10 ] && [ "$pid" -gt 1 ] && [ "$pid" -le 2147483647 ] || return 1
-    recorded=$(cat "$GF_RUN/udhcpc.identity" 2>/dev/null) || return 1
-    gf_wan_client_matches "$pid" "$recorded" || return 1
+    recorded=$(gf_owner_record_read "$GF_RUN/udhcpc.identity" 2>/dev/null) || return 1
+    [ "${recorded%% *}" = "$pid" ] &&
+        gf_wan_client_matches "$pid" "$recorded" || return 1
     [ "$(cat "$GF_RUN/udhcpc.pid" 2>/dev/null)" = "$pid" ] &&
-        [ "$(cat "$GF_RUN/udhcpc.identity" 2>/dev/null)" = "$recorded" ] || return 1
+        [ "$(gf_owner_record_read "$GF_RUN/udhcpc.identity" 2>/dev/null)" = "$recorded" ] || return 1
     printf '%s\n' "$recorded"
 }
 
@@ -635,12 +636,14 @@ gf_wan_client_stop() {
 }
 
 gf_l3_wan_dhcp_stop() {
-    local pid id f name found_other=0
-    # Stop the recorded client first, then check for orphaned clients. Keep
-    # ownership and queue records if any verified client cannot be stopped.
-    if id=$(gf_l3_wan_dhcp_identity 2>/dev/null); then
-        pid="${id%% *}"
-        gf_wan_client_stop "$pid" "$id" || return 1
+    local pid id f name found_other=0 recorded=""
+    # A client can outlive its native pidfile, including interrupted startup.
+    # Preserve malformed or ambiguous ownership instead of clearing the
+    # queue on the assumption that a failed identity lookup proves exit.
+    if [ -e "$GF_RUN/udhcpc.identity" ] || [ -L "$GF_RUN/udhcpc.identity" ]; then
+        recorded=$(gf_owner_record_read "$GF_RUN/udhcpc.identity") || return 1
+        pid="${recorded%% *}"
+        gf_wan_client_stop "$pid" "$recorded" || return 1
     fi
     for f in /proc/[0-9]*/comm; do
         [ -r "$f" ] || continue
@@ -664,6 +667,12 @@ gf_l3_wan_dhcp_stop() {
                 return 1
             fi
         done
+    fi
+    if [ -n "$recorded" ]; then
+        [ "$(gf_owner_record_read "$GF_RUN/udhcpc.identity")" = "$recorded" ] &&
+            gf_wan_client_exited "${recorded%% *}" "$recorded" || return 1
+    else
+        [ ! -e "$GF_RUN/udhcpc.identity" ] && [ ! -L "$GF_RUN/udhcpc.identity" ] || return 1
     fi
     rm -f "$GF_RUN/udhcpc.pid" "$GF_RUN/udhcpc.identity" &&
         gf_wan_queue_reset
