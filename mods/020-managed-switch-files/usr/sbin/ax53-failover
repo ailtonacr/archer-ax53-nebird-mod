@@ -78,7 +78,7 @@ read_conf() {
         if [ ! -e "$config_file" ] && [ ! -L "$config_file" ]; then
             config_file="$ETC/gateway-failover/default.conf"
         fi
-    else
+    elif [ ! -e "$config_file" ] && [ ! -L "$config_file" ]; then
         init || die "cannot initialize controller configuration"
     fi
     row=$(gf_controller_policy_read "$config_file") || die "invalid controller configuration"
@@ -1345,9 +1345,12 @@ supervise() {
         if "$0" "tick-$requested" supervised; then
             period_ms=$((delay*1000))
             if [ "$requested" = auto ] && [ "$delay" -eq 1 ] && [ -f "$STATE" ]; then
-                read -r sample_phase sample_count _ < "$STATE" || sample_phase=ERROR
-                case "$sample_count" in ''|*[!0-9]*) sample_count=0;; esac
-                period_ms=$(fo_sample_period_ms "$requested" "$delay" "$sample_phase" "$sample_count")
+                if sample_row=$(read_runtime_state "$STATE"); then
+                    read -r sample_phase sample_count _ <<EOF
+$sample_row
+EOF
+                    period_ms=$(fo_sample_period_ms "$requested" "$delay" "$sample_phase" "$sample_count")
+                fi
             fi
             scheduler_finished=$(monotonic_now_precise)
             scheduler_elapsed=$(gf_mono_diff_ms "$scheduler_started" "$scheduler_finished")

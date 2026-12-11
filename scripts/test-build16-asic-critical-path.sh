@@ -241,7 +241,7 @@ echo "OK: Unified 1-batch 72-line operational scan uses 4 dmesg total & rejects 
         printf '#!/bin/sh\nexit 0\n' > "$tmp/p3-bin/logger"
         chmod +x "$tmp/p3-bin/logger"
 
-        printf 'mode=disabled\n' > "$GF_DATA_ROOT/gateway-failover/config"
+        printf 'mode=disabled\ninterval=1\nfail_samples=3\nrecovery_samples=30\nauto_return=0\n' > "$GF_DATA_ROOT/gateway-failover/config"
         printf 'enabled=1\n' > "$GF_DATA_ROOT/managed-switch/config"
         : > "$GF_DATA_ROOT/gateway-failover/vid1.owner"
 

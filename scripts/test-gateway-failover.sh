@@ -498,7 +498,7 @@ sh "$ROOT/scripts/test-gateway-l3.sh"
 # Source the read-only guard in the fake data root, without touching stock.
 . "$LIB/vendor-guard.sh"
 rm -f "$GF_DATA_ROOT/gateway-failover/journal"
-printf 'mode=disabled\n' > "$GF_DATA_ROOT/gateway-failover/config"
+printf 'mode=disabled\ninterval=1\nfail_samples=3\nrecovery_samples=30\nauto_return=0\n' > "$GF_DATA_ROOT/gateway-failover/config"
 ax53_vendor_allowed
 : > "$GF_DATA_ROOT/gateway-failover/control.profile"
 if ax53_vendor_vlan_allowed; then exit 1; fi
@@ -509,7 +509,7 @@ rm "$GF_DATA_ROOT/gateway-failover/control.pending"
 printf 'pending:takeover\n' > "$GF_DATA_ROOT/gateway-failover/journal"
 if ax53_vendor_allowed; then echo "vendor writer allowed with pending journal" >&2; exit 1; fi
 printf 'stable:NORMAL\n' > "$GF_DATA_ROOT/gateway-failover/journal"
-printf 'mode=auto\n' > "$GF_DATA_ROOT/gateway-failover/config"
+printf 'mode=auto\ninterval=1\nfail_samples=3\nrecovery_samples=30\nauto_return=0\n' > "$GF_DATA_ROOT/gateway-failover/config"
 if ax53_vendor_allowed; then echo "vendor writer allowed in auto" >&2; exit 1; fi
 
 # WAN trial polling uses simulated samples, not hardware or real sleeps.

@@ -128,12 +128,13 @@ end2 = text.index("\nprepare_control_linux()", end)
 Path(sys.argv[2]).write_text(text[start:end2] + "\n")
 PY
 (
+    . "$ROOT/mods/020-managed-switch-files/usr/lib/gateway-failover/process-lock.sh"
     . "$tmp/gates.sh"
     GF_RUN_ROOT="$tmp/gate-run" DATA="$tmp/gate-data" GF_CONTROL_VID=99
     mkdir -p "$GF_RUN_ROOT/ax53-network.lock" "$DATA/../managed-switch" "$DATA"
     printf '12345 999\n' > "$GF_RUN_ROOT/ax53-network.lock/owner"
     printf '12345 999\n' > "$GF_RUN_ROOT/gateway-failover.arm.pending"
-    printf 'mode=lab\n' > "$DATA/config"
+    printf 'mode=lab\ninterval=1\nfail_samples=3\nrecovery_samples=30\nauto_return=0\n' > "$DATA/config"
     printf 'pending:takeover\n' > "$DATA/journal"
     gf_lock_owned_by_ancestor() { :; }
     gf_lock_state() { echo absent; }
@@ -153,7 +154,7 @@ PY
     vid1_maintenance_gate restore-fallback
     printf 'stable:FAILOVER\n' > "$DATA/journal"
     if vid1_maintenance_gate restore-fallback; then exit 1; fi
-    printf 'mode=observe\n' > "$DATA/config"
+    printf 'mode=observe\ninterval=1\nfail_samples=3\nrecovery_samples=30\nauto_return=0\n' > "$DATA/config"
     printf 'stable:NORMAL\n' > "$DATA/journal"
     control_maintenance_gate install
     printf '99999 1\n' > "$GF_RUN_ROOT/gateway-failover.arm.pending"

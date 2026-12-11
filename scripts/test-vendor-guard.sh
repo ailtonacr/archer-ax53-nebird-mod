@@ -13,7 +13,7 @@ m="$GF_DATA_ROOT/managed-switch/config"
 r="$GF_RUN_ROOT/gateway-failover.vendor"
 mkdir -p "$d" "$GF_DATA_ROOT/managed-switch" "$GF_RUN_ROOT"
 ax53_vendor_allowed
-printf 'mode=disabled\n' > "$d/config"
+printf 'mode=disabled\ninterval=1\nfail_samples=3\nrecovery_samples=30\nauto_return=0\n' > "$d/config"
 printf 'enabled=0\n' > "$m"
 ax53_vendor_allowed
 for f in "$d/control.profile" "$d/control.pending" "$d/vid1.pending" "$d/config" "$m"; do
