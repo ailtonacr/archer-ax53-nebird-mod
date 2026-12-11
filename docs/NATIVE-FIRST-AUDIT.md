@@ -1,6 +1,6 @@
-# Native-first audit — Build19 candidate
+# Native-first audit — Build18 (single candidate)
 
-Scope: source snapshot 6b82861 plus Build19 commits 2a83d4e and e2882d7.
+Historical inventory baseline: source snapshot 6b82861 plus former experimental commits 2a83d4e and e2882d7. Current scope is Build18 only; see closure section below.
 This is static source evidence, not live hardware qualification. No change to
 the active Build17 firmware. Counts exclude generated packaging artifacts and
 are not dynamic call counts.
@@ -79,8 +79,8 @@ and shell function dispatch still require contract tests.
 ## Gates
 
 Build18 physical qualification is still required before accelerated
-production transitions. Build19 is a separate candidate branch; not a
-production deployment. No claim of a complete dynamic call graph, hardware
+production transitions. The former Build19 branch is historical; all changes
+belong to Build18, not a production deployment. No claim of a complete dynamic call graph, hardware
 qualification, or equivalent stock service lifecycle.
 
 ## Static dependency graph (consumer to referenced module)
@@ -140,3 +140,32 @@ Canonical rule stream, candidate per-table noflush application and scoped compen
 are implemented in d5dcec9, 605a523 and bd6ed6d. The existing backend remains selected.
 No cross-table atomicity claim. If ownership or compensation cannot be proved, do not
 enable forwarding or automatically fall back to the imperative backend.
+
+## Build18 — dispatch and packaging closure (209d3c1)
+
+The frozen-source audit now runs during preparation and independent
+verification. It checks 51 source-to-image mappings, complete runtime library
+membership and commissioning coverage, and the following literal boundaries:
+29 CLI calls, 38 adapter verbs, 71 platform verbs, 32 transition steps and
+25 qualification calls. The missing CLI verify-fenced forwarding edge was
+corrected without changing platform preflight or the fenced readback itself.
+
+Indirect calls reviewed in the runtime:
+
+| Boundary | Source of command | Existing constraint |
+| --- | --- | --- |
+| CLI transition | direction / verify-direction | takeover or return, with corresponding verify verb |
+| CLI reconcile | verification / verify | verify-return, verify-takeover; existing journal-specific recovery checks |
+| CLI maintenance | positional command | enclosing VID1, control Linux and control boot case arms |
+| Adapter | positional command | explicit adapter case arms; plan is handled locally |
+| Platform | platform / dispatch_step | ordered transition steps and explicitly enumerated outer commands |
+| Qualification | QUAL / gf_qual | same bq_dispatch contract for external and sourceable implementations |
+| OpenWrt | install-files.sh, health.cgi, health-monitor.sh, init | control-profile, platform-l3, control-runtime, legacy auth/handler, native gf-health binary |
+| Stock integration | init, hotplug, patched vendor guards and private LED shim | package and commission inventory; native service ownership retained |
+
+The literal checker is deliberately bounded to the known dispatch syntax.
+It is not a general shell interpreter or dynamic call-graph proof. Changes
+to dispatch syntax require updating the checker and reviewing the
+corresponding indirect calls. Graphify is supplementary, not the authority.
+Historical module line counts above are not current metrics. No module was
+removed solely on graph degree; OpenWrt and Build17 rollback remain intact.
