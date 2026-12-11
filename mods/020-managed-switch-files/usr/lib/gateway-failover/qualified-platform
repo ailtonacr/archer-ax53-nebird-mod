@@ -158,7 +158,7 @@ wan_trial_evidence_fresh() {
     [ "${GF_TXN_ASIC_STATE:-}" = wan-test ] || return 1
     gf_journal_is "$DATA/journal" pending:return || return 1
     gf_lock_owned_by_ancestor "$RUN/ax53-network.lock" || return 1
-    lock_owner=$(cat "$RUN/ax53-network.lock/owner" 2>/dev/null || :)
+    lock_owner=$(gf_owner_record_read "$RUN/ax53-network.lock/owner" 2>/dev/null || :)
     [ -n "$lock_owner" ] && [ "${GF_TXN_WAN_TRIAL_OWNER:-}" = "$ctrl:pending:return:$lock_owner" ] || return 1
     now=$(gf_poll_now 2>/dev/null || :)
     LC_ALL=C awk -v t0="${GF_TXN_WAN_TRIAL_TS:-}" -v t1="$now" 'BEGIN {
@@ -295,10 +295,15 @@ rtl_write_commands() (
 rtl_write() {
     local node="$1"
     shift
+    # The native writer runs in a subshell to scope flock. Invalidate
+    # observations in this caller before a write attempt, including
+    # failed or partially applied operations.
+    rtl_invalidate_asic
     rtl_write_commands single "$node" "$*"
 }
 
 rtl_write_batch() {
+    rtl_invalidate_asic
     rtl_write_commands batch "$@"
 }
 
@@ -854,7 +859,7 @@ case "$1" in
             { rtl_invalidate_asic; return 1; }
         GF_TXN_ASIC_STATE=wan-test
         local _trial_owner="" _trial_ts=""
-        _trial_owner=$(cat "$RUN/ax53-network.lock/owner" 2>/dev/null || :)
+        _trial_owner=$(gf_owner_record_read "$RUN/ax53-network.lock/owner" 2>/dev/null || :)
         _trial_ts=$(gf_poll_now 2>/dev/null || :)
         if [ -n "$_trial_owner" ] && [ -n "$_trial_ts" ]; then
             GF_TXN_WAN_TRIAL_OWNER="$control:pending:return:$_trial_owner"
