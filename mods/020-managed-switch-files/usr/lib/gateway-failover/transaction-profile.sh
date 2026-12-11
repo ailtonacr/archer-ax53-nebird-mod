@@ -63,7 +63,7 @@ gf_transaction_matches() {
 # had not yet run or platform.conf was updated from static WAN to DHCP), while
 # still rejecting symlinks, missing/corrupt configs, or invalid boot UUIDs.
 gf_recovery_profiles_valid() {
-    local d="$1"
+    local d="$1" f
     gf_txn_regular "$d/board.conf" &&
         gf_txn_regular "$d/platform.conf" &&
         gf_txn_regular "$d/../managed-switch/config" || return 1
@@ -138,6 +138,25 @@ gf_transaction_snapshot() (
         gf_durable_install "$stage/transaction.seal" "$d/transaction.seal" &&
         gf_transaction_matches "$d"
 )
+# Recovery markers must be canonical records. Reject truncated, extra-line,
+# symlink and unbounded input before evaluating any recovery predicate.
+gf_transaction_step_read() {
+    local file="$1" record bytes step journal extra
+    gf_txn_regular "$file" || return 1
+    bytes=$(wc -c < "$file") || return 1
+    [ "$bytes" -ge 17 ] && [ "$bytes" -le 82 ] || return 1
+    IFS= read -r record < "$file" || return 1
+    [ "$bytes" -eq $((${#record}+1)) ] || return 1
+    IFS=' ' read -r journal step extra <<EOF
+$record
+EOF
+    [ -z "$extra" ] && [ "$record" = "$journal $step" ] || return 1
+    case "$journal" in pending:takeover|pending:return) ;; *) return 1;; esac
+    case "$step" in ''|*[!a-z0-9-]*) return 1;; esac
+    [ "${#step}" -le 64 ] || return 1
+    printf '%s\n' "$record"
+}
+
 gf_transaction_step_record() (
     umask 077
     local d="$1" step="$2" journal file
@@ -156,13 +175,14 @@ gf_transaction_step_record() (
         gf_durable_install "$tmp" "$file" && {
         tmp=""
         trap - EXIT HUP INT TERM
-        [ "$(cat "$file")" = "$journal $step" ]
+        [ "$(gf_transaction_step_read "$file")" = "$journal $step" ]
     }
 )
 
 gf_fallback_pending_state_valid() {
     local d="$1" current="$2" mode="${3:-reset-gate}"
     local journal previous_boot digest owner pending step cbytes cval
+    case "$mode" in reset-gate|pre-phy) ;; *) return 1;; esac
     journal=$(gf_journal_read "$d/journal") || return 1
     case "$journal" in stable:FAILOVER|pending:takeover|pending:return) ;; *) return 1;; esac
     previous_boot=$(gf_boot_id_read "$d/transaction.boot") || return 1
@@ -176,7 +196,7 @@ gf_fallback_pending_state_valid() {
     if [ "$5" = "$current" ]; then
         [ "$mode" = reset-gate ] && [ "$journal" = pending:takeover ] || return 1
     elif [ "$5" != "$previous_boot" ]; then
-        step=$(cat "$d/transaction.step" 2>/dev/null) || step=""
+        step=$(gf_transaction_step_read "$d/transaction.step") || return 1
         case "$journal:$step" in
             'pending:takeover:pending:takeover reset-vid1-start'|\
             'pending:takeover:pending:takeover reset-normalize-fence'|\
@@ -206,7 +226,7 @@ gf_fallback_pending_state_valid() {
             [ "$5" != "$current" ] || return 1
         fi
         if [ "$5" != "$current" ] && [ "$5" != "$previous_boot" ]; then
-            case "$(cat "$d/transaction.step" 2>/dev/null)" in
+            case "$(gf_transaction_step_read "$d/transaction.step")" in
                 'pending:takeover reset-vid1-start'|'pending:takeover reset-direct-fallback'|\
                 'pending:takeover reset-normalize-fence'|'pending:takeover reset-fence'|\
                 'pending:takeover reset-enable-local-wan'|'pending:takeover reset-close-wan-test') ;;

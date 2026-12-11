@@ -693,7 +693,7 @@ case "$1" in
         fi
         if ! fallback_boot_gate pending:takeover dns-only; then
             local _pstep=""
-            _pstep=$(cat "$DATA/transaction.step" 2>/dev/null || :)
+            _pstep=$(gf_transaction_step_read "$DATA/transaction.step" 2>/dev/null || :)
             gf_lock_owned_by_ancestor "$RUN/ax53-network.lock" &&
                 gf_journal_is "$DATA/journal" pending:takeover && profile_matches &&
                 gf_boot_id_changed "$DATA/transaction.boot" &&
@@ -742,7 +742,7 @@ case "$1" in
             return 1
         fi
         local _pstep=""
-        _pstep=$(cat "$DATA/transaction.step" 2>/dev/null || :)
+        _pstep=$(gf_transaction_step_read "$DATA/transaction.step" 2>/dev/null || :)
         case "$_pstep" in
             'pending:takeover promote-fallback-dhcp'|'pending:takeover rebuild-fallback-l3-dns-only'|'pending:takeover rebuild-fallback-l3')
                 gf_l3_recover && dispatch_step rebuild-fallback-l3;;
@@ -771,7 +771,7 @@ case "$1" in
         fi
         if ! fallback_boot_gate pending:takeover full; then
             local _pstep=""
-            _pstep=$(cat "$DATA/transaction.step" 2>/dev/null || :)
+            _pstep=$(gf_transaction_step_read "$DATA/transaction.step" 2>/dev/null || :)
             gf_lock_owned_by_ancestor "$RUN/ax53-network.lock" &&
                 gf_journal_is "$DATA/journal" pending:takeover && profile_matches &&
                 gf_boot_id_changed "$DATA/transaction.boot" &&
@@ -821,7 +821,7 @@ case "$1" in
                 # lost WAN lease; fresh takeover or compensation cannot.
                 { gf_journal_is "$DATA/journal" stable:FAILOVER || {
                     gf_journal_is "$DATA/journal" pending:takeover &&
-                    [ "$(cat "$DATA/transaction.step" 2>/dev/null || :)" = "pending:takeover promote-fallback-dhcp" ] &&
+                    [ "$(gf_transaction_step_read "$DATA/transaction.step" 2>/dev/null || :)" = "pending:takeover promote-fallback-dhcp" ] &&
                     gf_boot_id_changed "$DATA/transaction.boot" &&
                     gf_fallback_dhcp_wait_ready
                 }; } && gf_l3_verify_lease_lost full
