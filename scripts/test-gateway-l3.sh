@@ -138,6 +138,21 @@ sed '/^-A AX53GF_/d' "$tmp/filter.good" > "$tmp/filter"
 sed '/^-A AX53GF_/d' "$tmp/nat.good" > "$tmp/nat"
 if gf_firewall_verify; then fail "empty chains accepted"; fi
 cp "$tmp/filter.good" "$tmp/filter"; cp "$tmp/nat.good" "$tmp/nat"
+gf_firewall_partial_owned || fail "complete rules not owned"
+sed '/^-A AX53GF_IN /d' "$tmp/filter.good" > "$tmp/filter"
+gf_firewall_partial_owned || fail "partial owned rules rejected"
+printf '%s\n' '-A OUTPUT -j AX53GF_IN' >> "$tmp/filter"
+if gf_firewall_partial_owned; then fail "foreign reference accepted"; fi
+cp "$tmp/filter.good" "$tmp/filter"
+printf '%s\n' '-N AX53GF_UNKNOWN' >> "$tmp/filter"
+if gf_firewall_partial_owned; then fail "unknown chain accepted"; fi
+cp "$tmp/filter.good" "$tmp/filter"
+printf '%s\n' '-A AX53GF_IN -i eth1.4094 -m state --state ESTABLISHED,RELATED -j ACCEPT' >> "$tmp/filter"
+if gf_firewall_partial_owned; then fail "duplicate equivalent rule accepted"; fi
+cp "$tmp/filter.good" "$tmp/filter"
+printf '%s\n' '-N AX53GF_IN' >> "$tmp/nat"
+if gf_firewall_partial_owned; then fail "wrong table chain accepted"; fi
+cp "$tmp/nat.good" "$tmp/nat"
 sed '/MASQUERADE/d' "$tmp/nat.good" > "$tmp/nat"
 if gf_firewall_verify; then fail "missing NAT accepted"; fi
 cp "$tmp/nat.good" "$tmp/nat"

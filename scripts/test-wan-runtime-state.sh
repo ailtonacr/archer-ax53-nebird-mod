@@ -1,0 +1,55 @@
+#!/bin/sh
+# Unit fixture: model the native readers, never touch host network state.
+set -eu
+ROOT=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
+. "$ROOT/mods/020-managed-switch-files/usr/lib/gateway-failover/platform-l3.sh"
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+GF_RUN="$tmp/run"
+GF_WAN_MODE=dhcp
+GF_CLOCK_FILE="$tmp/clock"
+mkdir -p "$GF_RUN/dhcp-events"
+printf '1.00 0.00\n' > "$GF_CLOCK_FILE"
+gf_l3_wan_dhcp_identity() { [ -f "$tmp/client" ] && printf '111 222\n'; }
+gf_ip() {
+    case "$*" in
+        '-4 addr show dev eth1.4094') cat "$tmp/wan";;
+        '-4 rule show') cat "$tmp/rules";;
+        '-4 route show table 203') cat "$tmp/routes";;
+        *) return 99;;
+    esac
+}
+state() {
+    result=$(gf_wan_runtime_state)
+    [ "$result" = "$1" ] || { echo "expected $1, got $result" >&2; exit 1; }
+}
+: > "$tmp/wan"; : > "$tmp/routes"
+printf '0: from all lookup local\n32766: from all lookup main\n32767: from all lookup default\n' > "$tmp/rules"
+state client-lost
+: > "$tmp/client"
+state acquiring
+printf '10303: from 172.24.0.0/24 lookup 203\n' >> "$tmp/rules"
+state unleased-kernel-drift
+printf '172.24.0.0/24 dev br-lan scope link\n' > "$tmp/routes"
+state acquiring
+gf_wan_applied_save 192.168.0.90 24 192.168.0.1 "" 120
+state lease-kernel-drift
+printf 'inet 192.168.0.90/24 scope global eth1.4094\n' > "$tmp/wan"
+printf '10304: from 192.168.0.90/32 lookup 203\n' >> "$tmp/rules"
+printf '%s\n' '192.168.0.0/24 dev eth1.4094 scope link' 'default via 192.168.0.1 dev eth1.4094' >> "$tmp/routes"
+state leased
+: > "$GF_RUN/wan.lease"
+state legacy-lease-record
+rm "$GF_RUN/wan.lease"
+: > "$GF_RUN/dhcp-events/ev-00000001"
+state events
+rm "$GF_RUN/dhcp-events/ev-00000001"
+printf 'bad\n' > "$GF_RUN/dhcp-events/.seq"
+state invalid-queue
+rm "$GF_RUN/dhcp-events/.seq"
+: > "$GF_RUN/wan.reconcile"
+state reconcile
+rm "$GF_RUN/wan.reconcile"
+printf '120.00 0.00\n' > "$GF_CLOCK_FILE"
+state lease-invalid
+echo 'OK: WAN runtime state classification with private kernel readers'

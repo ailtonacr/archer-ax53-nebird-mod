@@ -890,11 +890,6 @@ EOF
 # Derive one lease lifecycle state from the actual records and native client.
 # Read only: callers retain the exclusive gateway lock for recovery.
 # A missing applied record is normal only while no WAN resources remain.
-gf_wan_applied_invalid() (
-    [ -e "$GF_RUN/wan.applied" ] || [ -L "$GF_RUN/wan.applied" ] || return 1
-    ! gf_wan_applied_load
-)
-
 gf_wan_queue_state() {
     local qdir="$GF_RUN/dhcp-events" event pending=0 seq
     if [ -L "$qdir" ]; then printf '%s\n' invalid; return 0; fi
@@ -937,7 +932,7 @@ gf_wan_queue_state() {
 # In the lease acquisition window, the owned LAN rule/route can still be
 # present but the WAN address, WAN source rule and default route must not be.
 gf_wan_unleased_kernel_verify() {
-    local rules routes entry
+    local rules routes entry expected=0
     gf_wan_ipv4_empty || return 1
     rules=$(gf_rules_read) || return 1
     routes=$(gf_table_read) || return 1
@@ -947,12 +942,13 @@ gf_wan_unleased_kernel_verify() {
     entry=$(gf_rule_at "$rules" "$GF_RULE") || return 1
     if [ -n "$entry" ]; then
         gf_rule_matches "$entry" "$GF_RULE" "$GF_NET" || return 1
+        expected=1
     fi
-    printf '%s\n' "$routes" | awk -v lan="$GF_LAN" -v net="$GF_NET" '
+    printf '%s\n' "$routes" | awk -v lan="$GF_LAN" -v net="$GF_NET" -v expected="$expected" '
         NF==0 {next}
         NF==5 && $1==net && $2=="dev" && $3==lan && $4=="scope" && $5=="link" {n++;next}
         {bad=1}
-        END {exit !(n<=1&&!bad)}'
+        END {exit !(n==expected&&!bad)}'
 }
 
 gf_wan_runtime_state() (
@@ -966,15 +962,14 @@ gf_wan_runtime_state() (
         echo client-lost
     elif [ "$queue" = pending ]; then
         echo events
-    elif gf_wan_applied_invalid; then
-        echo lease-invalid
     elif [ -e "$GF_RUN/wan.lease" ] || [ -L "$GF_RUN/wan.lease" ]; then
         echo legacy-lease-record
     elif [ -e "$GF_RUN/wan.applied" ] || [ -L "$GF_RUN/wan.applied" ]; then
-        # A lease receipt proves publication, not continued kernel state.
-        # Never label a partially missing address or route as healthy.
-        if gf_wan_applied_load &&
-            gf_wan_addr_exact "$GF_WAN_IP/$GF_WAN_PREFIX" &&
+        # Load one canonical record. Distinguish an invalid receipt from
+        # a valid receipt whose associated kernel resources have drifted.
+        if ! gf_wan_applied_load; then
+            echo lease-invalid
+        elif gf_wan_addr_exact "$GF_WAN_IP/$GF_WAN_PREFIX" &&
             gf_routing_verify current; then
             echo leased
         else
