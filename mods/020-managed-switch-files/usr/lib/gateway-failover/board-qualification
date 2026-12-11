@@ -235,7 +235,7 @@ native_off() {
 # Verify that all present table 203 routes, 10303/10304 rules, and AX53GF_*
 # chains belong to the controller — even if wan.applied was deleted or lost!
 owned_rules() {
-    local rules route filter nat entry rule
+    local rules route entry rule
     if [ "$GF_WAN_MODE" = dhcp ]; then
         GF_WAN_IP="" GF_WAN_PREFIX="" GF_WAN_NET="" GF_UPSTREAM=""
         gf_wan_applied_load 2>/dev/null || :
@@ -273,30 +273,7 @@ owned_rules() {
             NF==5 && $1==net && $2=="dev" && $3==lan && $4=="scope" && $5=="link" {if(seen["lan"]++)bad=1;next}
             {bad=1}END{exit bad}' || return 1
     fi
-    filter=$(gf_ipt -t filter -S) || return 1
-    nat=$(gf_ipt -t nat -S) || return 1
-    printf '%s\n%s\n' "$filter" "$nat" | awk -v lan="$GF_LAN" -v wan="$GF_WAN" -v gw="$GF_GW" -v net="$GF_NET" -v alias="$GF_LEGACY_DNS" '
-        BEGIN {
-            a["-A AX53GF_IN -i " wan " -m state --state RELATED,ESTABLISHED -j ACCEPT"]=1
-            a["-A AX53GF_IN -i " wan " -m state --state ESTABLISHED,RELATED -j ACCEPT"]=1
-            a["-A AX53GF_IN -i " wan " -j DROP"]=1
-            a["-A AX53GF_IN -d " gw "/32 -i " lan " -p udp -m udp --dport 53 -j ACCEPT"]=1
-            a["-A AX53GF_IN -d " gw "/32 -i " lan " -p tcp -m tcp --dport 53 -j ACCEPT"]=1
-            if(alias!=""){
-                a["-A AX53GF_IN -d " alias "/32 -i " lan " -p udp -m udp --dport 53 -j ACCEPT"]=1
-                a["-A AX53GF_IN -d " alias "/32 -i " lan " -p tcp -m tcp --dport 53 -j ACCEPT"]=1
-            }
-            a["-A AX53GF_IN -i " lan " -p udp -m udp --dport 67 -j ACCEPT"]=1
-            a["-A AX53GF_IN -j RETURN"]=1
-            a["-A AX53GF_FWD -s " net " -i " lan " -o " wan " -j ACCEPT"]=1
-            a["-A AX53GF_FWD -d " net " -i " wan " -o " lan " -m state --state RELATED,ESTABLISHED -j ACCEPT"]=1
-            a["-A AX53GF_FWD -d " net " -i " wan " -o " lan " -m state --state ESTABLISHED,RELATED -j ACCEPT"]=1
-            a["-A AX53GF_FWD -j DROP"]=1
-            a["-A AX53GF_NAT -s " net " -o " wan " -j MASQUERADE"]=1
-            a["-A INPUT -j AX53GF_IN"]=1;a["-A FORWARD -j AX53GF_FWD"]=1;a["-A POSTROUTING -j AX53GF_NAT"]=1
-        }
-        $1=="-A" && /AX53GF_/ {if(!a[$0]||seen[$0]++)bad=1}
-        END{exit bad}'
+    gf_firewall_partial_owned
 }
 
 primary_forwarding() {

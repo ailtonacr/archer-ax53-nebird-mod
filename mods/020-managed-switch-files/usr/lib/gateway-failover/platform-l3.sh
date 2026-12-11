@@ -896,11 +896,31 @@ gf_wan_applied_invalid() (
 )
 
 gf_wan_queue_state() {
-    local qdir="$GF_RUN/dhcp-events" event pending=0
+    local qdir="$GF_RUN/dhcp-events" event pending=0 seq
     if [ -L "$qdir" ]; then printf '%s\n' invalid; return 0; fi
     if [ ! -e "$qdir" ]; then printf '%s\n' empty; return 0; fi
     if [ ! -d "$qdir" ] || [ ! -r "$qdir" ] || [ ! -x "$qdir" ]; then
         printf '%s\n' invalid
+        return 0
+    fi
+    # The publisher uses atomic rename for the generation counter.
+    # Reject unreadable or exhausted generations instead of treating
+    # an empty queue as healthy while future callbacks cannot publish.
+    if [ -e "$qdir/.seq" ] || [ -L "$qdir/.seq" ]; then
+        if [ ! -f "$qdir/.seq" ] || [ -L "$qdir/.seq" ] ||
+            ! seq=$(cat "$qdir/.seq"); then
+            echo invalid
+            return 0
+        fi
+        case "$seq" in ''|0*|*[!0-9]*) echo invalid; return 0;; esac
+        if [ "${#seq}" -gt 8 ] || [ "$seq" -ge 99999999 ]; then
+            echo invalid
+            return 0
+        fi
+    fi
+    if [ -L "$qdir/.seq.lock" ] ||
+        { [ -e "$qdir/.seq.lock" ] && [ ! -f "$qdir/.seq.lock" ]; }; then
+        echo invalid
         return 0
     fi
     for event in "$qdir"/ev-*; do
@@ -948,8 +968,18 @@ gf_wan_runtime_state() (
         echo events
     elif gf_wan_applied_invalid; then
         echo lease-invalid
+    elif [ -e "$GF_RUN/wan.lease" ] || [ -L "$GF_RUN/wan.lease" ]; then
+        echo legacy-lease-record
     elif [ -e "$GF_RUN/wan.applied" ] || [ -L "$GF_RUN/wan.applied" ]; then
-        echo leased
+        # A lease receipt proves publication, not continued kernel state.
+        # Never label a partially missing address or route as healthy.
+        if gf_wan_applied_load &&
+            gf_wan_addr_exact "$GF_WAN_IP/$GF_WAN_PREFIX" &&
+            gf_routing_verify current; then
+            echo leased
+        else
+            echo lease-kernel-drift
+        fi
     elif gf_wan_unleased_kernel_verify; then
         echo acquiring
     else
@@ -975,7 +1005,7 @@ gf_wan_service_runtime() {
     case "$state" in
         static|leased|acquiring) return 0;;
         invalid-queue) return 1;;
-        reconcile|client-lost|lease-invalid|unleased-kernel-drift)
+        reconcile|client-lost|lease-invalid|unleased-kernel-drift|lease-kernel-drift|legacy-lease-record)
             gf_wan_restart_acquisition || return 1;;
         events) ;;
         *) return 1;;
@@ -985,7 +1015,7 @@ gf_wan_service_runtime() {
     # Failed partial apply retains its reconcile evidence for the next tick.
     state=$(gf_wan_runtime_state) || return 1
     case "$state" in
-        lease-invalid|unleased-kernel-drift)
+        lease-invalid|unleased-kernel-drift|lease-kernel-drift|legacy-lease-record)
             gf_wan_restart_acquisition || return 1;;
         invalid-queue|reconcile|client-lost) return 1;;
         static|leased|acquiring|events) ;;
@@ -1680,6 +1710,43 @@ gf_hook_first() {
     [ "$first" = "-A $parent -j $chain" ]
 }
 
+# Recovery may encounter a partially installed firewall. Verify only
+# known declarations and a subset of the canonical rules, including table
+# identity; a foreign jump or duplicate normalized rule is never owned.
+# Unlike the stable verifier, missing rules and hook positions are allowed.
+gf_firewall_partial_owned() {
+    local table listing plan
+    plan=$(gf_firewall_operations) || return 1
+    [ -n "$plan" ] || return 1
+    for table in filter nat; do
+        listing=$(gf_ipt -t "$table" -S) || return 1
+        printf '%s\n' "$listing" | LC_ALL=C awk -v table="$table" -v plan="$plan" '
+            BEGIN {
+                n=split(plan,rows,"\n")
+                for(i=1;i<=n;i++){
+                    nf=split(rows[i],f," ")
+                    if(f[1]!=table)continue
+                    if(f[2]=="-N" && nf==3){
+                        chains[f[3]]=1
+                        allowed["-N " f[3]]=1
+                    } else if(f[2]=="-A" && (f[3] in chains)){
+                        row=rows[i];sub(/^[^ ]+ /,"",row);allowed[row]=1
+                    } else if(f[2]=="-I" && nf==6 && f[5]=="-j" && (f[6] in chains)){
+                        allowed["-A " f[3] " -j " f[6]]=1
+                    } else bad=1
+                }
+                for(c in chains)count++
+                if(count!=(table=="filter"?2:1))bad=1
+            }
+            /AX53GF_/ {
+                row=$0
+                gsub(/RELATED,ESTABLISHED/,"ESTABLISHED,RELATED",row)
+                if(!(row in allowed) || seen[row]++)bad=1
+            }
+            END{exit bad}' || return 1
+    done
+}
+
 # Compare native -S output to the same canonical definition that supplies
 # both apply backends. Readback remains independent kernel evidence; reject
 # missing/duplicate chains, extra rules or foreign jump/goto references.
@@ -1698,15 +1765,15 @@ gf_firewall_verify() {
                     nf=split(line,f," ")
                     if(f[1]!=table)continue
                     c=f[3]
-                    if(f[2]=="-N" && nf==3){owned[c]++;next}
+                    if(f[2]=="-N" && nf==3){owned[c]++;continue}
                     if(f[2]=="-A" && (c in owned)){
                         sub(/^[^ ]+ -A [^ ]+ /,"",line)
                         want[c,++total[c]]=line
-                        next
+                        continue
                     }
                     if(f[2]=="-I" && nf==6 && f[4]~/^[1-9][0-9]*$/ &&
                        f[5]=="-j" && (f[6] in owned)){
-                        parent[f[6]]=c;position[c]=f[4]+0;hooks[f[6]]++;next
+                        parent[f[6]]=c;position[c]=f[4]+0;hooks[f[6]]++;continue
                     }
                     bad=1
                 }
