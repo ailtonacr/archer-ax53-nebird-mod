@@ -153,24 +153,42 @@ gf_identity() {
 }
 # The same exact owner record is used for directory locks and arming freeze.
 # Never open a symlink, FIFO, device or unbounded malformed record.
+gf_owner_record_read() (
+    local file="$1" raw pid start extra bytes
+    [ -f "$file" ] && [ ! -L "$file" ] || return 1
+    exec 7<"$file" || return 1
+    [ -f /proc/self/fd/7 ] || return 1
+    bytes=$(wc -c < /proc/self/fd/7) || return 1
+    [ "$bytes" -gt 0 ] && [ "$bytes" -le 32 ] || return 1
+    IFS= read -r raw <&7 || return 1
+    IFS=' ' read -r pid start extra <<EOF
+$raw
+EOF
+    case "$pid" in ''|0*|*[!0-9]*) return 1;; esac
+    case "$start" in ''|0*|*[!0-9]*) return 1;; esac
+    [ -z "$extra" ] && [ "${#pid}" -le 10 ] &&
+        [ "$pid" -gt 1 ] && [ "$pid" -le 2147483647 ] &&
+        [ "${#start}" -le 20 ] || return 1
+    [ "$raw" = "$pid $start" ] && [ "$bytes" -eq $((${#raw}+1)) ] || return 1
+    printf '%s\n' "$raw"
+)
+
 gf_owner_state() {
-    local file="$1" raw pid start extra current bytes canonical
+    local file="$1" raw pid start current state
     [ -e "$file" ] || [ -L "$file" ] || { echo absent; return; }
-    [ -f "$file" ] && [ ! -L "$file" ] || { echo unknown; return; }
-    bytes=$(wc -c 2>/dev/null < "$file") || { echo unknown; return; }
-    [ "$bytes" -le 32 ] || { echo unknown; return; }
-    IFS= read -r raw 2>/dev/null < "$file" || { echo unknown; return; }
-    set -- $raw
-    pid=${1:-} start=${2:-} extra=${3:-}
-    case "$pid" in ''|0*|*[!0-9]*) echo unknown; return;; esac
-    case "$start" in ''|0*|*[!0-9]*) echo unknown; return;; esac
-    [ -z "$extra" ] && [ "${#pid}" -le 10 ] && [ "$pid" -gt 1 ] && [ "$pid" -le 2147483647 ] && [ "${#start}" -le 20 ] || { echo unknown; return; }
-    canonical=$((${#pid} + ${#start} + 2))
-    [ "$bytes" -eq "$canonical" ] && [ "$raw" = "$pid $start" ] || { echo unknown; return; }
+    raw=$(gf_owner_record_read "$file") || { echo unknown; return; }
+    pid=${raw%% *}
+    start=${raw#* }
     if current=$(gf_proc_start "$pid"); then
-        if [ "$current" = "$start" ]; then echo live; else echo stale; fi
-    elif [ ! -d "/proc/$pid" ]; then echo stale
-    else echo unknown
+        if [ "$current" = "$start" ]; then state=live; else state=stale; fi
+    elif [ ! -d "/proc/$pid" ]; then state=stale
+    else state=unknown
+    fi
+    # Never classify a replacement owner by the preceding owner's PID.
+    if [ "$(gf_owner_record_read "$file" 2>/dev/null || :)" = "$raw" ]; then
+        echo "$state"
+    else
+        echo unknown
     fi
 }
 gf_lock_state() (
@@ -196,7 +214,8 @@ gf_lock_state() (
 gf_lock_release() {
     local dir="$1" identity
     identity=$(gf_identity "$$") || return 1
-    [ "$(gf_lock_state "$dir")" = live ] && [ "$(cat "$dir/owner" 2>/dev/null)" = "$identity" ] || return 1
+    [ "$(gf_lock_state "$dir")" = live ] &&
+        [ "$(gf_owner_record_read "$dir/owner" 2>/dev/null)" = "$identity" ] || return 1
     rm -f "$dir/owner" && rmdir "$dir"
 }
 gf_lock_acquire() {
@@ -214,12 +233,14 @@ gf_lock_acquire() {
     fi
 }
 gf_lock_recover_stale() {
-    local dir="$1"
-    case "$(gf_lock_state "$dir")" in
-        absent) return 0;;
-        stale) rm -f "$dir/owner" && rmdir "$dir";;
-        *) return 1;;
-    esac
+    local dir="$1" owner
+    [ -e "$dir" ] || [ -L "$dir" ] || return 0
+    owner=$(gf_owner_record_read "$dir/owner") || return 1
+    [ "$(gf_lock_state "$dir")" = stale ] &&
+        [ "$(gf_owner_record_read "$dir/owner")" = "$owner" ] || return 1
+    # The caller still must own the maintenance guard and confirm
+    # quiescence of all descendants. Stale PID alone is insufficient.
+    rm -f "$dir/owner" && rmdir "$dir"
 }
 gf_observer_pid() {
     local dir="$1" pid start extra current verb
@@ -252,12 +273,14 @@ gf_proc_parent() {
     printf '%s\n' "$2"
 }
 gf_lock_owned_by_ancestor() {
-    local dir="$1" pid start extra current="$$" depth=0 parent
+    local dir="$1" pid start raw current="$$" depth=0 parent
     [ "$(gf_lock_state "$dir")" = live ] || return 1
-    read -r pid start extra < "$dir/owner" || return 1
+    raw=$(gf_owner_record_read "$dir/owner") || return 1
+    pid=${raw%% *}; start=${raw#* }
     while [ "$current" -gt 1 ] && [ "$depth" -lt 32 ]; do
         if [ "$current" = "$pid" ]; then
-            [ "$(gf_proc_start "$pid")" = "$start" ]
+            [ "$(gf_proc_start "$pid")" = "$start" ] &&
+                [ "$(gf_owner_record_read "$dir/owner")" = "$raw" ]
             return $?
         fi
         parent=$(gf_proc_parent "$current") || return 1
