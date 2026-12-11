@@ -24,9 +24,20 @@ RUNTIME = "usr/lib/gateway-failover"
 MOD = "mods/020-managed-switch-files"
 NATIVE = (
     "usr/sbin/xtables-multi", "usr/sbin/dnsmasq", "usr/sbin/ip",
-    "usr/sbin/conntrack", "sbin/netifd",
+    "usr/sbin/conntrack", "sbin/netifd", "bin/busybox", "usr/bin/flock",
     "lib/modules/4.4.60/ecm.ko", "lib/modules/4.4.60/qca-ssdk.ko",
 )
+NATIVE_LINKS = {
+    "sbin/udhcpc": "../bin/busybox",
+    "usr/sbin/iptables": "xtables-multi",
+    "usr/sbin/iptables-restore": "xtables-multi",
+}
+BOOT_LINKS = {
+    "etc/rc.d/S99zzgateway-failover": "../init.d/gateway-failover",
+    "etc/rc.d/K04gateway-failover": "../init.d/gateway-failover",
+    "etc/rc.d/S99managed-switch": "../init.d/managed-switch",
+    "etc/rc.d/S20ax53-control-recovery": "../init.d/ax53-control-recovery",
+}
 STOCK_MODULES = {
     "lib/modules/4.4.60/ecm.ko": "92fb905d00b98b60e4797bf5b80a6c3b42bc0036b83868b2117c5ab01079db52",
     "lib/modules/4.4.60/qca-ssdk.ko": "f7f8c2968a11fdf3ec8e85ea59e8e476315f84a0a0f773541a5a27a5401fb428",
@@ -43,7 +54,9 @@ GUARDED = (
 )
 EXECUTABLE = {
     "usr/sbin/ax53-failover", "usr/sbin/ax53-switch",
-    "etc/init.d/gateway-failover", f"{RUNTIME}/board-adapter",
+    "etc/init.d/gateway-failover", "etc/init.d/managed-switch",
+    "etc/init.d/ax53-control-recovery", "etc/hotplug.d/switch/99-managed-switch",
+    "usr/lib/managed-switch/rtl-readback", f"{RUNTIME}/board-adapter",
     f"{RUNTIME}/board-qualification", f"{RUNTIME}/qualified-platform",
     f"{RUNTIME}/gf-health", f"{RUNTIME}/wan-dhcp.script",
     f"{RUNTIME}/rtl-full-diagnostic", f"{RUNTIME}/rtl-ownership",
@@ -166,7 +179,47 @@ def verify_geometry(image, stock, firmware):
     return observed
 
 
+def verify_links(root, links):
+    for rel, target in links.items():
+        path = root / rel
+        for parent in path.parents:
+            if parent == root:
+                break
+            require(stat.S_ISDIR(parent.lstat().st_mode), f"invalid link parent: {rel}")
+        require(path.is_symlink() and os.readlink(path) == target, f"bad symbolic link: {rel}")
+        # Check the expected relative target inside the extracted tree.
+        resolved = (path.parent / target).resolve(strict=True)
+        require(resolved.is_relative_to(root.resolve()) and stat.S_ISREG(resolved.stat().st_mode),
+                f"link target outside image or not regular: {rel}")
+
+
+def gzip_payload(path, limit):
+    with gzip.open(path, "rb") as stream:
+        value = stream.read(limit + 1)
+    require(len(value) <= limit, f"decompressed payload too large: {path.name}")
+    return value
+
+
+def verify_spa(fw, source):
+    module = "www/webpages/js/ManagedSwitchPage-AX.js.gz"
+    bundle = "www/webpages/js/index-D26yCMJF.js.gz"
+    expected = regular(source, "src/web/ManagedSwitchPage-AX.js").read_text(encoding="utf-8").encode("utf-8")
+    observed = gzip_payload(regular(fw, module), 2 * 1024 * 1024)
+    require(observed == expected, "SPA module differs from frozen source")
+    require(b"dhcp_state" in observed, "missing failover SPA integration")
+    version = hashlib.sha256(expected).hexdigest()[:12]
+    main = gzip_payload(regular(fw, bundle), 16 * 1024 * 1024)
+    for token in (b"/*__AX53_MANAGED_SWITCH_NATIVE_MENU_V6__*/",
+                  b'name:"managedSwitch"', b'key:"managedSwitch"',
+                  f"./ManagedSwitchPage-AX.js?v={version}".encode("ascii")):
+        require(main.count(token) == 1, "missing or ambiguous native SPA route")
+    require(b"/webpages/managed-switch.html" not in main, "legacy standalone page reference")
+    return {module: sha(regular(fw, module)), bundle: sha(regular(fw, bundle))}
+
+
 def verify_native(fw, stock):
+    verify_links(stock, NATIVE_LINKS)
+    verify_links(fw, NATIVE_LINKS)
     hashes = {}
     for rel in NATIVE:
         hashes[rel] = same(regular(fw, rel), regular(stock, rel), rel)
@@ -195,6 +248,9 @@ def verify_runtime(fw, source, inputs, context, number, package):
     files.update(GENERATED)
     for rel in ("usr/sbin/ax53-failover", "usr/sbin/ax53-switch",
                 "etc/init.d/gateway-failover", "etc/init.d/managed-switch",
+                "etc/init.d/ax53-control-recovery", "etc/hotplug.d/switch/99-managed-switch",
+                "usr/lib/managed-switch/rtl-readback", "usr/lib/managed-switch/rtl-log.awk",
+                "etc/gateway-failover/board.conf.example", "etc/gateway-failover/platform.conf.example",
                 "etc/gateway-failover/default.conf", "etc/managed-switch/default.conf",
                 "usr/lib/lua/luci/controller/admin/managed_switch.lua"):
         files[rel] = f"{MOD}/{rel}"
@@ -241,10 +297,7 @@ def verify_runtime(fw, source, inputs, context, number, package):
     for rel in GUARDED:
         require(re.search(r"ax53_vendor_|AX53", regular(fw, rel).read_text()),
                 f"missing vendor guard: {rel}")
-    for rel, value in (("etc/rc.d/S99zzgateway-failover", "../init.d/gateway-failover"),
-                       ("etc/rc.d/K04gateway-failover", "../init.d/gateway-failover")):
-        path = fw / rel
-        require(path.is_symlink() and os.readlink(path) == value, f"bad init link: {rel}")
+    verify_links(fw, BOOT_LINKS)
     for rel, src in (("usr/bin/timeout", "timeout_binary"),
                      ("usr/share/licenses/ax53-timeout/receipt.json", "timeout_receipt"),
                      ("usr/share/licenses/ax53-timeout/COPYING", "timeout_license"),
@@ -254,9 +307,7 @@ def verify_runtime(fw, source, inputs, context, number, package):
             hashes[rel] = value
     package.validate_elf(regular(fw, "usr/bin/timeout"))
     package.validate_elf(regular(fw, f"{RUNTIME}/gf-health"))
-    with gzip.open(regular(fw, "www/webpages/js/ManagedSwitchPage-AX.js.gz"), "rb") as stream:
-        ui = stream.read(2 * 1024 * 1024 + 1)
-    require(len(ui) <= 2 * 1024 * 1024 and b"dhcp_state" in ui, "missing stock SPA integration")
+    hashes.update(verify_spa(fw, source))
     return hashes
 
 

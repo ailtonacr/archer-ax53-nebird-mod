@@ -19,10 +19,16 @@ STOCK = "5051c0bb46513b3878df9d8c79ad74c51c29dcd411aaf59e20d6c8343a49fdcf"
 FIRMWARE = "output/Archer-AX53-Failover-final.bin"
 REQUIRED_NATIVE = {
     "usr/sbin/xtables-multi", "usr/sbin/dnsmasq", "usr/sbin/ip",
-    "usr/sbin/conntrack", "sbin/netifd", "lib/modules/4.4.60/ecm.ko",
+    "usr/sbin/conntrack", "sbin/netifd", "bin/busybox", "usr/bin/flock",
+    "lib/modules/4.4.60/ecm.ko",
     "lib/modules/4.4.60/qca-ssdk.ko",
 }
 REQUIRED_RUNTIME = {
+    "etc/init.d/ax53-control-recovery",
+    "etc/hotplug.d/switch/99-managed-switch",
+    "usr/lib/managed-switch/rtl-readback",
+    "www/webpages/js/ManagedSwitchPage-AX.js.gz",
+    "www/webpages/js/index-D26yCMJF.js.gz",
     "usr/sbin/ax53-failover",
     "usr/lib/gateway-failover/offload-policy.sh",
     "usr/lib/gateway-failover/offload-ecm.sh",
