@@ -1461,19 +1461,30 @@ status_qualification() (
     trap - EXIT HUP INT TERM
 )
 
-status_snapshot() {
-    local now_precise gap_ms suspect_elapsed_ms=0
+# Presentation-only freshness. A failed clock read must not erase the
+# entire status response or claim that an old sample is recent.
+# This helper is not used to admit or schedule transitions.
+status_sample_freshness() {
     freshness=never
-    if [ "$mode" = disabled ]; then freshness=disabled
-    elif [ "$last" != 0 ]; then
-        now_precise=$(monotonic_now_precise)
-        gap_ms=$(gf_mono_diff_ms "$last" "$now_precise")
-        if monotonic_not_regressed "$last" "$now_precise" &&
-            [ "$gap_ms" -le $((interval*3000+1000)) ]; then freshness=recent
-        else freshness=stale
-        fi
-        [ "$count" -eq 0 ] || suspect_elapsed_ms=$(gf_mono_diff_ms "$since" "$now_precise")
+    suspect_elapsed_ms=0
+    if [ "$mode" = disabled ]; then freshness=disabled; return 0; fi
+    [ "$last" != 0 ] || return 0
+    freshness=stale
+    local now_precise gap_ms
+    now_precise=$(monotonic_now_precise 2>/dev/null) || return 0
+    state_time_valid "$now_precise" &&
+        state_time_valid "$last" && state_time_valid "$since" &&
+        monotonic_not_regressed "$last" "$now_precise" || return 0
+    gap_ms=$(gf_mono_diff_ms "$last" "$now_precise")
+    if [ "$gap_ms" -le $((interval*3000+1000)) ]; then freshness=recent; fi
+    if [ "$count" -gt 0 ] && monotonic_not_regressed "$since" "$now_precise"; then
+        suspect_elapsed_ms=$(gf_mono_diff_ms "$since" "$now_precise")
     fi
+    return 0
+}
+status_snapshot() {
+    local suspect_elapsed_ms=0
+    status_sample_freshness
         printf 'mode=%s\nphase=%s\nconsecutive=%s\nprobe=%s\naction=%s\nlast_sample=%s\nfirst_sample=%s\nprobe_duration_ms=%s\nsuspect_elapsed_ms=%s\nmonitor_interval_s=%s\nfailure_threshold=%s\nrecovery_threshold=%s\n' \
             "$mode" "$phase" "$count" "$probe" "$action" "$last" "$since" "$probe_duration_ms" "$suspect_elapsed_ms" \
             "$interval" "$fail_samples" "$recovery_samples"
