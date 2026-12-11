@@ -675,15 +675,27 @@ gf_wan_queue_lock() {
 
 # Validate the reset set before touching any entry. Unknown filesystem
 # objects retain the queue for explicit recovery, never follow links.
-gf_wan_queue_files_owned() {
-    local qdir="$1" entry
+gf_wan_queue_files_owned() (
+    local qdir="$1" entry name
     [ -d "$qdir" ] && [ ! -L "$qdir" ] || return 1
-    for entry in "$qdir"/ev-* "$qdir"/.ev.tmp.* "$qdir"/.seq.tmp.* "$qdir"/.seq; do
+    set +f
+    for entry in "$qdir"/* "$qdir"/.[!.]* "$qdir"/..?*; do
         [ -e "$entry" ] || [ -L "$entry" ] || continue
-        [ -f "$entry" ] && [ ! -L "$entry" ] || return 1
+        name=${entry##*/}
+        case "$name" in ev-*|.ev.tmp.*|.seq.tmp.*|.seq|.seq.lock) ;;
+            *) return 1;;
+        esac
+        [ ! -L "$entry" ] || return 1
+        if [ ! -f "$entry" ]; then
+            # An in-progress native publication may rename a temp file.
+            case "$name" in
+                .ev.tmp.*|.seq.tmp.*) [ ! -e "$entry" ] && [ ! -L "$entry" ] || return 1;;
+                *) return 1;;
+            esac
+        fi
     done
     return 0
-}
+)
 
 gf_wan_queue_reset() (
     local qdir="$GF_RUN/dhcp-events"
@@ -997,17 +1009,23 @@ EOF
 # Canonical sequence counter shared by the event publisher and reader.
 # A missing counter represents generation zero only; an existing counter
 # must contain exactly one decimal record, with no trailing data.
-gf_wan_sequence_read() {
-    local file="$1" bytes
+gf_wan_sequence_read() (
+    local file="$1" bytes value
     [ ! -L "$file" ] || return 1
     if [ ! -e "$file" ]; then echo 0; return 0; fi
     [ -f "$file" ] && [ -r "$file" ] || return 1
-    bytes=$(wc -c < "$file") || return 1
+    # The publisher replaces .seq atomically. Pin the inode for both
+    # byte-count and content checks so a concurrent rename cannot mix
+    # records (especially when the decimal width changes).
+    exec 7<"$file" || return 1
+    [ -f /proc/self/fd/7 ] || return 1
+    bytes=$(wc -c < /proc/self/fd/7) || return 1
     [ "$bytes" -ge 2 ] && [ "$bytes" -le 9 ] || return 1
-    LC_ALL=C awk -v bytes="$bytes" '
-        NR==1 && $0~/^[1-9][0-9]*$/ && length($0)+1==bytes {value=$0;ok=1}
-        END{if(NR!=1||!ok)exit 1;print value}' "$file"
-}
+    IFS= read -r value <&7 || return 1
+    case "$value" in ''|0*|*[!0-9]*) return 1;; esac
+    [ "$bytes" -eq $((${#value}+1)) ] || return 1
+    printf '%s\n' "$value"
+)
 
 # Inspect published names before reading the counter: publication commits the
 # counter first, then the event. A concurrent callback cannot make an already
