@@ -507,25 +507,29 @@ gf_wan_client_matches() {
     [ "$(gf_identity "$pid" 2>/dev/null || :)" = "$identity" ]
 }
 
-gf_wan_client_stop() {
-    local pid="$1" identity="$2" n=0 poll_t0=""
-    gf_wan_client_exited "$pid" "$identity" && return 0
-    gf_wan_client_matches "$pid" "$identity" || return 1
-    kill "$pid" 2>/dev/null || { gf_wan_client_exited "$pid" "$identity"; return $?; }
+gf_owned_process_stop() {
+    local pid="$1" identity="$2" exited="$3" matches="$4" n=0 poll_t0=""
+    "$exited" "$pid" "$identity" && return 0
+    "$matches" "$pid" "$identity" || return 1
+    kill "$pid" 2>/dev/null || { "$exited" "$pid" "$identity"; return $?; }
     poll_t0=$(gf_l3_poll_now 2>/dev/null || :)
-    until gf_wan_client_exited "$pid" "$identity"; do
+    until "$exited" "$pid" "$identity"; do
         if [ "$n" -ge 100 ] || gf_l3_poll_expired "$poll_t0" 5000; then break; fi
         n=$((n+1)); gf_l3_sleep_ms 50
     done
-    gf_wan_client_exited "$pid" "$identity" && return 0
-    gf_wan_client_matches "$pid" "$identity" || return 1
-    kill -9 "$pid" 2>/dev/null || { gf_wan_client_exited "$pid" "$identity"; return $?; }
+    "$exited" "$pid" "$identity" && return 0
+    "$matches" "$pid" "$identity" || return 1
+    kill -9 "$pid" 2>/dev/null || { "$exited" "$pid" "$identity"; return $?; }
     n=0
     poll_t0=$(gf_l3_poll_now 2>/dev/null || :)
-    until gf_wan_client_exited "$pid" "$identity"; do
+    until "$exited" "$pid" "$identity"; do
         [ "$n" -lt 100 ] && ! gf_l3_poll_expired "$poll_t0" 5000 || return 1
         n=$((n+1)); gf_l3_sleep_ms 50
     done
+}
+
+gf_wan_client_stop() {
+    gf_owned_process_stop "$1" "$2" gf_wan_client_exited gf_wan_client_matches
 }
 
 gf_l3_wan_dhcp_stop() {
@@ -704,7 +708,7 @@ gf_wan_refresh_expiry() {
 # On partial failure, compensates cleanly via gf_wan_deconfig_apply.
 gf_wan_lease_apply() {
     local new_ip="$1" new_prefix="$2" new_gw="$3" new_dns="${4:-}" routing_mode="${5:-auto}" deadline="${6:-}"
-    local new_net want_routing=0 rules
+    local new_net want_routing=0 rules dns_id dns_pid
     new_net=$(gf_wan_lease_validate "$new_ip" "$new_prefix" "$new_gw") || return 1
     gf_wan_deadline_live "$deadline" || return 1
     case "$routing_mode" in active|address-only|auto) ;; *) return 1;; esac
@@ -770,8 +774,11 @@ gf_wan_lease_apply() {
     if [ "$want_routing" = 1 ]; then
         # Refresh dnsmasq upstream sockets if running so locally originated DNS
         # selects the current WAN source IP and table 203 route cleanly.
-        if gf_l3_dns_running 2>/dev/null; then
-            kill -HUP "$(gf_l3_dns_pid)" 2>/dev/null || :
+        if dns_id=$(gf_dns_record_identity 2>/dev/null); then
+            dns_pid=${dns_id%% *}
+            if gf_dns_client_matches "$dns_pid" "$dns_id"; then
+                kill -HUP "$dns_pid" 2>/dev/null || :
+            fi
         fi
     fi
     gf_wan_reconcile_clear
@@ -1374,29 +1381,81 @@ gf_l3_start_routing() {
         [ "$(gf_forwarding_get)" = 1 ]
 }
 
-gf_l3_dns_pid() {
-    local pid recorded identity
-    [ -r "$GF_RUN/dnsmasq.pid" ] && [ -r "$GF_RUN/dnsmasq.identity" ] || return 1
+# Exact native daemon identity; a PID or an arbitrary argument containing
+# the config pathname alone is not authority to signal a process.
+gf_dns_cmdline_matches() {
+    LC_ALL=C awk -v config="$GF_RUN/dnsmasq.conf" '
+        NR==1 && ($0=="dnsmasq" || $0=="/usr/sbin/dnsmasq") {daemon=1}
+        previous=="-C" && $0==config {matched++}
+        {previous=$0}
+        END {exit !(daemon && matched==1)}'
+}
+
+gf_dns_client_matches() {
+    local pid="$1" identity="$2"
+    [ -n "$identity" ] && [ "$(gf_identity "$pid" 2>/dev/null || :)" = "$identity" ] || return 1
+    [ -r "/proc/$pid/cmdline" ] &&
+        tr '\000' '\n' < "/proc/$pid/cmdline" 2>/dev/null | gf_dns_cmdline_matches || return 1
+    [ "$(gf_identity "$pid" 2>/dev/null || :)" = "$identity" ]
+}
+
+gf_dns_record_identity() {
+    local pid recorded
+    [ -f "$GF_RUN/dnsmasq.pid" ] && [ ! -L "$GF_RUN/dnsmasq.pid" ] &&
+        [ -f "$GF_RUN/dnsmasq.identity" ] && [ ! -L "$GF_RUN/dnsmasq.identity" ] || return 1
     pid=$(cat "$GF_RUN/dnsmasq.pid") || return 1
     recorded=$(cat "$GF_RUN/dnsmasq.identity") || return 1
-    identity=$(gf_identity "$pid") || return 1
-    [ "$identity" = "$recorded" ] || return 1
-    [ -r "/proc/$pid/cmdline" ] &&
-        tr '\000' '\n' < "/proc/$pid/cmdline" | awk -v needle="$GF_RUN/dnsmasq.conf" '$0==needle {found=1} END{exit !found}' || return 1
-    identity=$(gf_identity "$pid") || return 1
-    [ "$identity" = "$recorded" ] || return 1
-    printf '%s\n' "$pid"
+    case "$pid" in ''|0*|*[!0-9]*) return 1;; esac
+    [ "${#pid}" -le 10 ] && [ "$pid" -gt 1 ] && [ "$pid" -le 2147483647 ] || return 1
+    gf_dns_client_matches "$pid" "$recorded" || return 1
+    [ "$(cat "$GF_RUN/dnsmasq.pid")" = "$pid" ] &&
+        [ "$(cat "$GF_RUN/dnsmasq.identity")" = "$recorded" ] || return 1
+    printf '%s\n' "$recorded"
+}
+
+gf_l3_dns_pid() {
+    local identity
+    identity=$(gf_dns_record_identity) || return 1
+    printf '%s\n' "${identity%% *}"
 }
 
 gf_l3_dns_running() { gf_l3_dns_pid >/dev/null; }
 
 gf_l3_dns_record() {
-    local pid identity
+    local pid identity tmp
+    [ -f "$GF_RUN/dnsmasq.pid" ] && [ ! -L "$GF_RUN/dnsmasq.pid" ] &&
+        [ ! -e "$GF_RUN/dnsmasq.identity" ] && [ ! -L "$GF_RUN/dnsmasq.identity" ] || return 1
     pid=$(cat "$GF_RUN/dnsmasq.pid") || return 1
     identity=$(gf_identity "$pid") || return 1
-    [ -r "/proc/$pid/cmdline" ] &&
-        tr '\000' '\n' < "/proc/$pid/cmdline" | awk -v needle="$GF_RUN/dnsmasq.conf" '$0==needle {found=1} END{exit !found}' || return 1
-    printf '%s\n' "$identity" > "$GF_RUN/dnsmasq.identity"
+    gf_dns_client_matches "$pid" "$identity" || return 1
+    tmp=$(mktemp "$GF_RUN/dnsmasq.identity.tmp.XXXXXX") || return 1
+    if ! printf '%s\n' "$identity" > "$tmp" || ! chmod 0600 "$tmp" ||
+        ! mv "$tmp" "$GF_RUN/dnsmasq.identity"; then
+        rm -f "$tmp"
+        return 1
+    fi
+    gf_dns_record_identity >/dev/null
+}
+
+# Inspect only native dnsmasq processes using this exact owned config.
+# Never signal a foreign daemon or interpret unreadable identity as exit.
+gf_dns_owned_processes() {
+    local f pid name identity
+    for f in /proc/[0-9]*/comm; do
+        [ -r "$f" ] || continue
+        IFS= read -r name < "$f" 2>/dev/null || continue
+        [ "$name" = dnsmasq ] || continue
+        pid=${f#/proc/}; pid=${pid%/comm}
+        identity=$(gf_identity "$pid" 2>/dev/null) || {
+            [ ! -d "/proc/$pid" ] && continue
+            return 1
+        }
+        if gf_dns_client_matches "$pid" "$identity"; then
+            printf '%s\n' "$identity"
+        elif [ -d "/proc/$pid" ] && [ ! -r "/proc/$pid/cmdline" ]; then
+            return 1
+        fi
+    done
 }
 
 # DNS upstream selection:
@@ -1568,51 +1627,26 @@ gf_l3_promote_dhcp() {
 }
 
 gf_l3_stop_dns() {
-    local pid="" recorded="" current="" n=0 f cpid comm t0="" t1="" dt_ms=0 poll_t0=""
+    local identity pid birth processes t0="" t1="" dt_ms=0
     if command -v gf_mono_now_safe >/dev/null 2>&1; then t0=$(gf_mono_now_safe); fi
-    if [ -e "$GF_RUN/dnsmasq.pid" ] || [ -e "$GF_RUN/dnsmasq.identity" ]; then
-        if [ -r "$GF_RUN/dnsmasq.identity" ]; then
-            recorded=$(cat "$GF_RUN/dnsmasq.identity" 2>/dev/null || echo "")
-            set -- $recorded
-            if [ "$#" -eq 2 ]; then
-                pid=$1
-                case "$pid:$2" in
-                    ''|*[!0-9:]*) pid="" ;;
-                esac
-                if [ -n "$pid" ] && [ "$pid" -gt 1 ] && [ -d "/proc/$pid" ]; then
-                    current=$(gf_identity "$pid" 2>/dev/null || echo "")
-                    if [ "$current" = "$recorded" ]; then
-                        kill "$pid" 2>/dev/null || return 1
-                        poll_t0=$(gf_l3_poll_now 2>/dev/null || :)
-                        while [ "$(gf_identity "$pid" 2>/dev/null || :)" = "$recorded" ]; do
-                            if [ "$n" -ge 100 ] || gf_l3_poll_expired "$poll_t0" 5000; then
-                                kill -9 "$pid" 2>/dev/null || :
-                                break
-                            fi
-                            n=$((n+1)); gf_l3_sleep_ms 50
-                        done
-                    fi
-                fi
-            fi
-        fi
-        rm -f "$GF_RUN/dnsmasq.pid" "$GF_RUN/dnsmasq.identity" || return 1
+    # Stop an exact recorded generation first, then independently enumerate
+    # orphan daemons. Retain records if stop or final readback fails.
+    if identity=$(gf_dns_record_identity 2>/dev/null); then
+        pid=${identity%% *}
+        gf_owned_process_stop "$pid" "$identity" gf_wan_client_exited gf_dns_client_matches || return 1
     fi
-    rm -f "$GF_RUN/dnsmasq.conf.staged" || return 1
-    # Also sweep any orphan dnsmasq bound specifically to $GF_RUN/dnsmasq.conf
-    # (e.g. if killed before dnsmasq.identity was written).
-    for f in /proc/[0-9]*/comm; do
-        [ -r "$f" ] || continue
-        IFS= read -r comm < "$f" 2>/dev/null || continue
-        [ "$comm" = dnsmasq ] || continue
-        cpid=${f#/proc/}; cpid=${cpid%/comm}
-        [ "$cpid" -gt 1 ] 2>/dev/null || continue
-        if [ -r "/proc/$cpid/cmdline" ] &&
-            tr '\000' '\n' < "/proc/$cpid/cmdline" 2>/dev/null | awk -v needle="$GF_RUN/dnsmasq.conf" '$0==needle {found=1} END{exit !found}'; then
-            kill "$cpid" 2>/dev/null || :
-            gf_l3_sleep_ms 100
-            [ ! -d "/proc/$cpid" ] || kill -9 "$cpid" 2>/dev/null || :
-        fi
-    done
+    processes=$(gf_dns_owned_processes) || return 1
+    if [ -n "$processes" ]; then
+        while IFS=' ' read -r pid birth; do
+            [ -n "$pid" ] && [ -n "$birth" ] || return 1
+            gf_owned_process_stop "$pid" "$pid $birth" gf_wan_client_exited gf_dns_client_matches || return 1
+        done <<EOF
+$processes
+EOF
+    fi
+    processes=$(gf_dns_owned_processes) || return 1
+    [ -z "$processes" ] || return 1
+    rm -f "$GF_RUN/dnsmasq.pid" "$GF_RUN/dnsmasq.identity" "$GF_RUN/dnsmasq.conf.staged" || return 1
     if command -v gf_telemetry_emit >/dev/null 2>&1; then
         t1=$(gf_mono_now_safe)
         dt_ms=$(gf_mono_diff_ms "$t0" "$t1")
