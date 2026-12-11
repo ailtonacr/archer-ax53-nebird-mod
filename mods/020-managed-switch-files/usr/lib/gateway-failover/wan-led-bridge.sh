@@ -10,14 +10,19 @@ gf_led_bridge_policy() {
 # One canonical line from a volatile state file. Retain byte-count
 # verification so embedded NULs, trailing records and missing newlines
 # cannot be accepted by the shell read builtin.
-gf_led_read_line() {
+gf_led_read_line() (
     local file="$1" value bytes
     [ -f "$file" ] && [ ! -L "$file" ] || return 1
-    IFS= read -r value < "$file" || return 1
-    bytes=$(wc -c < "$file") || return 1
-    [ "$bytes" -eq "$((${#value}+1))" ] || return 1
+    # Pin the same inode across the byte count and record read, since the
+    # publisher can replace the state file while switch_led is running.
+    exec 7<"$file" || return 1
+    [ -f /proc/self/fd/7 ] || return 1
+    bytes=$(wc -c < /proc/self/fd/7) || return 1
+    [ "$bytes" -gt 0 ] && [ "$bytes" -le 128 ] || return 1
+    IFS= read -r value <&7 || return 1
+    [ "$bytes" -eq $((${#value}+1)) ] || return 1
     printf '%s\n' "$value"
-}
+)
 
 gf_led_bridge_enabled() {
     local value
@@ -59,8 +64,7 @@ EOF
 
 gf_led_publish() (
     umask 077
-    local f="$1" boot="$2" phase="$3" stamp="$4" color="$5"
-    tmp=""
+    local f="$1" boot="$2" phase="$3" stamp="$4" color="$5" tmp=""
     [ ! -L "$f" ] && { [ ! -e "$f" ] || [ -f "$f" ]; } || return 1
     local record
     record=$(gf_led_record_parse "$boot $phase $stamp $color") || return 1
@@ -89,12 +93,13 @@ gf_led_render() {
 gf_led_daemon_uses_shim() {
     local pid start
     [ -f /var/run/switch_led ] && [ ! -L /var/run/switch_led ] || return 1
-    pid=$(cat /var/run/switch_led) || return 1
+    pid=$(gf_led_read_line /var/run/switch_led) || return 1
     case "$pid" in ''|0*|*[!0-9]*) return 1;; esac
     [ "${#pid}" -le 10 ] && [ "$pid" -gt 1 ] && [ "$pid" -le 2147483647 ] || return 1
     start=$(gf_proc_start "$pid") || return 1
     [ "$(readlink "/proc/$pid/exe")" = /usr/bin/switch_led ] || return 1
     [ -r "/proc/$pid/environ" ] || return 1
     tr '\000' '\n' < "/proc/$pid/environ" | grep -q '^PATH=/usr/lib/gateway-failover/led-shim:' || return 1
-    [ "$(gf_proc_start "$pid")" = "$start" ]
+    [ "$(gf_proc_start "$pid")" = "$start" ] &&
+        [ "$(gf_led_read_line /var/run/switch_led)" = "$pid" ]
 }

@@ -26,9 +26,7 @@ gf_led_bridge_enabled "$DATA/wan-led.conf" || { stock; exit $?; }
 mode=$(gf_controller_policy_mode "$DATA/config") || { stock; exit $?; }
 case "$mode" in
     observe|auto)
-        [ -f "$RUN/gateway-failover.monitor-request" ] &&
-            [ ! -L "$RUN/gateway-failover.monitor-request" ] &&
-            [ "$(cat "$RUN/gateway-failover.monitor-request")" = "$mode" ] || { stock; exit $?; }
+        [ "$(gf_led_read_line "$RUN/gateway-failover.monitor-request" 2>/dev/null)" = "$mode" ] || { stock; exit $?; }
         ;;
     lab) ;;
     *) stock; exit $?;;
