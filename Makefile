@@ -90,6 +90,8 @@ test-firmware:
 	bash scripts/test-build-stamp.sh
 	$(PYTHON) scripts/test-build-make-recipe.py
 	$(PYTHON) scripts/test-prepare-final-build.py
+	$(PYTHON) scripts/test-native-candidate-contract.py
+	$(PYTHON) scripts/test-release-evidence.py
 	$(PYTHON) scripts/test-package-timeout.py
 	sh scripts/test-timeout-contract.sh timeout
 	bash -n scripts/prepare-arm-timeout.sh
