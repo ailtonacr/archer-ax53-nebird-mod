@@ -236,8 +236,8 @@ def verify_native(fw, stock):
     return hashes
 
 
-def verify_runtime(fw, source, inputs, context, number, package):
-    patch = regular(source, "mods/020-managed-switch.sh").read_text()
+def runtime_source_map(patch):
+    """Return the explicit source-to-image mapping shared by both verifiers."""
     matches = re.findall(r"^for file in (board-adapter .*?); do$", patch, re.M)
     require(len(matches) == 1, "ambiguous runtime packaging allowlist")
     names = matches[0].split()
@@ -254,6 +254,16 @@ def verify_runtime(fw, source, inputs, context, number, package):
                 "etc/gateway-failover/default.conf", "etc/managed-switch/default.conf",
                 "usr/lib/lua/luci/controller/admin/managed_switch.lua"):
         files[rel] = f"{MOD}/{rel}"
+    return files
+
+
+def context_digest(context):
+    canonical = json.dumps(context, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha256(canonical.encode("ascii")).hexdigest()
+
+
+def verify_runtime(fw, source, inputs, context, number, package):
+    files = runtime_source_map(regular(source, "mods/020-managed-switch.sh").read_text())
     actual = {p.relative_to(fw).as_posix() for p in (fw / RUNTIME).rglob("*")
               if not p.is_dir() or p.is_symlink()}
     require(actual == {rel for rel in files if rel.startswith(RUNTIME + "/")},
@@ -342,7 +352,8 @@ def run(args):
     fw_root = unpack(preparer, archive, firmware, image, root / "image.log")
     stock_root = unpack(preparer, archive, stock, baseline, root / "stock.log")
     evidence = {
-        "schema_version": 1, "build_number": number, "inputs": context["inputs"],
+        "schema_version": 2, "build_number": number, "inputs": context["inputs"],
+        "context_sha256": context_digest(context),
         "image_sha256": image_sha, "image_bytes": firmware.stat().st_size,
         "geometry": verify_geometry(image, baseline, firmware),
         "native_sha256": verify_native(fw_root, stock_root),

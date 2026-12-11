@@ -12,6 +12,7 @@ from pathlib import Path
 import re
 import stat
 import sys
+import tarfile
 
 HERE = Path(__file__).resolve().parent
 BRANCH = "feat/managed-switch-router-on-a-stick"
@@ -77,11 +78,48 @@ def read_json(path):
     return json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique)
 
 
-def load_context():
-    spec = importlib.util.spec_from_file_location("release_context", HERE / "build-context.py")
+def load_module(name, file):
+    spec = importlib.util.spec_from_file_location(name, HERE / file)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def load_context():
+    return load_module("release_context", "build-context.py")
+
+
+candidate = load_module("release_candidate", "verify-native-candidate.py")
+
+
+def verify_archive_runtime(archive, runtime_hashes):
+    """Check all byte-for-byte packaged sources, without extracting or executing."""
+    with tarfile.open(archive, "r:") as source:
+        members = {}
+        for member in source:
+            require(member.name not in members, "duplicate source archive member")
+            members[member.name] = member
+
+        def member_stream(name):
+            member = members.get(name)
+            require(member is not None and member.isfile(),
+                    f"missing regular frozen runtime source: {name}")
+            return source.extractfile(member)
+
+        with member_stream("mods/020-managed-switch.sh") as stream:
+            raw = stream.read(1024 * 1024 + 1)
+        require(len(raw) <= 1024 * 1024, "oversized packaging source")
+        mapping = candidate.runtime_source_map(raw.decode("utf-8"))
+        for image_path, source_path in sorted(mapping.items()):
+            require(image_path in runtime_hashes,
+                    f"missing packaged runtime evidence: {image_path}")
+            h = hashlib.sha256()
+            with member_stream(source_path) as stream:
+                for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                    h.update(chunk)
+            require(h.hexdigest() == runtime_hashes[image_path],
+                    f"packaged runtime differs from frozen source: {image_path}")
+    return len(mapping)
 
 
 def hashes(value, required):
@@ -95,14 +133,16 @@ def hashes(value, required):
 def verify_image_evidence(receipt, context, image_hash, size, number):
     require(isinstance(receipt, dict) and set(receipt) == {
         "schema_version", "build_number", "inputs", "image_sha256", "image_bytes",
-        "geometry", "native_sha256", "runtime_sha256", "qualification",
+        "geometry", "native_sha256", "runtime_sha256", "qualification", "context_sha256",
         "installation_authorized",
     }, "unexpected independent verification fields")
-    require(type(receipt["schema_version"]) is int and receipt["schema_version"] == 1,
+    require(type(receipt["schema_version"]) is int and receipt["schema_version"] == 2,
             "unsupported evidence schema")
     require(type(receipt["build_number"]) is int and receipt["build_number"] == number,
             "independent verification build mismatch")
     require(receipt["inputs"] == context["inputs"], "verification belongs to different frozen inputs")
+    require(receipt["context_sha256"] == candidate.context_digest(context),
+            "verification belongs to different frozen context")
     require(receipt["image_sha256"] == image_hash and type(receipt["image_bytes"]) is int
             and receipt["image_bytes"] == size, "independent verification image mismatch")
     require(receipt["qualification"] == "image-only" and receipt["installation_authorized"] is False,
@@ -117,6 +157,9 @@ def verify_image_evidence(receipt, context, image_hash, size, number):
     require(geometry["ubi_bytes"] <= geometry["PARTITION_SIZE_BYTES"]
             and HEX.fullmatch(geometry["kernel_sha256"]), "invalid partition budget or kernel hash")
     hashes(receipt["native_sha256"], REQUIRED_NATIVE)
+    for rel, expected in candidate.STOCK_MODULES.items():
+        require(receipt["native_sha256"][rel] == expected,
+                f"qualified stock module evidence differs: {rel}")
     hashes(receipt["runtime_sha256"], REQUIRED_RUNTIME)
 
 
@@ -138,7 +181,17 @@ def verify(root, expected):
     image = regular(root, FIRMWARE)
     require(digest(image) == expected, "candidate image hash mismatch")
     evidence = regular(root, "verification/evidence/verification.json")
-    verify_image_evidence(read_json(evidence), context, expected, image.stat().st_size, number)
+    receipt = read_json(evidence)
+    verify_image_evidence(receipt, context, expected, image.stat().st_size, number)
+    archive_members = verify_archive_runtime(regular(root, "inputs/source.tar"), receipt["runtime_sha256"])
+    package = load_module("release_timeout", "package-timeout.py")
+    package.verify(*(regular(root, "inputs/" + name) for name in
+                     ("timeout_receipt", "timeout_binary", "timeout_source", "timeout_license", "timeout_report")))
+    for rel, source in (("usr/bin/timeout", "timeout_binary"),
+                        ("usr/share/licenses/ax53-timeout/receipt.json", "timeout_receipt"),
+                        ("usr/share/licenses/ax53-timeout/COPYING", "timeout_license")):
+        require(receipt["runtime_sha256"].get(rel) == digest(regular(root, "inputs/" + source)),
+                f"qualified runtime input differs: {rel}")
     meta = regular(root, "source/rootfs/etc/managed-switch-build")
     pairs = {}
     for line in meta.read_text().splitlines():
@@ -149,7 +202,8 @@ def verify(root, expected):
         require(pairs.get(key) == value, f"generated metadata differs: {key}")
     require(digest(image) == expected, "image changed during check")
     return {"build": number, "commit": inputs["commit"], "image_sha256": expected,
-            "verification_sha256": digest(evidence), "installation_authorized": False}
+            "verification_sha256": digest(evidence), "archive_runtime_members": archive_members,
+            "installation_authorized": False}
 
 
 def main():
