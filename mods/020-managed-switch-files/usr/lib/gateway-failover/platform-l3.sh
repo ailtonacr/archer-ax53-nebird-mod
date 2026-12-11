@@ -921,58 +921,66 @@ gf_wan_sequence_read() {
         END{if(NR!=1||!ok)exit 1;print value}' "$file"
 }
 
-# Only the publisher calls this under its queue flock. Refuse reuse of an
-# existing sequence or regression behind queued events. Gaps from an
-# interrupted publication are allowed; sequence numbers are not receipts.
-gf_wan_sequence_next() {
-    local qdir="$1" cur event name digits value
-    gf_wan_queue_files_owned "$qdir" || return 1
-    cur=$(gf_wan_sequence_read "$qdir/.seq") || return 1
-    [ "$cur" -lt 99999999 ] || return 1
+# Inspect published names before reading the counter: publication commits the
+# counter first, then the event. A concurrent callback cannot make an already
+# enumerated event exceed a later counter read. The controller owns reset.
+# Return the largest generation, or zero for an empty queue.
+gf_wan_queue_latest() {
+    local qdir="$1" event name digits latest=0
     for event in "$qdir"/ev-*; do
         [ -e "$event" ] || [ -L "$event" ] || continue
+        [ -f "$event" ] && [ ! -L "$event" ] || return 2
         name=${event##*/}
         digits=${name#ev-}
         [ "${#digits}" -eq 8 ] || return 1
         case "$digits" in *[!0-9]*) return 1;; esac
-        value=$(printf '%s\n' "$digits" | awk '{printf "%.0f\n",$0+0}')
-        [ "$value" -gt 0 ] && [ "$value" -le "$cur" ] || return 1
+        # Decimal conversion without a subprocess or octal interpretation.
+        while [ "${digits#0}" != "$digits" ]; do digits=${digits#0}; done
+        [ -n "$digits" ] || return 1
+        if [ "$digits" -gt "$latest" ]; then latest=$digits; fi
     done
+    printf '%s\n' "$latest"
+}
+
+# Publisher runs under the queue flock. Gaps after interrupted publication
+# are allowed, but a regressed counter may never overwrite a queued event.
+gf_wan_sequence_next() {
+    local qdir="$1" cur latest
+    gf_wan_queue_files_owned "$qdir" || return 1
+    latest=$(gf_wan_queue_latest "$qdir") || return 1
+    cur=$(gf_wan_sequence_read "$qdir/.seq") || return 1
+    [ "$cur" -lt 99999999 ] && [ "$latest" -le "$cur" ] || return 1
     printf '%s\n' "$((cur+1))"
 }
 
 gf_wan_queue_state() {
-    local qdir="$GF_RUN/dhcp-events" event pending=0 corrupt=0 seq
-    if [ -L "$qdir" ]; then printf '%s\n' invalid; return 0; fi
-    if [ ! -e "$qdir" ]; then printf '%s\n' empty; return 0; fi
+    local qdir="$GF_RUN/dhcp-events" latest seq rc=0
+    if [ -L "$qdir" ]; then echo invalid; return 0; fi
+    if [ ! -e "$qdir" ]; then echo empty; return 0; fi
     if [ ! -d "$qdir" ] || [ ! -r "$qdir" ] || [ ! -x "$qdir" ]; then
-        printf '%s\n' invalid
+        echo invalid
         return 0
     fi
     gf_wan_queue_files_owned "$qdir" || { echo invalid; return 0; }
-    # The publisher uses atomic rename for the generation counter.
-    # Reject unreadable or exhausted generations instead of treating
-    # an empty queue as healthy while future callbacks cannot publish.
-    if ! seq=$(gf_wan_sequence_read "$qdir/.seq"); then
-        corrupt=1
-    elif [ "$seq" -ge 99999999 ]; then
-        corrupt=1
-    fi
     if [ -L "$qdir/.seq.lock" ] ||
         { [ -e "$qdir/.seq.lock" ] && [ ! -f "$qdir/.seq.lock" ]; }; then
         echo invalid
         return 0
     fi
-    for event in "$qdir"/ev-*; do
-        [ -e "$event" ] || [ -L "$event" ] || continue
-        if [ ! -f "$event" ] || [ -L "$event" ]; then
-            printf '%s\n' invalid
-            return 0
-        fi
-        pending=1
-    done
-    if [ "$corrupt" = 1 ]; then echo corrupt; return 0; fi
-    if [ "$pending" = 1 ]; then printf '%s\n' pending; else printf '%s\n' empty; fi
+    latest=$(gf_wan_queue_latest "$qdir") || rc=$?
+    case "$rc" in
+        0) ;;
+        1) echo corrupt; return 0;;
+        *) echo invalid; return 0;;
+    esac
+    if ! seq=$(gf_wan_sequence_read "$qdir/.seq") ||
+        [ "$seq" -ge 99999999 ] || [ "$latest" -gt "$seq" ]; then
+        echo corrupt
+    elif [ "$latest" -gt 0 ]; then
+        echo pending
+    else
+        echo empty
+    fi
 }
 
 # In the lease acquisition window, the owned LAN rule/route can still be

@@ -42,6 +42,8 @@ state leased
 state legacy-lease-record
 rm "$GF_RUN/wan.lease"
 : > "$GF_RUN/dhcp-events/ev-00000001"
+state corrupt-queue
+printf '1\n' > "$GF_RUN/dhcp-events/.seq"
 state events
 rm "$GF_RUN/dhcp-events/ev-00000001"
 printf 'bad\n' > "$GF_RUN/dhcp-events/.seq"
@@ -70,7 +72,15 @@ printf '7\n' > "$q/.seq"
 [ "$(gf_wan_sequence_next "$q")" = 8 ]
 : > "$q/ev-00000008"
 if gf_wan_sequence_next "$q"; then echo 'sequence reuse accepted' >&2; exit 1; fi
+state corrupt-queue
 rm "$q/ev-00000008"
+state events
+: > "$q/ev-00000000"
+state corrupt-queue
+rm "$q/ev-00000000"
+: > "$q/ev-bad"
+state corrupt-queue
+rm "$q/ev-bad"
 printf '7\n\n' > "$q/.seq"
 if gf_wan_sequence_read "$q/.seq"; then echo 'extra record accepted' >&2; exit 1; fi
 printf '7' > "$q/.seq"
