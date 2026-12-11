@@ -22,7 +22,7 @@ ax53_vendor_policy_allows() {
     [ ! -L "$data/config" ] || return 1
     if [ -e "$data/config" ]; then
         [ -f "$data/config" ] || return 1
-        mode=$(sed -n 's/^mode=//p' "$data/config") || return 1
+        mode=$(gf_controller_policy_mode "$data/config") || return 1
         case "$mode" in disabled|observe) ;; *) return 1;; esac
     fi
     return 0
@@ -53,7 +53,7 @@ ax53_vendor_fallback_netifd_boot_allowed() {
     [ "$(gf_offload_boot_read "$data/offload-boot.conf")" = software-only ] || return 1
     [ "$(gf_control_autostart_read "$data/control-autostart.conf")" != manual ] || return 1
     [ -f "$data/config" ] && [ ! -L "$data/config" ] || return 1
-    mode=$(sed -n 's/^mode=//p' "$data/config") || return 1
+    mode=$(gf_controller_policy_mode "$data/config") || return 1
     case "$mode" in auto|lab) ;; *) return 1;; esac
     gf_control_load "$data/board.conf" || return 1
     gf_transaction_matches "$data" && gf_boot_id_changed "$data/transaction.boot" || return 1

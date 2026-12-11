@@ -153,17 +153,7 @@ gf_control_boot_intent_write() (
 # Original desired policy remains intact while NORMAL boot reconstructs L2.
 # An old qualification receipt is not upgraded or manufactured here.
 gf_normal_boot_policy_valid() {
-    local f="$1"
-    gf_txn_regular "$f" || return 1
-    awk -F= '
-        NF!=2 || $1!~/^(mode|interval|fail_samples|recovery_samples|auto_return)$/ || seen[$1]++ {bad=1;next}
-        {v[$1]=$2;n++}
-        END {
-            if(bad||n!=5||v["mode"]!~/^(auto|lab)$/||v["auto_return"]!~/^[01]$/)exit 1
-            for(i in v)if(i!="mode"&&i!="auto_return"&&
-                (v[i]!~/^[1-9][0-9]*$/||length(v[i])>4||v[i]<1||v[i]>3600))exit 1
-            if(v["fail_samples"]<2||v["recovery_samples"]<2)exit 1
-        }' "$f"
+    gf_controller_policy_read "$1" desired >/dev/null
 }
 gf_normal_boot_policy_stage() (
     umask 077

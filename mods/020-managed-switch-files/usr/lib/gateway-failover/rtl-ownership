@@ -57,22 +57,8 @@ _gfo_freeze_valid() {
 }
 
 _gfo_mode_read() {
-    local value
-    [ -f "$_GFO_DATA/config" ] && [ ! -L "$_GFO_DATA/config" ] || return 1
-    value=$(awk -F= '
-        /^#/ || /^$/ {next}
-        NF!=2 || $1 !~ /^(mode|interval|fail_samples|recovery_samples|auto_return)$/ || seen[$1]++ {bad=1;next}
-        {v[$1]=$2;n++}
-        END {
-            if(bad || n!=5 || v["mode"] !~ /^(disabled|observe|lab|auto)$/ ||
-                v["interval"] !~ /^[1-9][0-9]*$/ || v["fail_samples"] !~ /^[1-9][0-9]*$/ ||
-                v["recovery_samples"] !~ /^[1-9][0-9]*$/ || v["auto_return"] !~ /^[01]$/)exit 1
-            print v["mode"]
-        }
-    ' "$_GFO_DATA/config") || return 1
-    printf '%s\n' "$value"
+    gf_controller_policy_mode "$_GFO_DATA/config"
 }
-
 _gfo_context_valid() {
     local control="$1" capture="${2:-}" freeze=absent owner
     gf_lock_owned_by_ancestor "$_GFO_NET_LOCK" || { _gfo_reject "ax53-network.lock not held by ancestor"; return 1; }

@@ -48,16 +48,7 @@ gf_boot_pending_read() {
 }
 gf_boot_disarmed_gate() {
     local data="$1" run="$2" pending current owner backup intent record control_pending
-    [ -f "$data/config" ] && [ ! -L "$data/config" ] || return 1
-    awk -F= '
-        /^#/ || /^$/ {next}
-        NF!=2 || $1!~/^(mode|interval|fail_samples|recovery_samples|auto_return)$/ || seen[$1]++ {bad=1;next}
-        {v[$1]=$2;n++}
-        END {
-            if(bad || n!=5 || v["mode"]!~/^(disabled|observe)$/ || v["auto_return"]!~/^[01]$/)exit 1
-            for(i in v) if(i!="mode" && i!="auto_return" &&
-                (v[i]!~/^[1-9][0-9]*$/ || length(v[i])>4 || v[i]<2 || v[i]>3600))exit 1
-        }' "$data/config" || return 1
+    gf_controller_policy_read "$data/config" disarmed >/dev/null || return 1
     gf_journal_normal_or_absent "$data/journal" || return 1
     for pending in "$run/gateway-failover.monitor-active" "$run/gateway-failover.monitor-request"; do
         gf_boot_absent "$pending" || return 1
@@ -255,8 +246,9 @@ gf_boot_apply_gate() {
     [ "$(gf_lock_state "$run/gateway-failover.runner")" = absent ] || return 1
     if ! gf_boot_absent "$data/config"; then
         gf_txn_regular "$data/config" || return 1
-        [ "$(sed -n 's/^mode=//p' "$data/config")" = disabled ] ||
-            [ "$(sed -n 's/^mode=//p' "$data/config")" = observe ] || return 1
+        local mode
+        mode=$(gf_controller_policy_mode "$data/config") || return 1
+        case "$mode" in disabled|observe) ;; *) return 1;; esac
     fi
     record=$(gf_boot_apply_read "$managed/transition.pending") || return 1
     current=$(gf_boot_id_current) && digest=$(gf_txn_hash "$managed/config") || return 1

@@ -50,39 +50,19 @@ init() {
     [ -f "$CONF" ] || { cp "$ETC/gateway-failover/default.conf" "$CONF.tmp.$$" && mv "$CONF.tmp.$$" "$CONF"; }
 }
 read_conf() {
-    local config_file="$CONF"
+    local config_file="$CONF" row
     if [ "${1:-}" = read-only ]; then
-        [ -f "$config_file" ] || config_file="$ETC/gateway-failover/default.conf"
+        # Missing is distinct from malformed, including a dangling link.
+        if [ ! -e "$config_file" ] && [ ! -L "$config_file" ]; then
+            config_file="$ETC/gateway-failover/default.conf"
+        fi
     else
         init
     fi
-    mode=disabled interval=1 fail_samples=3 recovery_samples=30 auto_return=0
-    seen=""
-    while IFS='=' read -r key value || [ -n "$key$value" ]; do
-        case "$key" in ""|\#*) continue;; esac
-        case " $seen " in *" $key "*) die "duplicate configuration key";; esac
-        seen="$seen $key"
-        case "$key" in
-            mode) mode=$value ;;
-            interval) interval=$value ;;
-            fail_samples) fail_samples=$value ;;
-            recovery_samples) recovery_samples=$value ;;
-            auto_return) auto_return=$value ;;
-            ''|\#*) ;;
-            *) die "unknown config key: $key" ;;
-        esac
-    done < "$config_file"
-    for key in mode interval fail_samples recovery_samples auto_return; do
-        case " $seen " in *" $key "*) ;; *) die "missing configuration key: $key";; esac
-    done
-    case "$mode" in disabled|observe|lab|auto) ;; *) die "invalid mode";; esac
-    case "$auto_return" in 0|1) ;; *) die "invalid auto_return";; esac
-    for num in "$interval" "$fail_samples" "$recovery_samples"; do
-        case "$num" in ''|0*|*[!0-9]*) die "invalid positive integer";; esac
-        [ "${#num}" -le 4 ] && [ "$num" -le 3600 ] || die "out of range"
-    done
-    [ "$interval" -ge 1 ] || die "interval too short"
-    [ "$fail_samples" -ge 2 ] && [ "$recovery_samples" -ge 2 ] || die "insufficient hysteresis"
+    row=$(gf_controller_policy_read "$config_file") || die "invalid controller configuration"
+    IFS=' ' read -r mode interval fail_samples recovery_samples auto_return <<EOF
+$row
+EOF
 }
 monitor_policy_safe() {
     [ "$interval" -eq 1 ] &&
@@ -1257,7 +1237,7 @@ status_snapshot() {
         if monitor_active "$mode" || gf_observer_pid "$RUNNER" "$mode" >/dev/null; then running=yes; fi
         printf 'running=%s\nauto_return=%s\n' "$running" "$auto_return"
         if [ -f "$DATA/gateway-failover/boot-desired.conf" ]; then
-            printf 'desired_mode=%s\n' "$(sed -n 's/^mode=//p' "$DATA/gateway-failover/boot-desired.conf")"
+            printf 'desired_mode=%s\n' "$(gf_controller_policy_mode "$DATA/gateway-failover/boot-desired.conf" desired)"
         else
             printf 'desired_mode=%s\n' "$mode"
         fi
@@ -1762,7 +1742,7 @@ case "${1:-}" in
         verified_normal || die "restored NORMAL layout not qualified"
         # No new grant on firmware/profile change. Leave observe active and
         # preserve the desired mode so the operator need not re-enter it.
-        if [ "$(sed -n 's/^mode=//p' "$desired")" = auto ]; then
+        if [ "$(gf_controller_policy_mode "$desired" desired)" = auto ]; then
             auto_reset_allowed && auto_allowed ||
                 die "saved auto policy retained; live qualification or authorization missing"
         fi

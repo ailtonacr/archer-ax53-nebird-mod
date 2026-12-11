@@ -268,6 +268,47 @@ gf_lock_owned_by_ancestor() {
     return 1
 }
 
+# Shared data-only controller policy reader. Consumers select the existing
+# phase-specific admission contract; no policy is changed by this reader.
+# Output is a fixed five-field tuple, never executable shell input.
+gf_controller_policy_read() {
+    local file="$1" contract="${2:-configured}" bytes
+    case "$contract" in configured|disarmed|desired) ;; *) return 1;; esac
+    [ -f "$file" ] && [ ! -L "$file" ] || return 1
+    bytes=$(wc -c < "$file") || return 1
+    [ "$bytes" -gt 0 ] && [ "$bytes" -le 4096 ] || return 1
+    LC_ALL=C awk -F= -v contract="$contract" '
+        /^#/ || /^$/ {
+            if(contract=="desired")bad=1
+            next
+        }
+        NF!=2 || $1!~/^(mode|interval|fail_samples|recovery_samples|auto_return)$/ || seen[$1]++ {
+            bad=1;next
+        }
+        {value[$1]=$2;n++}
+        END {
+            if(bad||n!=5||value["mode"]!~/^(disabled|observe|lab|auto)$/||
+               value["auto_return"]!~/^[01]$/)exit 1
+            for(k in value){
+                if(k=="mode"||k=="auto_return")continue
+                if(value[k]!~/^[1-9][0-9]*$/||length(value[k])>4||
+                   value[k]+0>3600)exit 1
+            }
+            if(value["fail_samples"]+0<2||value["recovery_samples"]+0<2)exit 1
+            if(contract=="disarmed"&&(value["mode"]!~/^(disabled|observe)$/||
+               value["interval"]+0<2))exit 1
+            if(contract=="desired"&&value["mode"]!~/^(lab|auto)$/)exit 1
+            print value["mode"],value["interval"],value["fail_samples"],
+                  value["recovery_samples"],value["auto_return"]
+        }' "$file"
+}
+
+gf_controller_policy_mode() {
+    local row
+    row=$(gf_controller_policy_read "$@") || return 1
+    printf '%s\n' "${row%% *}"
+}
+
 # Canonical one-line durable journal; missing is distinct from malformed.
 # Caller owns the network lock for writes. Never follow a symlink/FIFO.
 gf_journal_read() {

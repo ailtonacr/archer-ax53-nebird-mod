@@ -540,7 +540,7 @@ guard_failover()
     [ ! -L "$FAILOVER_DIR/config" ] || die "invalid failover policy; reconcile first"
     if [ -e "$FAILOVER_DIR/config" ]; then
         [ -f "$FAILOVER_DIR/config" ] || die "invalid failover policy; reconcile first"
-        mode=$(sed -n 's/^mode=//p' "$FAILOVER_DIR/config")
+        mode=$(gf_controller_policy_mode "$FAILOVER_DIR/config") || die "invalid failover policy; reconcile first"
         case "$mode" in
             disabled) ;;
             observe)

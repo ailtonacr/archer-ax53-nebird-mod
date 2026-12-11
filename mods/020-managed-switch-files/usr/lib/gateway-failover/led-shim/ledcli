@@ -23,7 +23,7 @@ stock() {
 . "$LIB/process-lock.sh" || { stock; exit $?; }
 gf_led_bridge_enabled "$DATA/wan-led.conf" || { stock; exit $?; }
 [ -f "$DATA/config" ] && [ ! -L "$DATA/config" ] || { stock; exit $?; }
-mode=$(sed -n 's/^mode=//p' "$DATA/config") || { stock; exit $?; }
+mode=$(gf_controller_policy_mode "$DATA/config") || { stock; exit $?; }
 case "$mode" in
     observe|auto)
         [ -f "$RUN/gateway-failover.monitor-request" ] &&
