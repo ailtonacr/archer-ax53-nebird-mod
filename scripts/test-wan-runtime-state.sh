@@ -45,8 +45,17 @@ rm "$GF_RUN/wan.lease"
 state events
 rm "$GF_RUN/dhcp-events/ev-00000001"
 printf 'bad\n' > "$GF_RUN/dhcp-events/.seq"
-state invalid-queue
+state corrupt-queue
 rm "$GF_RUN/dhcp-events/.seq"
+ln -s "$tmp/clock" "$GF_RUN/dhcp-events/.seq"
+state invalid-queue
+if gf_wan_queue_reset; then echo 'unsafe reset accepted' >&2; exit 1; fi
+[ -L "$GF_RUN/dhcp-events/.seq" ]
+rm "$GF_RUN/dhcp-events/.seq"
+printf 'bad\n' > "$GF_RUN/dhcp-events/.seq"
+gf_wan_queue_reset
+[ ! -e "$GF_RUN/dhcp-events/.seq" ]
+state leased
 : > "$GF_RUN/wan.reconcile"
 state reconcile
 rm "$GF_RUN/wan.reconcile"

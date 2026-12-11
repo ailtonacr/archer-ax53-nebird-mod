@@ -587,11 +587,24 @@ gf_wan_queue_lock() {
     return 0
 }
 
+# Validate the reset set before touching any entry. Unknown filesystem
+# objects retain the queue for explicit recovery, never follow links.
+gf_wan_queue_files_owned() {
+    local qdir="$1" entry
+    [ -d "$qdir" ] && [ ! -L "$qdir" ] || return 1
+    for entry in "$qdir"/ev-* "$qdir"/.ev.tmp.* "$qdir"/.seq.tmp.* "$qdir"/.seq; do
+        [ -e "$entry" ] || [ -L "$entry" ] || continue
+        [ -f "$entry" ] && [ ! -L "$entry" ] || return 1
+    done
+    return 0
+}
+
 gf_wan_queue_reset() (
     local qdir="$GF_RUN/dhcp-events"
     [ ! -L "$qdir" ] || return 1
-    [ -d "$qdir" ] || return 0
+    [ -e "$qdir" ] || return 0
     gf_wan_queue_lock "$qdir" || return 1
+    gf_wan_queue_files_owned "$qdir" || return 1
     rm -f "$qdir"/ev-* "$qdir"/.ev.tmp.* "$qdir"/.seq.tmp.* "$qdir"/.seq
 )
 
@@ -640,16 +653,12 @@ gf_l3_wan_dhcp_start() {
 # in table 203, and rule 10304) cleanly on deconfig/lease loss/failure, while
 # preserving LAN gateway 172.24.0.1 and firewall isolation during FAILOVER.
 gf_wan_deconfig_apply() {
-    local has_lan_route=0 tbl rules lan_rule
+    local has_lan_route=0 rules lan_rule
     gf_wan_reconcile_mark "deconfig" || return 1
-    tbl=$(gf_table_read) || return 1
     rules=$(gf_rules_read) || return 1
     lan_rule=$(gf_rule_at "$rules" "$GF_RULE") || return 1
     if [ -n "$lan_rule" ]; then
         gf_rule_matches "$lan_rule" "$GF_RULE" "$GF_NET" || return 1
-        has_lan_route=1
-    fi
-    if printf '%s\n' "$tbl" | awk -v net="$GF_NET" -v lan="$GF_LAN" '$1==net && $2=="dev" && $3==lan {found=1} END{exit !found}'; then
         has_lan_route=1
     fi
     gf_rule_remove_owned "$((GF_RULE+1))" "" || return 1
@@ -898,13 +907,14 @@ EOF
 # Read only: callers retain the exclusive gateway lock for recovery.
 # A missing applied record is normal only while no WAN resources remain.
 gf_wan_queue_state() {
-    local qdir="$GF_RUN/dhcp-events" event pending=0 seq
+    local qdir="$GF_RUN/dhcp-events" event pending=0 corrupt=0 seq
     if [ -L "$qdir" ]; then printf '%s\n' invalid; return 0; fi
     if [ ! -e "$qdir" ]; then printf '%s\n' empty; return 0; fi
     if [ ! -d "$qdir" ] || [ ! -r "$qdir" ] || [ ! -x "$qdir" ]; then
         printf '%s\n' invalid
         return 0
     fi
+    gf_wan_queue_files_owned "$qdir" || { echo invalid; return 0; }
     # The publisher uses atomic rename for the generation counter.
     # Reject unreadable or exhausted generations instead of treating
     # an empty queue as healthy while future callbacks cannot publish.
@@ -914,10 +924,9 @@ gf_wan_queue_state() {
             echo invalid
             return 0
         fi
-        case "$seq" in ''|0*|*[!0-9]*) echo invalid; return 0;; esac
-        if [ "${#seq}" -gt 8 ] || [ "$seq" -ge 99999999 ]; then
-            echo invalid
-            return 0
+        case "$seq" in ''|0*|*[!0-9]*) corrupt=1;; esac
+        if [ "$corrupt" = 0 ]; then
+            if [ "${#seq}" -gt 8 ] || [ "$seq" -ge 99999999 ]; then corrupt=1; fi
         fi
     fi
     if [ -L "$qdir/.seq.lock" ] ||
@@ -933,6 +942,7 @@ gf_wan_queue_state() {
         fi
         pending=1
     done
+    if [ "$corrupt" = 1 ]; then echo corrupt; return 0; fi
     if [ "$pending" = 1 ]; then printf '%s\n' pending; else printf '%s\n' empty; fi
 }
 
@@ -962,7 +972,7 @@ gf_wan_runtime_state() (
     local queue
     [ "$GF_WAN_MODE" = dhcp ] || { echo static; return 0; }
     queue=$(gf_wan_queue_state) || return 1
-    if [ "$queue" = invalid ]; then echo invalid-queue; return 0; fi
+    case "$queue" in invalid) echo invalid-queue; return 0;; corrupt) echo corrupt-queue; return 0;; esac
     if [ -e "$GF_RUN/wan.reconcile" ] || [ -L "$GF_RUN/wan.reconcile" ]; then
         echo reconcile
     elif ! gf_l3_wan_dhcp_identity >/dev/null 2>&1; then
@@ -1007,7 +1017,7 @@ gf_wan_service_runtime() {
     case "$state" in
         static|leased|acquiring) return 0;;
         invalid-queue) return 1;;
-        reconcile|client-lost|lease-invalid|unleased-kernel-drift|lease-kernel-drift|legacy-lease-record)
+        reconcile|client-lost|lease-invalid|unleased-kernel-drift|lease-kernel-drift|legacy-lease-record|corrupt-queue)
             gf_wan_restart_acquisition || return 1;;
         events) ;;
         *) return 1;;
@@ -1019,7 +1029,7 @@ gf_wan_service_runtime() {
     case "$state" in
         lease-invalid|unleased-kernel-drift|lease-kernel-drift|legacy-lease-record)
             gf_wan_restart_acquisition || return 1;;
-        invalid-queue|reconcile|client-lost) return 1;;
+        invalid-queue|corrupt-queue|reconcile|client-lost) return 1;;
         static|leased|acquiring|events) ;;
         *) return 1;;
     esac

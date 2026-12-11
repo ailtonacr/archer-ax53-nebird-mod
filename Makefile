@@ -48,6 +48,7 @@ test-firmware:
 	sh scripts/test-controller-queue.sh
 	sh scripts/test-build17-supervisor.sh
 	bash scripts/test-wan-dhcp-reconciliation.sh
+	sh scripts/test-wan-runtime-state.sh
 	bash scripts/test-transaction-profile.sh
 	bash scripts/test-commission-profile.sh
 	sh scripts/test-gateway-journal.sh
