@@ -407,6 +407,19 @@ EOF
 #   wan.reconcile — pending reconciliation state during/after apply
 #   wan.applied — configuration effectively applied and verified in kernel
 #   wan.lease — legacy Build13 mirror, removed during cleanup; never authoritative
+# The record is committed only after reading back the exact requested lease.
+# Syntactically valid but unrelated values cannot acknowledge a renewal.
+gf_wan_applied_matches() {
+    local ip="$1" prefix="$2" gateway="$3" dns="$4" deadline="$5"
+    gf_wan_record_read "$GF_RUN/wan.applied" &&
+        [ "$GF_WAN_IP" = "$ip" ] &&
+        [ "$GF_WAN_PREFIX" = "$prefix" ] &&
+        [ "$GF_UPSTREAM" = "$gateway" ] &&
+        [ "$GF_WAN_LEASE_DNS" = "$dns" ] &&
+        [ "$GF_WAN_EXPIRES" = "$deadline" ] &&
+        gf_wan_deadline_live "$GF_WAN_EXPIRES"
+}
+
 gf_wan_received_save() { gf_wan_record_write "$GF_RUN/wan.received" "$@"; }
 gf_wan_received_load() {
     gf_wan_record_read "$GF_RUN/wan.received" || return 1
@@ -667,6 +680,10 @@ gf_wan_deconfig_apply() {
         gf_ip -4 route add "$GF_NET" dev "$GF_LAN" scope link table "$GF_TABLE" || return 1
     fi
     gf_wan_addrs_clear_owned || return 1
+    gf_wan_unleased_kernel_verify || return 1
+    if [ "$has_lan_route" = 1 ]; then
+        gf_wan_routing_degraded_verify || return 1
+    fi
     rm -f "$GF_RUN/wan.applied" "$GF_RUN/wan.lease" "$GF_RUN/wan.received" || return 1
     GF_WAN_IP="" GF_WAN_PREFIX="" GF_WAN_NET="" GF_UPSTREAM=""
     GF_WAN_LEASE_DNS="" GF_WAN_EXPIRES=""
@@ -705,8 +722,7 @@ gf_wan_refresh_expiry() {
     gf_wan_reconcile_mark "refresh:$ip/$prefix:$gateway" || return 1
     gf_wan_deadline_live "$deadline" &&
         gf_wan_applied_save "$ip" "$prefix" "$gateway" "$dns" "$deadline" &&
-        gf_wan_record_read "$GF_RUN/wan.applied" &&
-        gf_wan_deadline_live "$GF_WAN_EXPIRES" &&
+        gf_wan_applied_matches "$ip" "$prefix" "$gateway" "$dns" "$deadline" &&
         gf_wan_reconcile_clear
 }
 
@@ -775,8 +791,7 @@ gf_wan_lease_apply() {
     if ! gf_wan_addr_exact "$new_ip/$new_prefix" ||
         ! gf_wan_deadline_live "$deadline" ||
         ! gf_wan_applied_save "$new_ip" "$new_prefix" "$new_gw" "$new_dns" "$deadline" ||
-        ! gf_wan_record_read "$GF_RUN/wan.applied" ||
-        ! gf_wan_deadline_live "$GF_WAN_EXPIRES"; then
+        ! gf_wan_applied_matches "$new_ip" "$new_prefix" "$new_gw" "$new_dns" "$deadline"; then
         gf_wan_deconfig_apply >/dev/null 2>&1 || :
         return 1
     fi

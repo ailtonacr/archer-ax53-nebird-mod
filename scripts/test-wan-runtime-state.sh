@@ -63,6 +63,49 @@ state reconcile
 rm "$GF_RUN/wan.reconcile"
 printf '120.00 0.00\n' > "$GF_CLOCK_FILE"
 state lease-invalid
+# A valid-looking receipt from another renewal must not clear the marker.
+printf '1.00 0.00\n' > "$GF_CLOCK_FILE"
+gf_wan_applied_matches 192.168.0.90 24 192.168.0.1 "" 120
+for field in ip prefix gateway dns deadline; do
+    (
+        ip=192.168.0.90 prefix=24 gateway=192.168.0.1 dns="" deadline=120
+        case "$field" in
+            ip) ip=192.168.0.91;;
+            prefix) prefix=25;;
+            gateway) gateway=192.168.0.2;;
+            dns) dns=1.1.1.1;;
+            deadline) deadline=121;;
+        esac
+        if gf_wan_applied_matches "$ip" "$prefix" "$gateway" "$dns" "$deadline"; then
+            echo "mismatched $field acknowledged" >&2; exit 1
+        fi
+    )
+done
+(
+    gf_wan_applied_save() { :; }
+    if gf_wan_refresh_expiry 192.168.0.90 24 192.168.0.1 "" 121; then
+        echo 'stale receipt acknowledged' >&2; exit 1
+    fi
+    [ -f "$GF_RUN/wan.reconcile" ]
+)
+rm "$GF_RUN/wan.reconcile"
+(
+    # Simulate native commands claiming success but leaving the address.
+    gf_rule_remove_owned() { :; }
+    gf_table_clear_owned() { :; }
+    gf_wan_addrs_clear_owned() { :; }
+    gf_ip() {
+        case "$*" in
+            '-4 rule show') printf '%s\n' '0: from all lookup local' '32766: from all lookup main' '32767: from all lookup default';;
+            '-4 route show table 203') :;;
+            '-4 addr show dev eth1.4094') printf '%s\n' 'inet 192.168.0.90/24 scope global eth1.4094';;
+            *) return 99;;
+        esac
+    }
+    if gf_wan_deconfig_apply; then echo 'stale address accepted' >&2; exit 1; fi
+    [ -f "$GF_RUN/wan.reconcile" ] && [ -f "$GF_RUN/wan.applied" ]
+)
+rm "$GF_RUN/wan.reconcile"
 # Pure queue generation fixtures. Publisher and reader share the parser.
 q="$GF_RUN/dhcp-events"
 [ "$(gf_wan_sequence_read "$q/.seq")" = 0 ]
