@@ -234,7 +234,9 @@ def prepare(args):
     build.write_text(str(args.build_number) + "\n", encoding="ascii")
     context.verify_source(archive, workspace, args.build_number, exact=True)
     if args.build_number >= 18:
-        load("verify-native-candidate").audit_runtime_sources(workspace)
+        verifier = load("verify-native-candidate")
+        verifier.audit_runtime_sources(workspace)
+        verifier.audit_dispatch_contract(workspace)
     # Exact immutable Docker image, isolated cgroup, no network. All
     # external inputs are mounted read-only. No secrets in arguments.
     env = {"DEVSSH_AUTHORIZED_KEY_FILE": "/inputs/public_key",

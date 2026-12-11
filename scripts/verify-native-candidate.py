@@ -282,6 +282,48 @@ def audit_runtime_sources(source):
     return mapping
 
 
+def audit_dispatch_contract(source):
+    """Check literal command closure at the documented dispatch boundaries.
+
+    This is not a shell interpreter or a dynamic reachability proof.
+    Indirect command variables are reviewed in NATIVE-FIRST-AUDIT.md.
+    """
+    def read(relative):
+        return regular(source, relative).read_text(encoding="utf-8")
+
+    def labels(body, indent):
+        pattern = r"^" + " " * indent + r"([a-z][a-z0-9-]*(?:\|[a-z][a-z0-9-]*)*)\)"
+        return {name for match in re.finditer(pattern, body, re.M)
+                for name in match[1].split("|")}
+
+    lib = f"{MOD}/{RUNTIME}"
+    adapter = read(f"{lib}/board-adapter")
+    platform = read(f"{lib}/qualified-platform")
+    qualification = read(f"{lib}/board-qualification")
+    transition = read(f"{lib}/transition.sh")
+    cli = read(f"{MOD}/usr/sbin/ax53-failover")
+    qual_body = qualification.split("bq_dispatch() {", 1)
+    require(len(qual_body) == 2, "qualification dispatcher missing")
+    qual_body = qual_body[1].split("\nif [", 1)[0]
+    adapter_verbs = labels(adapter, 4)
+    platform_verbs = labels(platform, 4)
+    qualification_verbs = labels(qual_body, 8)
+    cli_calls = set(re.findall(r"\bbounded_(?:monitor_)?adapter [0-9]+ ([a-z][a-z0-9-]+)", cli))
+    steps = set(re.findall(r"\bgf_step [a-z0-9-]+ ([a-z][a-z0-9-]+)", transition))
+    qual_calls = set(re.findall(r'"\$QUAL" ([a-z][a-z0-9-]+)', platform))
+    for name, required, available in (
+        ("CLI to adapter", cli_calls, adapter_verbs),
+        ("adapter to platform", adapter_verbs - {"plan"}, platform_verbs),
+        ("transition to platform", steps, platform_verbs),
+        ("platform to qualification", qual_calls, qualification_verbs),
+    ):
+        require(required and not required - available,
+                f"{name}: missing dispatch handlers {sorted(required - available)}")
+    return {"cli_literal_calls": len(cli_calls), "adapter_verbs": len(adapter_verbs),
+            "transition_steps": len(steps), "platform_verbs": len(platform_verbs),
+            "qualification_literal_calls": len(qual_calls)}
+
+
 def context_digest(context):
     canonical = json.dumps(context, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
     return hashlib.sha256(canonical.encode("ascii")).hexdigest()
@@ -289,6 +331,7 @@ def context_digest(context):
 
 def verify_runtime(fw, source, inputs, context, number, package):
     files = audit_runtime_sources(source)
+    audit_dispatch_contract(source)
     actual = {p.relative_to(fw).as_posix() for p in (fw / RUNTIME).rglob("*")
               if not p.is_dir() or p.is_symlink()}
     require(actual == {rel for rel in files if rel.startswith(RUNTIME + "/")},

@@ -65,6 +65,6 @@ esac
 # These entrypoints already run the platform's own complete qualification
 # checks once at entry. Do not repeat the same ASIC scan on every sub-step.
 case "${1:-}" in
-    preflight-local|preflight|probe-primary|health-detailed|wan-indicator|process-dhcp-events|commission-token|verify-return|verify-takeover|verify-takeover-dns-only|verify-fallback-boot|rebuild-fallback-l3|rebuild-fallback-l3-dns-only|promote-fallback-dhcp|takeover|return|recover-isolated|recover-primary|verify-isolated) platform "$1"; exit $?;;
+    preflight-local|preflight|probe-primary|health-detailed|wan-indicator|process-dhcp-events|commission-token|verify-return|verify-takeover|verify-takeover-dns-only|verify-fenced|verify-fallback-boot|rebuild-fallback-l3|rebuild-fallback-l3-dns-only|promote-fallback-dhcp|takeover|return|recover-isolated|recover-primary|verify-isolated) platform "$1"; exit $?;;
     *) exit 2;;
 esac
