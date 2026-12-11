@@ -35,24 +35,40 @@ gf_ecm_counters_drained() {
 }
 # Lab primitive only. Caller must hold verified isolation/ownership and
 # exclude competing engines/writers; this does not establish those conditions.
-# Do not call from a production transition until the physical ABI is proven.
+# Attempt both stop flags even if the first write fails. A partial suspension
+# is never a drain proof. Read back each flag before requesting defunct_all.
+gf_ecm_suspend_frontends() {
+    local base="$1" af flag failed=0 value
+    for af in ipv4 ipv6; do
+        flag="$base/front_end_${af}_stop"
+        value=$(gf_ecm_number "$flag") || { failed=1; continue; }
+        case "$value" in 0|1) ;; *) failed=1; continue;; esac
+        [ -w "$flag" ] || { failed=1; continue; }
+        printf '1\n' > "$flag" || failed=1
+    done
+    [ "$failed" -eq 0 ] &&
+        [ "$(gf_ecm_number "$base/front_end_ipv4_stop")" = 1 ] &&
+        [ "$(gf_ecm_number "$base/front_end_ipv6_stop")" = 1 ]
+}
+
 gf_ecm_suspend_and_drain() {
-    local base="$1" budget="$2" start polls=0
+    local base="$1" budget="$2" start="" clock_valid=0 polls=0 defunct
     case "$budget" in ''|*[!0-9]*|0*) return 1;; esac
     [ "${#budget}" -le 4 ] && [ "$budget" -le 5000 ] || return 1
+    # Timing failure must not prevent the best-effort native stop operation.
+    # The bounded parent still owns the hard timeout; no timing proof means
+    # the result remains unknown even if all counters subsequently read zero.
+    if start=$(gf_poll_now) && gf_poll_fresh "$start" "$budget"; then
+        clock_valid=1
+    fi
+    gf_ecm_suspend_frontends "$base" || return 1
+    defunct="$base/ecm_db/defunct_all"
+    [ -f "$defunct" ] && [ ! -L "$defunct" ] && [ -w "$defunct" ] || return 1
+    printf '1\n' > "$defunct" || return 1
+    [ "$clock_valid" -eq 1 ] || return 1
+    # Verify the complete counter ABI after requesting suspension, not as
+    # a prerequisite to attempting safe stop of the known frontends.
     gf_ecm_inventory "$base" >/dev/null || return 1
-    [ -f "$base/ecm_db/defunct_all" ] &&
-        [ ! -L "$base/ecm_db/defunct_all" ] &&
-        [ -w "$base/ecm_db/defunct_all" ] || return 1
-    start=$(gf_poll_now) || return 1
-    gf_poll_fresh "$start" "$budget" || return 1
-    printf '1\n' > "$base/front_end_ipv4_stop" || return 1
-    printf '1\n' > "$base/front_end_ipv6_stop" || return 1
-    [ "$(gf_ecm_number "$base/front_end_ipv4_stop")" = 1 ] &&
-        [ "$(gf_ecm_number "$base/front_end_ipv6_stop")" = 1 ] || return 1
-    printf '1\n' > "$base/ecm_db/defunct_all" || return 1
-    # Bounded polling; never assume that a fixed delay drained hardware.
-    # Outer timeout is also required for production, as debugfs I/O may block.
     while [ "$polls" -lt 100 ]; do
         gf_poll_fresh "$start" "$budget" || return 1
         if gf_ecm_counters_drained "$base"; then
@@ -83,10 +99,10 @@ gf_ecm_drain_bounded() {
 # Measure the complete native drain invocation, including process overhead.
 # Preserve its status. A clock failure is an unknown result, not success.
 gf_ecm_drain_report() {
-    local start elapsed rc=0
-    start=$(gf_poll_now) || return 1
+    local start="" elapsed rc=0
+    start=$(gf_poll_now) || start=""
     gf_ecm_drain_bounded "$@" || rc=$?
-    if elapsed=$(_gf_poll_elapsed_ms "$start"); then
+    if [ -n "$start" ] && elapsed=$(_gf_poll_elapsed_ms "$start"); then
         printf 'ecm_drain_elapsed_ms=%s\n' "$elapsed"
     else
         printf 'ecm_drain_elapsed_ms=unknown\n'

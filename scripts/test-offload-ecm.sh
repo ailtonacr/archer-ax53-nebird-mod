@@ -53,7 +53,13 @@ printf '0\n' > "$base/ecm_nss_ipv6/pending_decel_count"
 (
     GF_CLOCK_FILE="$tmp/clock"
     printf 'bad\n' > "$GF_CLOCK_FILE"
+    printf '0\n' > "$base/front_end_ipv4_stop"
+    printf '0\n' > "$base/front_end_ipv6_stop"
+    printf '0\n' > "$base/ecm_db/defunct_all"
     reject gf_ecm_suspend_and_drain "$base" 500
+    [ "$(cat "$base/front_end_ipv4_stop")" = 1 ]
+    [ "$(cat "$base/front_end_ipv6_stop")" = 1 ]
+    [ "$(cat "$base/ecm_db/defunct_all")" = 1 ]
 )
 (
     gf_poll_now() { echo 10.00; }
