@@ -127,29 +127,30 @@ subprocess.run([sys.executable, str(stage / "verify-native-candidate.py"),
 """
 
 
-def build_launcher(argv, results):
-    """Record the actual container exit status; refuse reuse of output.
-
-    The host marker is written even if Docker fails before its telemetry
-    process starts. A missing marker remains an incomplete build.
-    """
-    result_dir = shlex.quote(str(results))
+def phase_launcher(argv, directory, phase, artifact):
+    """Publish the actual process exit status, without reusing an attempt."""
+    if phase not in ("build", "verify"):
+        raise ValueError("invalid launcher phase")
+    result_dir = shlex.quote(str(directory))
     command_line = shlex.join(argv)
+    marker = phase + ".exit"
     return (
         "#!/bin/sh\nset -eu\numask 077\n"
         f"results={result_dir}\n"
         '[ -d "$results" ] && [ ! -L "$results" ] || exit 1\n'
-        # Atomic directory claim serializes invocations of this launcher.
-        'mkdir "$results/.build-started" || exit 1\n'
-        '[ ! -e "$results/build.exit" ] && [ ! -L "$results/build.exit" ] || exit 1\n'
-        '[ ! -e "$results/Archer-AX53-Failover-final.bin" ] && '
-        '[ ! -L "$results/Archer-AX53-Failover-final.bin" ] || exit 1\n'
+        f'mkdir "$results/.{phase}-started" || exit 1\n'
+        f'[ ! -e "$results/{marker}" ] && [ ! -L "$results/{marker}" ] || exit 1\n'
+        f'[ ! -e "$results/{artifact}" ] && [ ! -L "$results/{artifact}" ] || exit 1\n'
         'rc=0\n' + command_line + ' || rc=$?\n'
-        'tmp=$(mktemp "$results/build.exit.tmp.XXXXXX") || exit 1\n'
+        f'tmp=$(mktemp "$results/{marker}.tmp.XXXXXX") || exit 1\n'
         'trap \'rm -f "$tmp"\' EXIT\n'
-        'printf "%s\\n" "$rc" > "$tmp" && mv "$tmp" "$results/build.exit" || exit 1\n'
+        f'printf "%s\\n" "$rc" > "$tmp" && mv "$tmp" "$results/{marker}" || exit 1\n'
         'exit "$rc"\n'
     )
+
+
+def build_launcher(argv, results):
+    return phase_launcher(argv, results, "build", "Archer-AX53-Failover-final.bin")
 
 
 def prepare_verification(root, inputs, results, receipt, args):
@@ -174,7 +175,8 @@ def prepare_verification(root, inputs, results, receipt, args):
         "-w", "/verify", image, "python3", "-c", VERIFY_BOOTSTRAP,
         receipt["source_archive_sha256"], image, str(args.build_number),
     ]
-    write_new(root / "verify-command.sh", "#!/bin/sh\nset -eu\nexec " + shlex.join(argv) + "\n")
+    write_new(root / "verify-command.sh",
+              phase_launcher(argv, verify_root, "verify", "evidence"))
 
 
 def prepare(args):

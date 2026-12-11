@@ -178,7 +178,9 @@ def verify(root, expected):
         regular(root, "inputs/public_key"), inputs["toolchain_image_id"], number,
         regular(root, "inputs/timeout_receipt"),
     )
-    require(regular(root, "output/build.exit").read_text().strip() == "0", "build did not complete")
+    require(regular(root, "output/build.exit").read_bytes() == b"0\n", "build did not complete")
+    require(regular(root, "verification/verify.exit").read_bytes() == b"0\n",
+            "independent verifier did not complete")
     image = regular(root, FIRMWARE)
     require(digest(image) == expected, "candidate image hash mismatch")
     evidence = regular(root, "verification/evidence/verification.json")
