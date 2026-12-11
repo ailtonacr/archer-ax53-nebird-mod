@@ -93,6 +93,22 @@ def load_context():
 candidate = load_module("release_candidate", "verify-native-candidate.py")
 
 
+def verify_frozen_build_gate(archive):
+    """Recheck the original checklist, not the post-build source tree."""
+    gate = load_module("release_gate", "check-build-gate.py")
+    with tarfile.open(archive, "r:") as source:
+        matches = [member for member in source if member.name == "CHECKLIST.md"]
+        require(len(matches) == 1 and matches[0].isfile() and
+                0 < matches[0].size <= 2 * 1024 * 1024,
+                "missing or invalid frozen checklist")
+        with source.extractfile(matches[0]) as stream:
+            checklist = stream.read().decode("utf-8")
+    pending = gate.blockers(checklist, "build")
+    require(not pending, "frozen build gate closed: " + ", ".join(
+        ident for ident, _ in pending))
+    return True
+
+
 def verify_archive_runtime(archive, runtime_hashes):
     """Check all byte-for-byte packaged sources, without extracting or executing."""
     with tarfile.open(archive, "r:") as source:
@@ -186,7 +202,9 @@ def verify(root, expected):
     evidence = regular(root, "verification/evidence/verification.json")
     receipt = read_json(evidence)
     verify_image_evidence(receipt, context, expected, image.stat().st_size, number)
-    archive_members = verify_archive_runtime(regular(root, "inputs/source.tar"), receipt["runtime_sha256"])
+    archive = regular(root, "inputs/source.tar")
+    verify_frozen_build_gate(archive)
+    archive_members = verify_archive_runtime(archive, receipt["runtime_sha256"])
     package = load_module("release_timeout", "package-timeout.py")
     package.verify(*(regular(root, "inputs/" + name) for name in
                      ("timeout_receipt", "timeout_binary", "timeout_source", "timeout_license", "timeout_report")))
