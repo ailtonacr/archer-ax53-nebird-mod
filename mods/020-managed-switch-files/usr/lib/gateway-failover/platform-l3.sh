@@ -506,6 +506,19 @@ gf_wan_applied_save() {
     gf_wan_record_write "$GF_RUN/wan.applied" "$@" &&
         rm -f "$GF_RUN/wan.lease"
 }
+# Compare the received receipt to the already validated applied tuple.
+# Run in a subshell so the metadata read cannot overwrite the caller's
+# loaded lease. Legacy applied-only records remain readable.
+gf_wan_received_matches_loaded() (
+    local ip="$GF_WAN_IP" prefix="$GF_WAN_PREFIX" net="$GF_WAN_NET"
+    local gateway="$GF_UPSTREAM" dns="$GF_WAN_LEASE_DNS" deadline="$GF_WAN_EXPIRES"
+    if [ ! -e "$GF_RUN/wan.received" ] && [ ! -L "$GF_RUN/wan.received" ]; then return 0; fi
+    gf_wan_record_read "$GF_RUN/wan.received" &&
+        [ "$GF_WAN_IP" = "$ip" ] && [ "$GF_WAN_PREFIX" = "$prefix" ] &&
+        [ "$GF_WAN_NET" = "$net" ] && [ "$GF_UPSTREAM" = "$gateway" ] &&
+        [ "$GF_WAN_LEASE_DNS" = "$dns" ] && [ "$GF_WAN_EXPIRES" = "$deadline" ]
+)
+
 gf_wan_applied_load() {
     # A stale mirror must not become authority after a torn publication.
     GF_WAN_IP="" GF_WAN_PREFIX="" GF_WAN_NET="" GF_UPSTREAM=""
@@ -513,7 +526,8 @@ gf_wan_applied_load() {
     [ ! -e "$GF_RUN/wan.reconcile" ] && [ ! -L "$GF_RUN/wan.reconcile" ] || return 1
     gf_wan_record_read "$GF_RUN/wan.applied" || return 1
     [ "$GF_WAN_MODE" != dhcp ] && return 0
-    if gf_wan_deadline_live "$GF_WAN_EXPIRES"; then
+    if gf_wan_deadline_live "$GF_WAN_EXPIRES" &&
+        gf_wan_received_matches_loaded; then
         return 0
     fi
     # Do not leak expired/legacy record values into callers that probe state
@@ -936,18 +950,16 @@ gf_wan_process_events() {
     [ "$GF_WAN_MODE" = dhcp ] || return 0
     queue=$(gf_wan_queue_state) || return 1
     case "$queue" in empty) return 0;; pending) ;; *) return 1;; esac
-    active_id=$(gf_l3_wan_dhcp_identity 2>/dev/null || echo "")
+    # An unreadable identity is not proof that a callback is stale.
+    # Leave pending events for the verified restart path.
+    active_id=$(gf_l3_wan_dhcp_identity 2>/dev/null) || return 1
+    [ -n "$active_id" ] || return 1
 
     for evf in "$qdir"/ev-*; do
         [ -f "$evf" ] && [ ! -L "$evf" ] || continue
         if ! record=$(gf_wan_event_read "$evf"); then
             rm -f "$evf" || return 1
             last_rc=1
-            continue
-        fi
-        # If DHCP client was stopped or we are no longer in claim/FAILOVER, discard stale events.
-        if [ -z "$active_id" ]; then
-            rm -f "$evf" || return 1
             continue
         fi
         ev="" cid="" iface="" eip="" esub="" egw="" edns="" elease="" ets=""
@@ -970,8 +982,8 @@ EOF
         # Keep the event until the mutation/compensation finishes. If the
         # controller is killed before the reconcile marker is written, the
         # next controller must still see this event rather than lose it.
+        [ "$(gf_l3_wan_dhcp_identity 2>/dev/null || :)" = "$active_id" ] || return 1
         if [ -z "$cid" ] || [ "$cid" != "$active_id" ] ||
-            [ "$(gf_l3_wan_dhcp_identity 2>/dev/null || :)" != "$active_id" ] ||
             [ "$iface" != "$GF_WAN" ]; then
             rm -f "$evf" || return 1
             continue
@@ -1135,21 +1147,6 @@ gf_wan_unleased_kernel_verify() {
     gf_routing_table_inventory "$routes" "$expected" >/dev/null
 }
 
-# A received record is optional for old applied-only state, but if present
-# it must describe exactly the applied generation. No received-only state
-# may be considered an idle acquisition or stable lease.
-gf_wan_receipt_pair_valid() (
-    local ip prefix net gateway dns deadline
-    if [ ! -e "$GF_RUN/wan.received" ] && [ ! -L "$GF_RUN/wan.received" ]; then return 0; fi
-    gf_wan_record_read "$GF_RUN/wan.received" || return 1
-    ip=$GF_WAN_IP prefix=$GF_WAN_PREFIX net=$GF_WAN_NET gateway=$GF_UPSTREAM
-    dns=$GF_WAN_LEASE_DNS deadline=$GF_WAN_EXPIRES
-    gf_wan_record_read "$GF_RUN/wan.applied" &&
-        [ "$GF_WAN_IP" = "$ip" ] && [ "$GF_WAN_PREFIX" = "$prefix" ] &&
-        [ "$GF_WAN_NET" = "$net" ] && [ "$GF_UPSTREAM" = "$gateway" ] &&
-        [ "$GF_WAN_LEASE_DNS" = "$dns" ] && [ "$GF_WAN_EXPIRES" = "$deadline" ]
-)
-
 gf_wan_runtime_state() (
     local queue
     [ "$GF_WAN_MODE" = dhcp ] || { echo static; return 0; }
@@ -1163,8 +1160,6 @@ gf_wan_runtime_state() (
         echo events
     elif [ -e "$GF_RUN/wan.lease" ] || [ -L "$GF_RUN/wan.lease" ]; then
         echo legacy-lease-record
-    elif ! gf_wan_receipt_pair_valid; then
-        echo reconcile
     elif [ -e "$GF_RUN/wan.applied" ] || [ -L "$GF_RUN/wan.applied" ]; then
         # Load one canonical record. Distinguish an invalid receipt from
         # a valid receipt whose associated kernel resources have drifted.
@@ -1176,6 +1171,8 @@ gf_wan_runtime_state() (
         else
             echo lease-kernel-drift
         fi
+    elif [ -e "$GF_RUN/wan.received" ] || [ -L "$GF_RUN/wan.received" ]; then
+        echo reconcile
     elif gf_wan_unleased_kernel_verify; then
         echo acquiring
     else
