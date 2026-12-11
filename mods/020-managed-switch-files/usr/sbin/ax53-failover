@@ -838,28 +838,142 @@ controller_identity() {
     printf '%s %s\n' "$pid" "$birth"
 }
 
-controller_submit() {
-    local epoch="$1" queue="$RUN/gateway-failover.queue" stage job arg rc t0="" t1="" dt_ms=0
-    shift
-    if command -v gf_mono_now_safe >/dev/null 2>&1; then t0=$(gf_mono_now_safe); fi
-    mkdir -p "$queue" || return 1
-    stage=$(mktemp -d "$queue/.submit.XXXXXX") || return 1
-    job="$queue/request.$$.${stage##*.}"
-    [ ! -e "$job" ] || { rm -rf "$stage"; return 1; }
-    if ! gf_identity "$$" > "$stage/caller" ||
-        ! printf '%s\n' "$epoch" > "$stage/controller"; then
-        rm -rf "$stage"; return 1
+# A request is a private, atomically published directory. Validate its
+# complete file set before dispatch or removal; no recursive deletion.
+# Pending/running/complete are distinct even after a supervisor restart.
+controller_queue_path() {
+    local queue="$RUN/gateway-failover.queue"
+    [ ! -L "$queue" ] || return 1
+    if [ ! -e "$queue" ]; then
+        [ "${1:-}" = create ] || return 1
+        mkdir -m 700 "$queue" 2>/dev/null ||
+            { [ -d "$queue" ] && [ ! -L "$queue" ]; } || return 1
     fi
+    [ -d "$queue" ] && [ ! -L "$queue" ] || return 1
+    printf '%s\n' "$queue"
+}
+
+controller_job_files_valid() (
+    local job="$1" queue entry
+    queue=$(controller_queue_path) || return 1
+    [ "${job%/*}" = "$queue" ] && [ -d "$job" ] && [ ! -L "$job" ] || return 1
+    case "${job##*/}" in request.*|.submit.*) ;; *) return 1;; esac
+    set +f
+    for entry in "$job"/* "$job"/.[!.]* "$job"/..?*; do
+        [ -e "$entry" ] || [ -L "$entry" ] || continue
+        case "${entry##*/}" in caller|controller|argv|started|stdout|stderr|result|result.tmp) ;;
+            *) return 1;;
+        esac
+        [ -f "$entry" ] && [ ! -L "$entry" ] || return 1
+    done
+)
+
+controller_job_remove() {
+    local job="$1"
+    controller_job_files_valid "$job" || return 1
+    rm -f "$job/caller" "$job/controller" "$job/argv" "$job/started" \
+        "$job/stdout" "$job/stderr" "$job/result" "$job/result.tmp" &&
+        rmdir "$job"
+}
+
+# Bounded record readers do not interpret arbitrary file contents as
+# native arguments. Preserve empty arguments and exact whitespace in argv.
+controller_job_line() {
+    local file="$1" limit="$2" line bytes
+    [ -f "$file" ] && [ ! -L "$file" ] || return 1
+    bytes=$(wc -c < "$file") || return 1
+    [ "$bytes" -gt 0 ] && [ "$bytes" -le "$limit" ] || return 1
+    IFS= read -r line < "$file" || return 1
+    [ "$bytes" -eq $((${#line}+1)) ] || return 1
+    printf '%s\n' "$line"
+}
+
+controller_job_epoch() {
+    local line pid birth
+    line=$(controller_job_line "$1/controller" 32) || return 1
+    IFS=' ' read -r pid birth <<EOF
+$line
+EOF
+    [ "$line" = "$pid $birth" ] || return 1
+    case "$pid:$birth" in *[!0-9:]*|:*|*:) return 1;; esac
+    case "$pid" in 0*) return 1;; esac
+    case "$birth" in 0*) return 1;; esac
+    [ "${#pid}" -le 10 ] && [ "${#birth}" -le 20 ] || return 1
+    printf '%s\n' "$line"
+}
+
+controller_job_result() {
+    local result
+    result=$(controller_job_line "$1/result" 4) || return 1
+    case "$result" in ''|0[0-9]*|*[!0-9]*) return 1;; esac
+    [ "$result" -le 255 ] || return 1
+    printf '%s\n' "$result"
+}
+
+controller_job_argv_valid() {
+    local file="$1" bytes count=0 seen=0 arg
+    [ -f "$file" ] && [ ! -L "$file" ] || return 1
+    bytes=$(wc -c < "$file") || return 1
+    [ "$bytes" -gt 0 ] && [ "$bytes" -le 16384 ] || return 1
+    while IFS= read -r arg; do
+        count=$((count+1)); seen=$((seen+${#arg}+1))
+        [ "$count" -le 64 ] && [ "${#arg}" -le 4096 ] || return 1
+        if [ "$count" -eq 1 ]; then controller_command "$arg" || return 1; fi
+    done < "$file"
+    [ "$count" -gt 0 ] && [ "$bytes" -eq "$seen" ]
+}
+
+controller_job_state() {
+    local job="$1"
+    controller_job_files_valid "$job" || { echo invalid; return 0; }
+    [ -f "$job/caller" ] && [ -f "$job/controller" ] && [ -f "$job/argv" ] ||
+        { echo invalid; return 0; }
+    controller_job_epoch "$job" >/dev/null || { echo invalid; return 0; }
+    if [ -e "$job/result" ]; then
+        if [ -f "$job/started" ] && [ -f "$job/stdout" ] && [ -f "$job/stderr" ] &&
+            controller_job_result "$job" >/dev/null; then echo complete; else echo invalid; fi
+    elif [ -e "$job/started" ]; then
+        echo running
+    elif [ -e "$job/stdout" ] || [ -e "$job/stderr" ] || [ -e "$job/result.tmp" ]; then
+        echo invalid
+    else
+        echo pending
+    fi
+}
+
+controller_submit() {
+    local epoch="$1" queue stage job arg rc t0="" t1="" dt_ms=0
+    local argc=0 bytes=0 _poll_i=0 _ctrl_pid="${1%% *}" _live_ctrl=""
+    shift
+    [ "$#" -gt 0 ] && controller_command "$1" || return 2
+    # Reject an oversized request before creating a directory.
     for arg in "$@"; do
         case "$arg" in *'
-'*) rm -rf "$stage"; return 1;; esac
-        printf '%s\n' "$arg" >> "$stage/argv" || { rm -rf "$stage"; return 1; }
+'*) return 2;; esac
+        argc=$((argc+1)); bytes=$((bytes+${#arg}+1))
+        [ "$argc" -le 64 ] && [ "${#arg}" -le 4096 ] && [ "$bytes" -le 16384 ] || return 2
     done
-    mv "$stage" "$job" || { rm -rf "$stage"; return 1; }
-    # A running job is never retried after a controller restart. A lost
-    # response is explicitly indeterminate; the durable journal is authority.
-    local _poll_i=0 _ctrl_pid="${epoch%% *}" _live_ctrl=""
+    if command -v gf_mono_now_safe >/dev/null 2>&1; then t0=$(gf_mono_now_safe); fi
+    queue=$(controller_queue_path create) || return 1
+    stage=$(mktemp -d "$queue/.submit.XXXXXX") || return 1
+    job="$queue/request.$$.${stage##*.}"
+    if [ -e "$job" ] || [ -L "$job" ] ||
+        ! gf_identity "$$" > "$stage/caller" ||
+        ! printf '%s\n' "$epoch" > "$stage/controller" ||
+        ! printf '%s\n' "$@" > "$stage/argv" ||
+        ! controller_job_argv_valid "$stage/argv" ||
+        [ "$(controller_job_state "$stage")" != pending ]; then
+        controller_job_remove "$stage" || :
+        return 1
+    fi
+    mv "$stage" "$job" || { controller_job_remove "$stage" || :; return 1; }
+    # A job is never repeated because a response was lost. Continue using
+    # the original supervisor epoch while waiting for its result.
     while [ ! -f "$job/result" ]; do
+        if [ ! -d "$job" ] || [ -L "$job" ] || [ -L "$job/result" ]; then
+            echo "controller request changed; inspect status/journal before retrying" >&2
+            return 75
+        fi
         if [ ! -d "/proc/$_ctrl_pid" ] ||
             { [ -r "$RUN/gateway-failover.controller" ] &&
               IFS= read -r _live_ctrl 2>/dev/null < "$RUN/gateway-failover.controller" &&
@@ -869,17 +983,22 @@ controller_submit() {
                 echo "controller restarted; inspect status/journal before retrying" >&2
                 return 75
             fi
+            if [ "$(controller_job_state "$job")" = invalid ]; then
+                echo "invalid controller request; inspect status/journal before retrying" >&2
+                return 75
+            fi
         fi
         _poll_i=$((_poll_i + 1))
-        gf_sleep_ms 100
+        gf_sleep_ms 100 || return 75
     done
+    [ "$(controller_job_state "$job")" = complete ] || return 75
+    [ "$(controller_job_epoch "$job")" = "$epoch" ] || return 75
     local _t_started="" _dt_q=0 _dt_w=0
-    if [ -r "$job/started" ]; then IFS= read -r _t_started 2>/dev/null < "$job/started" || _t_started=""; fi
-    rc=$(cat "$job/result") || return 1
-    case "$rc" in ''|*[!0-9]*) return 1;; esac
-    cat "$job/stdout" || return 1
-    cat "$job/stderr" >&2 || return 1
-    rm -rf "$job" || :
+    _t_started=$(controller_job_line "$job/started" 32 2>/dev/null) || _t_started=""
+    rc=$(controller_job_result "$job") || return 75
+    cat "$job/stdout" || return 75
+    cat "$job/stderr" >&2 || return 75
+    controller_job_remove "$job" || :
     if command -v gf_telemetry_emit >/dev/null 2>&1; then
         t1=$(gf_mono_now_safe)
         dt_ms=$(gf_mono_diff_ms "$t0" "$t1")
@@ -894,40 +1013,54 @@ controller_submit() {
     fi
     return "$rc"
 }
+
 controller_has_requests() {
-    local job
-    for job in "$RUN/gateway-failover.queue"/request.*; do
+    local queue job
+    queue=$(controller_queue_path) || return 1
+    for job in "$queue"/request.*; do
         [ -d "$job" ] && [ ! -L "$job" ] && [ ! -e "$job/result" ] &&
-            [ ! -e "$job/started" ] &&
-            [ "$(cat "$job/controller" 2>/dev/null || :)" = "$controller_epoch" ] &&
-            [ "$(gf_owner_state "$job/caller")" = live ] && return 0
+            [ ! -L "$job/result" ] && [ ! -e "$job/started" ] &&
+            [ ! -L "$job/started" ] || continue
+        [ "$(controller_job_epoch "$job" 2>/dev/null || :)" = "$controller_epoch" ] &&
+            [ "$(gf_owner_state "$job/caller")" = live ] &&
+            [ "$(controller_job_state "$job")" = pending ] && return 0
     done
     return 1
 }
+
 controller_dispatch_one() {
-    local epoch="$1" job arg rc
-    for job in "$RUN/gateway-failover.queue"/request.*; do
+    local epoch="$1" queue job arg rc state owner job_epoch _job_start
+    queue=$(controller_queue_path) || return 1
+    for job in "$queue"/request.*; do
         [ -d "$job" ] && [ ! -L "$job" ] || continue
-        if [ -e "$job/result" ]; then
-            [ "$(gf_owner_state "$job/caller")" = live ] || rm -rf "$job"
+        state=$(controller_job_state "$job")
+        [ "$state" != invalid ] || continue
+        owner=$(gf_owner_state "$job/caller")
+        job_epoch=$(controller_job_epoch "$job") || continue
+        if [ "$state" = complete ]; then
+            [ "$owner" != stale ] || controller_job_remove "$job" || :
             continue
         fi
-        if [ "$(cat "$job/controller" 2>/dev/null || :)" != "$epoch" ] ||
-            [ "$(gf_owner_state "$job/caller")" != live ]; then
-            # Never execute a command submitted to a dead supervisor.
-            # A surviving worker still has its own network lock.
-            if [ "$(gf_lock_state "$LOCK")" = absent ]; then rm -rf "$job"; fi
+        if [ "$job_epoch" != "$epoch" ] || [ "$owner" != live ]; then
+            # Preserve unknown ownership. Old-generation work may only
+            # be discarded after the global network lock is absent.
+            if [ "$owner" != unknown ] && [ "$(gf_lock_state "$LOCK")" = absent ]; then
+                controller_job_remove "$job" || :
+            fi
             continue
         fi
-        [ ! -e "$job/started" ] || continue
-        set --
-        while IFS= read -r arg; do set -- "$@" "$arg"; done < "$job/argv"
+        [ "$state" = pending ] || continue
         rc=0
-        # If storage can no longer record a job, retire this generation
-        # instead of leaving a live caller waiting for an impossible result.
-        local _job_start=0
+        set --
+        if controller_job_argv_valid "$job/argv"; then
+            while IFS= read -r arg; do set -- "$@" "$arg"; done < "$job/argv"
+        fi
+        # Claim the job before running the worker. A failed or incomplete
+        # result is indeterminate; never execute a running job again.
+        _job_start=0
         if command -v gf_mono_now_safe >/dev/null 2>&1; then _job_start=$(gf_mono_now_safe); fi
-        printf '%s\n' "$_job_start" > "$job/started" || die "cannot record controller dispatch"
+        (set -C; printf '%s\n' "$_job_start" > "$job/started") ||
+            die "cannot record controller dispatch"
         if [ "$#" -gt 0 ] && controller_command "$1"; then
             "$0" "$@" > "$job/stdout" 2> "$job/stderr" || rc=$?
         else
@@ -935,7 +1068,8 @@ controller_dispatch_one() {
             printf '%s\n' 'invalid controller command' > "$job/stderr"
             rc=2
         fi
-        printf '%s\n' "$rc" > "$job/result.tmp" && mv "$job/result.tmp" "$job/result" ||
+        (set -C; printf '%s\n' "$rc" > "$job/result.tmp") &&
+            mv "$job/result.tmp" "$job/result" ||
             die "cannot publish controller result; journal is authoritative"
         return 0
     done
