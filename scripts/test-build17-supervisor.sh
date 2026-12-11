@@ -40,7 +40,9 @@ case "${1:-}" in
             7) exit 75;;
             *) exit 1;;
         esac
-        printf '%s %s unknown none 0 0 auto:1:3:30 0\n' "$phase" "$count" > "$STATE"
+        probe=healthy
+        case "$phase" in SUSPECT) probe=down;; RECOVERY) probe=ready;; FAILOVER) probe=unknown;; esac
+        printf '%s %s %s none 0 0 auto:1:3:30:1 0\n' "$phase" "$count" "$probe" > "$STATE"
         echo $(( $(cat "$RUN/clock") + duration )) > "$RUN/clock"
         exit 0;;
 esac
@@ -48,6 +50,8 @@ esac
 . "$LIB/telemetry.sh"
 awk '/^controller_pause_ms\(\) \{/{infn=1} /^controller_admit\(\) \{/{infn=0} infn{print}' "$CLI" > "$RUN/pause.sh"
 awk '/^supervise\(\) \{/{infn=1} /^status_qualification\(\) \(\{?/{infn=0} /^status_qualification\(\)/{infn=0} infn{print}' "$CLI" > "$RUN/supervisor.sh"
+awk '/^state_time_valid\(\) \{/{infn=1} /^save_state\(\) \{/{infn=0} /^read_runtime_state\(\) \{/{infn=1} /^load_state\(\) \{/{infn=0} /^controller_service_wan_due\(\) \{/{infn=1} /^controller_pause\(\) \{/{infn=0} infn{print}' "$CLI" > "$RUN/records.sh"
+. "$RUN/records.sh"
 . "$RUN/pause.sh"
 . "$RUN/supervisor.sh"
 gf_proc_parent() { echo 1; }
@@ -58,6 +62,7 @@ controller_has_requests() { return 1; }
 gf_admin_waiting_present() { return 1; }
 gf_led_bridge_enabled() { return 1; }
 gf_journal_is() { [ "$(cat "$1")" = "$2" ]; }
+monotonic_now() { echo $(( $(cat "$RUN/clock") / 1000 )); }
 monotonic_now_precise() { awk '{printf "%.3f\n",$1/1000}' "$RUN/clock"; }
 gf_sleep_ms() { echo $(( $(cat "$RUN/clock") + $1 )) > "$RUN/clock"; }
 controller_pause() {

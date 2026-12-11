@@ -1089,6 +1089,23 @@ controller_submit() {
     return "$rc"
 }
 
+# Only a never-published staging directory with a proven dead caller
+# is eligible for automatic cleanup. Missing or ambiguous identity and
+# every started request remain available for explicit investigation.
+controller_sweep_staging() {
+    local queue="$1" job
+    for job in "$queue"/.submit.*; do
+        [ -d "$job" ] && [ ! -L "$job" ] || continue
+        controller_job_files_valid "$job" || continue
+        [ ! -e "$job/started" ] && [ ! -L "$job/started" ] &&
+            [ ! -e "$job/result" ] && [ ! -L "$job/result" ] &&
+            [ ! -e "$job/stdout" ] && [ ! -e "$job/stderr" ] &&
+            [ ! -e "$job/result.tmp" ] || continue
+        [ "$(gf_owner_state "$job/caller")" = stale ] || continue
+        controller_job_remove "$job" || :
+    done
+}
+
 controller_has_requests() {
     local queue job
     queue=$(controller_queue_path) || return 1
@@ -1106,6 +1123,7 @@ controller_has_requests() {
 controller_dispatch_one() {
     local epoch="$1" queue job arg rc state owner job_epoch _job_start
     queue=$(controller_queue_path) || return 1
+    controller_sweep_staging "$queue"
     for job in "$queue"/request.*; do
         [ -d "$job" ] && [ ! -L "$job" ] || continue
         state=$(controller_job_state "$job")
