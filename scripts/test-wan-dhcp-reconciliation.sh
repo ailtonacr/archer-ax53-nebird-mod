@@ -62,6 +62,7 @@ gf_ip() {
 }
 publish() {
     local seq="$1" event="$2" identity="$3" ip="${4:-}" gw="${5:-}"
+    printf '%d\n' "$((10#$seq))" > "$GF_RUN/dhcp-events/.seq"
     cat > "$GF_RUN/dhcp-events/ev-$seq" <<EOF
 seq=$seq
 event=$event

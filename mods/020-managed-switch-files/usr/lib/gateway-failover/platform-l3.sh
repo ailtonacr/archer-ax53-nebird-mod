@@ -912,12 +912,12 @@ gf_wan_event_read() {
 gf_wan_event_valid() { gf_wan_event_read "$1" >/dev/null; }
 
 gf_wan_process_events() {
-    local context_mode="${1:-runtime}" qdir="$GF_RUN/dhcp-events" active_id evf record
+    local context_mode="${1:-runtime}" qdir="$GF_RUN/dhcp-events" active_id evf record queue
     local ev="" cid="" iface="" eip="" esub="" egw="" edns="" elease="" ets="" k v pre="" rc=0 last_rc=0 deadline
     case "$context_mode" in claim|runtime) ;; *) return 1;; esac
     [ "$GF_WAN_MODE" = dhcp ] || return 0
-    [ ! -L "$qdir" ] || return 1
-    [ -d "$qdir" ] || return 0
+    queue=$(gf_wan_queue_state) || return 1
+    case "$queue" in empty) return 0;; pending) ;; *) return 1;; esac
     active_id=$(gf_l3_wan_dhcp_identity 2>/dev/null || echo "")
 
     for evf in "$qdir"/ev-*; do
@@ -1431,6 +1431,17 @@ gf_legacy_announce() {
 }
 
 
+# Initial DHCP admission is distinct from a stable routed lease. The
+# queue, client identity, receipt and exact address must agree before
+# the caller proceeds to the next ownership stage.
+gf_wan_claim_ready() {
+    [ "$(gf_wan_queue_state)" = empty ] &&
+        gf_l3_wan_dhcp_identity >/dev/null &&
+        gf_wan_applied_load &&
+        gf_wan_addr_exact "$GF_WAN_IP/$GF_WAN_PREFIX" &&
+        [ "$(gf_wan_queue_state)" = empty ]
+}
+
 gf_l3_claim() {
     local n=0 t0="" t1="" dt_ms=0 start_sec="" now_sec="" elapsed_s=0 poll_t0=""
     gf_no_addr "$GF_LAN" "$GF_GW/24" || return 1
@@ -1445,9 +1456,9 @@ gf_l3_claim() {
         gf_l3_wan_dhcp_start || return 1
         start_sec=$(gf_wan_now 2>/dev/null || echo "")
         poll_t0=$(gf_l3_poll_now 2>/dev/null || :)
-        while ! gf_wan_applied_load 2>/dev/null; do
+        while ! gf_wan_claim_ready 2>/dev/null; do
             gf_wan_process_events claim >/dev/null 2>&1 || :
-            if gf_wan_applied_load 2>/dev/null; then break; fi
+            if gf_wan_claim_ready 2>/dev/null; then break; fi
             if gf_l3_poll_expired "$poll_t0" 15000; then
                 gf_l3_wan_dhcp_stop || return 1
                 gf_wan_deconfig_apply >/dev/null 2>&1 || :
@@ -1504,9 +1515,11 @@ gf_routing_install_current() {
 
 gf_l3_start_routing() {
     if [ "$GF_WAN_MODE" = dhcp ]; then
-        gf_wan_process_events claim >/dev/null 2>&1 || :
+        gf_wan_process_events claim >/dev/null 2>&1 &&
+            gf_wan_claim_ready || return 1
+    else
+        gf_l3_wan_active_load || return 1
     fi
-    gf_l3_wan_active_load || return 1
     gf_routing_off && [ "$(gf_forwarding_get)" = 0 ] || return 1
     gf_routing_install_current && gf_forwarding_set 1 &&
         [ "$(gf_forwarding_get)" = 1 ]
