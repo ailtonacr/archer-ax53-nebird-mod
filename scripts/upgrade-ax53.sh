@@ -20,7 +20,6 @@ image="$dir/output/Archer-AX53-Failover-final.bin"
 meta="$dir/source/rootfs/etc/managed-switch-build"
 [[ -f $image && -f $meta ]] || die "missing firmware or build metadata"
 [[ $(cat "$dir/output/build.exit") == 0 ]] || die "build failed"
-python3 "$dir/source/scripts/check-build-gate.py" "$dir/source/CHECKLIST.md" --phase build || die "candidate build gate is blocked"
 [[ $(sha256sum "$image" | cut -d' ' -f1) == "$digest" ]] || die "firmware SHA256 mismatch"
 field() { awk -F= -v k="$2" '$1==k {n++;v=substr($0,length(k)+2)} END{if(n!=1||v=="")exit 1;print v}' "$1"; }
 target_build=$(field "$meta" build)
@@ -35,6 +34,10 @@ if (( target_build >= 18 )); then
     python3 "$repo/scripts/verify-release-evidence.py" "$dir" "$digest" ||
         die "candidate evidence does not bind the frozen image"
 else
+    # Historical images retain their original checklist contract, but
+    # execute the trusted repository checker, not code in the build tree.
+    python3 "$repo/scripts/check-build-gate.py" "$dir/source/CHECKLIST.md" --phase build ||
+        die "candidate build gate is blocked"
     [[ $(cat "$dir/output/verify.exit") == 0 ]] || die "independent verification failed"
 fi
 
