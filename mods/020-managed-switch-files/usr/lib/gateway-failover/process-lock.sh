@@ -445,85 +445,130 @@ gf_txn_ctx_digest() {
     printf '%s\n' "$sum"
 }
 
-gf_txn_ctx_write() {
-    local file="$1" lock="$2" data="$3" journal="$4" state="$5"
-    local dir owner_pid owner_start extra boot digest ts tmp
-    local observed_ts="${6:-}" observed_digest="${7:-}"
-    gf_txn_ctx_transition_valid "$journal" "$journal" "$state" || return 1
-    dir=${file%/*}
-    [ -n "$dir" ] && [ -d "$dir" ] && [ ! -L "$dir" ] || return 1
-    [ ! -L "$file" ] || return 1
-    gf_lock_owned_by_ancestor "$lock" || return 1
-    IFS=' ' read -r owner_pid owner_start extra < "$lock/owner" 2>/dev/null || return 1
-    [ -z "$extra" ] || return 1
-    boot=$(gf_boot_id_current) || return 1
-    digest=$(gf_txn_ctx_digest "$data") || return 1
-    # Require the original observation start and profile digest; no API
-    # exists to mint a new timestamp for already observed hardware.
-    [ "$#" -eq 7 ] && [ -n "$observed_ts" ] &&
-        [ "$observed_digest" = "$digest" ] && gf_poll_fresh "$observed_ts" 3000 || return 1
-    ts=$observed_ts
-    tmp=$(mktemp "$file.tmp.XXXXXX" 2>/dev/null) || return 1
-    if chmod 0600 "$tmp" 2>/dev/null &&
-        printf '%s %s %s %s %s %s %s %s\n' "$owner_pid" "$owner_start" "$boot" "$digest" "$journal" "$journal" "$state" "$ts" > "$tmp" 2>/dev/null &&
-        mv "$tmp" "$file" 2>/dev/null; then
-        return 0
-    fi
-    rm -f "$tmp" 2>/dev/null || :
-    return 1
+# An observation is a single canonical record, not a mutable cache.
+# Read once, validate the complete byte count, and return the exact tuple.
+gf_txn_ctx_read() {
+    local file="$1" bytes record
+    local opid ostart boot digest observed expected asic stamp extra
+    [ -f "$file" ] && [ ! -L "$file" ] || return 1
+    bytes=$(wc -c < "$file") || return 1
+    [ "$bytes" -gt 0 ] && [ "$bytes" -le 256 ] || return 1
+    IFS= read -r record < "$file" || return 1
+    [ "$bytes" -eq $((${#record}+1)) ] || return 1
+    IFS=' ' read -r opid ostart boot digest observed expected asic stamp extra <<EOF
+$record
+EOF
+    [ -z "$extra" ] &&
+        [ "$record" = "$opid $ostart $boot $digest $observed $expected $asic $stamp" ] || return 1
+    case "$opid:$ostart" in *[!0-9:]*|:*|*:) return 1;; esac
+    case "$opid" in 0*) return 1;; esac
+    case "$ostart" in 0*) return 1;; esac
+    [ "${#opid}" -le 10 ] && [ "$opid" -gt 1 ] &&
+        [ "$opid" -le 2147483647 ] && [ "${#ostart}" -le 20 ] || return 1
+    case "$digest" in ''|*[!0-9a-f]*) return 1;; esac
+    [ "${#digest}" -eq 64 ] || return 1
+    # Exact boot and clock syntax. Live equality/freshness is checked separately.
+    printf '%s\n' "$boot $stamp" | LC_ALL=C awk '
+        NF==2 && length($1)==36 && $1~/^[a-f0-9-]+$/ &&
+        $2~/^[0-9]+(\.[0-9]+)?$/ && length($2)<=24 {
+            split($1,a,"-")
+            if(length(a[1])==8&&length(a[2])==4&&length(a[3])==4&&
+               length(a[4])==4&&length(a[5])==12)ok=1
+        } END {exit !(NR==1&&ok)}' || return 1
+    gf_txn_ctx_transition_valid "$observed" "$expected" "$asic" || return 1
+    printf '%s\n' "$record"
 }
 
-gf_txn_ctx_promote_journal() {
-    local file="$1" lock="$2" data="$3" from_journal="$4" to_journal="$5" expected_asic="$6" max_age_ms="${7:-3000}"
-    local dir opid ostart cboot cdigest cobs_j cexp_j casic cts extra live_owner live_boot live_digest live_journal tmp
-    dir=${file%/*}
-    [ -n "$dir" ] && [ -d "$dir" ] && [ ! -L "$dir" ] || { rm -f "$file" 2>/dev/null || :; return 1; }
-    [ -f "$file" ] && [ ! -L "$file" ] || { rm -f "$file" 2>/dev/null || :; return 1; }
-    IFS=' ' read -r opid ostart cboot cdigest cobs_j cexp_j casic cts extra < "$file" 2>/dev/null || { rm -f "$file" 2>/dev/null || :; return 1; }
-    if [ -n "${extra:-}" ] || [ -z "$opid" ] || [ -z "$ostart" ] || [ -z "$cboot" ] || [ -z "$cdigest" ] ||
-        [ "$cobs_j" != "$from_journal" ] || [ "$cexp_j" != "$from_journal" ] || [ "$casic" != "$expected_asic" ] ||
-        [ -z "$cts" ] || ! gf_txn_ctx_transition_valid "$cobs_j" "$to_journal" "$casic"; then
-        rm -f "$file" 2>/dev/null || :
-        return 1
-    fi
-    if ! gf_lock_owned_by_ancestor "$lock" ||
-        ! IFS= read -r live_owner < "$lock/owner" 2>/dev/null || [ "$live_owner" != "$opid $ostart" ] ||
-        ! live_boot=$(gf_boot_id_current) || [ "$cboot" != "$live_boot" ] ||
-        ! live_journal=$(gf_journal_read "$data/gateway-failover/journal") || [ "$live_journal" != "$to_journal" ] ||
-        ! live_digest=$(gf_txn_ctx_digest "$data") || [ "$cdigest" != "$live_digest" ] ||
-        ! gf_poll_fresh "$cts" "$max_age_ms"; then
-        rm -f "$file" 2>/dev/null || :
-        return 1
-    fi
-    tmp=$(mktemp "$file.tmp.XXXXXX" 2>/dev/null) || { rm -f "$file" 2>/dev/null || :; return 1; }
-    if chmod 0600 "$tmp" 2>/dev/null &&
-        printf '%s %s %s %s %s %s %s %s\n' "$opid" "$ostart" "$cboot" "$cdigest" "$cobs_j" "$to_journal" "$casic" "$cts" > "$tmp" 2>/dev/null &&
-        mv "$tmp" "$file" 2>/dev/null; then
-        return 0
-    fi
-    rm -f "$tmp" "$file" 2>/dev/null || :
-    return 1
-}
-
-gf_txn_ctx_consume() {
-    local file="$1" lock="$2" data="$3" expected_journal="$4" expected_asic="$5" max_age_ms="${6:-3000}"
-    local opid ostart cboot cdigest cobs_j cexp_j casic cts extra live_owner live_boot live_digest live_journal
-    [ -f "$file" ] && [ ! -L "$file" ] || { rm -f "$file" 2>/dev/null || :; return 1; }
-    IFS=' ' read -r opid ostart cboot cdigest cobs_j cexp_j casic cts extra < "$file" 2>/dev/null || { rm -f "$file" 2>/dev/null || :; return 1; }
-    rm -f "$file" 2>/dev/null || :
-    [ -z "${extra:-}" ] && [ -n "$opid" ] && [ -n "$ostart" ] && [ -n "$cboot" ] && [ -n "$cdigest" ] &&
-        [ "$cexp_j" = "$expected_journal" ] && [ "$casic" = "$expected_asic" ] && [ -n "$cts" ] &&
-        gf_txn_ctx_transition_valid "$cobs_j" "$cexp_j" "$casic" || return 1
+# All context consumers use the same ownership/freshness predicate. The
+# expected journal is explicit because journal promotion happens AFTER
+# the caller durably records the transition. No timestamp is renewed here.
+gf_txn_ctx_live_matches() {
+    local lock="$1" data="$2" journal="$3" age="$4" record="$5"
+    local opid ostart boot digest observed expected asic stamp
+    local live_owner live_boot live_digest live_journal
+    IFS=' ' read -r opid ostart boot digest observed expected asic stamp <<EOF
+$record
+EOF
     gf_lock_owned_by_ancestor "$lock" || return 1
     IFS= read -r live_owner < "$lock/owner" 2>/dev/null || return 1
     [ "$live_owner" = "$opid $ostart" ] || return 1
     live_boot=$(gf_boot_id_current) || return 1
-    [ "$cboot" = "$live_boot" ] || return 1
+    [ "$boot" = "$live_boot" ] || return 1
     live_journal=$(gf_journal_read "$data/gateway-failover/journal") || return 1
-    [ "$live_journal" = "$expected_journal" ] || return 1
+    [ "$live_journal" = "$journal" ] || return 1
     live_digest=$(gf_txn_ctx_digest "$data") || return 1
-    [ "$cdigest" = "$live_digest" ] || return 1
-    gf_poll_fresh "$cts" "$max_age_ms"
+    [ "$digest" = "$live_digest" ] && gf_poll_fresh "$stamp" "$age"
+}
+
+# Shared atomic RAM publication, with readback of the exact canonical tuple.
+# Only the network lock owner may call this helper. It never syncs to flash.
+gf_txn_ctx_publish() (
+    umask 077
+    local file="$1" record="$2" dir tmp
+    dir=${file%/*}
+    [ "$dir" != "$file" ] && [ -d "$dir" ] && [ ! -L "$dir" ] || return 1
+    [ ! -L "$file" ] && { [ ! -e "$file" ] || [ -f "$file" ]; } || return 1
+    tmp=$(mktemp "$file.tmp.XXXXXX") || return 1
+    trap 'rm -f "$tmp"' EXIT
+    trap 'exit 1' HUP INT TERM
+    printf '%s\n' "$record" > "$tmp" && chmod 0600 "$tmp" &&
+        [ "$(gf_txn_ctx_read "$tmp")" = "$record" ] &&
+        mv "$tmp" "$file" &&
+        [ "$(gf_txn_ctx_read "$file")" = "$record" ]
+)
+
+gf_txn_ctx_discard() {
+    # Absence is part of the postcondition. A failed unlink cannot be
+    # interpreted as a one-time observation successfully consumed.
+    rm -f "$1" 2>/dev/null &&
+        [ ! -e "$1" ] && [ ! -L "$1" ]
+}
+
+gf_txn_ctx_write() {
+    local file="$1" lock="$2" data="$3" journal="$4" state="$5"
+    local owner boot digest record observed_ts="${6:-}" observed_digest="${7:-}"
+    [ "$#" -eq 7 ] || return 1
+    gf_txn_ctx_transition_valid "$journal" "$journal" "$state" || return 1
+    gf_lock_owned_by_ancestor "$lock" || return 1
+    IFS= read -r owner < "$lock/owner" 2>/dev/null || return 1
+    boot=$(gf_boot_id_current) || return 1
+    digest=$(gf_txn_ctx_digest "$data") || return 1
+    [ "$observed_digest" = "$digest" ] && [ -n "$observed_ts" ] || return 1
+    record="$owner $boot $digest $journal $journal $state $observed_ts"
+    gf_txn_ctx_live_matches "$lock" "$data" "$journal" 3000 "$record" || return 1
+    gf_txn_ctx_publish "$file" "$record"
+}
+
+gf_txn_ctx_promote_journal() {
+    local file="$1" lock="$2" data="$3" from_journal="$4" to_journal="$5"
+    local expected_asic="$6" age="${7:-3000}" record
+    local opid ostart boot digest observed expected asic stamp
+    if record=$(gf_txn_ctx_read "$file"); then
+        IFS=' ' read -r opid ostart boot digest observed expected asic stamp <<EOF
+$record
+EOF
+        if [ "$observed" = "$from_journal" ] && [ "$expected" = "$from_journal" ] &&
+            [ "$asic" = "$expected_asic" ] &&
+            gf_txn_ctx_transition_valid "$observed" "$to_journal" "$asic" &&
+            gf_txn_ctx_live_matches "$lock" "$data" "$to_journal" "$age" "$record" &&
+            gf_txn_ctx_publish "$file" "$opid $ostart $boot $digest $observed $to_journal $asic $stamp"; then
+            return 0
+        fi
+    fi
+    gf_txn_ctx_discard "$file" || :
+    return 1
+}
+
+gf_txn_ctx_consume() {
+    local file="$1" lock="$2" data="$3" journal="$4" expected_asic="$5" age="${6:-3000}"
+    local record opid ostart boot digest observed expected asic stamp
+    record=$(gf_txn_ctx_read "$file") || { gf_txn_ctx_discard "$file" || :; return 1; }
+    gf_txn_ctx_discard "$file" || return 1
+    IFS=' ' read -r opid ostart boot digest observed expected asic stamp <<EOF
+$record
+EOF
+    [ "$expected" = "$journal" ] && [ "$asic" = "$expected_asic" ] &&
+        gf_txn_ctx_live_matches "$lock" "$data" "$journal" "$age" "$record"
 }
 
 # Check whether a live administrative CLI is waiting for ax53-network.lock so
