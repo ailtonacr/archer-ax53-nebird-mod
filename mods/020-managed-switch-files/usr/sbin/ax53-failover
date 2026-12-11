@@ -340,6 +340,24 @@ EOF
     LC_ALL=C awk -v since="$first" -v last="$t" 'BEGIN{exit !(since<=last)}' </dev/null || return 1
     case "$observed" in unknown|healthy|ready|down|degraded|upstream-down|local-reachable|local-unreachable) ;; *) return 1;; esac
     case "$decision" in none|takeover|return|blocked) ;; *) return 1;; esac
+    # The sample count must belong to the policy which produced it.
+    # A stale or malformed record cannot shorten a takeover/return window.
+    printf '%s\n' "$cfg" | LC_ALL=C awk -F: -v phase="$p" -v count="$n" \
+        -v probe="$observed" -v action="$decision" -v first="$first" '
+        NF==5 && $1~/^(disabled|observe|lab|auto)$/ && $5~/^[01]$/ {
+            ok=1
+            for(i=2;i<=4;i++)
+                if($i!~/^[1-9][0-9]*$/||length($i)>4||$i+0>3600)ok=0
+            if($3<2||$4<2)ok=0
+            if(count==0 && first+0!=0)ok=0
+            if(count>0 && !(phase=="SUSPECT"||phase=="RECOVERY"))ok=0
+            if(phase=="SUSPECT" && (count>$3|| (count>0&&probe!="down")))ok=0
+            if(phase=="RECOVERY" && (count>$4|| (count>0&&probe!="ready")))ok=0
+            if(action=="takeover" && !(phase=="SUSPECT"&&count==$3&&probe=="down"))ok=0
+            if(action=="return" && !(phase=="RECOVERY"&&count==$4&&probe=="ready"&&$5==1))ok=0
+            if(action=="blocked" && phase!="ERROR")ok=0
+        }
+        END{exit !(NR==1&&ok)}' || return 1
     printf '%s\n' "$p $n $observed $decision $t $first $cfg $duration"
 }
 load_state() {
@@ -1040,6 +1058,12 @@ controller_submit() {
             fi
         fi
         _poll_i=$((_poll_i + 1))
+        # Bound client wait without cancelling a possibly executing worker.
+        # The journal and original result remain authoritative; do not retry.
+        if [ "$_poll_i" -ge 12000 ]; then
+            echo "controller result unavailable; inspect status/journal before retrying" >&2
+            return 75
+        fi
         gf_sleep_ms 100 || return 75
     done
     [ "$(controller_job_state "$job")" = complete ] || return 75
@@ -1093,9 +1117,11 @@ controller_dispatch_one() {
             continue
         fi
         if [ "$job_epoch" != "$epoch" ] || [ "$owner" != live ]; then
-            # Preserve unknown ownership. Old-generation work may only
-            # be discarded after the global network lock is absent.
-            if [ "$owner" != unknown ] && [ "$(gf_lock_state "$LOCK")" = absent ]; then
+            # A never-started request can be discarded after ownership is
+            # resolved. A started request without result is evidence of an
+            # interrupted transaction; retain it for explicit reconciliation.
+            if [ "$state" = pending ] && [ "$owner" != unknown ] &&
+                [ "$(gf_lock_state "$LOCK")" = absent ]; then
                 controller_job_remove "$job" || :
             fi
             continue
