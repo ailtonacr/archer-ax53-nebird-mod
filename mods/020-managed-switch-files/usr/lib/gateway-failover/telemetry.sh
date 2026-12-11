@@ -189,34 +189,54 @@ gf_telemetry_phase_add() {
     esac
 }
 
-gf_telemetry_phases_save() {
-    local run="${GF_RUN_ROOT:-/var/run}" file tmp
+# Phase accounting is diagnostic only. Use the same bounded canonical
+# representation on both sides of the worker boundary. Pin the file
+# across count/read to avoid mixing generations during atomic publication.
+gf_telemetry_phase_record() (
+    local file="$1" bytes line
+    [ -f "$file" ] && [ ! -L "$file" ] || return 1
+    exec 7<"$file" || return 1
+    [ -f /proc/self/fd/7 ] || return 1
+    bytes=$(wc -c < /proc/self/fd/7) || return 1
+    [ "$bytes" -ge 12 ] && [ "$bytes" -le 60 ] || return 1
+    IFS= read -r line <&7 || return 1
+    [ "$bytes" -eq $((${#line}+1)) ] || return 1
+    printf '%s\n' "$line" | LC_ALL=C awk '
+        NF==6 {
+            ok=1
+            for(i=1;i<=6;i++)
+                if($i!~/^(0|[1-9][0-9]*)$/||length($i)>9)ok=0
+            if($0!=$1" "$2" "$3" "$4" "$5" "$6)ok=0
+        }
+        END{if(NR!=1||!ok)exit 1;print $0}'
+)
+
+gf_telemetry_phases_save() (
+    local run="${GF_RUN_ROOT:-/var/run}" file tmp="" record
     file="$run/gateway-failover.txn-phases"
-    [ -d "$run" ] && [ ! -L "$run" ] && { [ ! -e "$file" ] || [ -f "$file" ]; } && [ ! -L "$file" ] || return 0
+    [ -d "$run" ] && [ ! -L "$run" ] &&
+        { [ ! -e "$file" ] || [ -f "$file" ]; } && [ ! -L "$file" ] || return 0
     tmp=$(mktemp "$file.tmp.XXXXXX" 2>/dev/null) || return 0
-    if printf '%s %s %s %s %s %s\n' \
-        "${GF_TM_PREP_MS:-0}" "${GF_TM_FENCE_MS:-0}" "${GF_TM_CUTOVER_MS:-0}" \
-        "${GF_TM_RESTORE_MS:-0}" "${GF_TM_VERIFY_MS:-0}" "${GF_TM_COMP_MS:-0}" > "$tmp" 2>/dev/null &&
-        chmod 0600 "$tmp" 2>/dev/null && mv "$tmp" "$file" 2>/dev/null; then
-        :
-    else
-        rm -f "$tmp" 2>/dev/null || :
-    fi
-}
+    trap 'rm -f "$tmp"' EXIT
+    trap 'exit 0' HUP INT TERM
+    record="${GF_TM_PREP_MS:-0} ${GF_TM_FENCE_MS:-0} ${GF_TM_CUTOVER_MS:-0} ${GF_TM_RESTORE_MS:-0} ${GF_TM_VERIFY_MS:-0} ${GF_TM_COMP_MS:-0}"
+    printf '%s\n' "$record" > "$tmp" 2>/dev/null &&
+        chmod 0600 "$tmp" 2>/dev/null &&
+        [ "$(gf_telemetry_phase_record "$tmp")" = "$record" ] &&
+        mv "$tmp" "$file" 2>/dev/null || :
+    # Accounting must never change a transition's exit status.
+    return 0
+)
 
 gf_telemetry_phases_load() {
-    local run="${GF_RUN_ROOT:-/var/run}" file a b c d e f extra val
+    local run="${GF_RUN_ROOT:-/var/run}" file record
     file="$run/gateway-failover.txn-phases"
     gf_telemetry_phase_reset
-    [ -f "$file" ] && [ ! -L "$file" ] || return 1
-    read -r a b c d e f extra < "$file" 2>/dev/null || return 1
-    [ -z "${extra:-}" ] || return 1
-    for val in "$a" "$b" "$c" "$d" "$e" "$f"; do
-        case "$val" in ''|*[!0-9]*) return 1;; esac
-    done
-    GF_TM_PREP_MS=$a GF_TM_FENCE_MS=$b GF_TM_CUTOVER_MS=$c
-    GF_TM_RESTORE_MS=$d GF_TM_VERIFY_MS=$e GF_TM_COMP_MS=$f
-    return 0
+    record=$(gf_telemetry_phase_record "$file") || return 1
+    IFS=' ' read -r GF_TM_PREP_MS GF_TM_FENCE_MS GF_TM_CUTOVER_MS \
+        GF_TM_RESTORE_MS GF_TM_VERIFY_MS GF_TM_COMP_MS <<EOF
+$record
+EOF
 }
 
 gf_telemetry_summary() {
