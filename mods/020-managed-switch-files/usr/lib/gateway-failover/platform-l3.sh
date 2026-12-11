@@ -215,13 +215,14 @@ gf_mask_to_prefix() {
 }
 
 gf_l3_load() {
-    local f="$1" row
+    local f="$1" row bytes network
     [ -f "$f" ] && [ ! -L "$f" ] || return 1
+    bytes=$(wc -c < "$f") || return 1
+    [ "$bytes" -gt 0 ] && [ "$bytes" -le 4096 ] || return 1
     row=$(LC_ALL=C awk -F= -v control="${GF_CONTROL_IP:-}" '
         function oct(s) {return s ~ /^(0|[1-9][0-9]?[0-9]?)$/ && s+0<=255}
         function ipv4(s,a,n,i) {n=split(s,a,".");if(n!=4)return 0;for(i=1;i<=4;i++)if(!oct(a[i]))return 0;return 1}
         function num(s,a) {split(s,a,".");return ((a[1]*256+a[2])*256+a[3])*256+a[4]}
-        function dotted(n) {return sprintf("%d.%d.%d.%d",int(n/16777216),int(n/65536)%256,int(n/256)%256,n%256)}
         function within(n,lo,hi) {return n>=lo && n<=hi}
         function overlap(a,b,c,d) {return a<=d && c<=b}
         function host(s,p,a) {split(s,a,".");return ipv4(s) && index(s,p)==1 && a[4]>0 && a[4]<255}
@@ -260,20 +261,17 @@ gf_l3_load() {
                 print "dhcp","dhcp","dhcp","dhcp",v["primary_wan_observed"],v["primary_dhcp_start"],v["primary_dhcp_end"],v["dhcp_start"],v["dhcp_end"],v["dns1"],v["dns2"],v["legacy_dns_alias"]
                 exit 0
             }
-            if(!usable_unicast(v["wan_ip"]) || !usable_unicast(v["upstream_gateway"]) ||
-                v["wan_prefix"]!~/^[1-9][0-9]?$/ || v["wan_prefix"]+0<8 || v["wan_prefix"]+0>30) exit 1
-            size=2^(32-v["wan_prefix"]);w=num(v["wan_ip"]);g=num(v["upstream_gateway"])
-            lo=int(w/size)*size;hi=lo+size-1
-            if(w<=lo||w>=hi||g<=lo||g>=hi||g==w ||
-                overlap(lo,hi,num("172.24.0.0"),num("172.31.255.255")) ||
-                overlap(lo,hi,num("192.168.10.0"),num("192.168.10.255"))) exit 1
-            if(control!="" && overlap(lo,hi,c,c+3)) exit 1
+            # Validate the shared WAN subnet contract after parsing.
+            # Keep the static-only collision and DNS constraints here.
+            if(!ipv4(v["wan_ip"]) || !ipv4(v["upstream_gateway"]) ||
+                v["wan_prefix"]!~/^[1-9][0-9]?$/) exit 1
+            w=num(v["wan_ip"]);g=num(v["upstream_gateway"])
             if(v["primary_wan_observed"]!="none"){
                 p=num(v["primary_wan_observed"])
                 if(p==w||p==g) exit 1
             }
             if(v["dns1"]==v["wan_ip"] || v["dns2"]==v["wan_ip"]) exit 1
-            print v["wan_ip"],v["wan_prefix"],dotted(lo) "/" v["wan_prefix"],v["upstream_gateway"],v["primary_wan_observed"],v["primary_dhcp_start"],v["primary_dhcp_end"],v["dhcp_start"],v["dhcp_end"],v["dns1"],v["dns2"],v["legacy_dns_alias"]
+            print v["wan_ip"],v["wan_prefix"],"static",v["upstream_gateway"],v["primary_wan_observed"],v["primary_dhcp_start"],v["primary_dhcp_end"],v["dhcp_start"],v["dhcp_end"],v["dns1"],v["dns2"],v["legacy_dns_alias"]
         }' "$f") || return 1
     set -- $row
     [ "$#" -eq 12 ] || return 1
@@ -281,9 +279,11 @@ gf_l3_load() {
         GF_WAN_MODE=dhcp
         GF_WAN_IP="" GF_WAN_PREFIX="" GF_WAN_NET="" GF_UPSTREAM=""
     else
+        network=$(gf_wan_lease_validate "$1" "$2" "$4") || return 1
         GF_WAN_MODE=static
-        GF_WAN_IP=$1 GF_WAN_PREFIX=$2 GF_WAN_NET=$3 GF_UPSTREAM=$4
+        GF_WAN_IP=$1 GF_WAN_PREFIX=$2 GF_WAN_NET=$network GF_UPSTREAM=$4
     fi
+    GF_WAN_LEASE_DNS="" GF_WAN_EXPIRES=""
     GF_PRIMARY_WAN_OBSERVED=$5 GF_PRIMARY_POOL_START=$6 GF_PRIMARY_POOL_END=$7
     GF_POOL_START=$8 GF_POOL_END=$9 GF_DNS1=${10} GF_DNS2=${11} GF_LEGACY_DNS=${12}
     [ "$GF_LEGACY_DNS" != none ] || GF_LEGACY_DNS=

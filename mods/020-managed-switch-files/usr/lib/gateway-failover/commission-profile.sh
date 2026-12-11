@@ -33,8 +33,7 @@ gf_commission_paths() {
     done
 }
 gf_commission_digest() (
-    if (set -o pipefail) 2>/dev/null; then set -o pipefail; fi
-    local list digest policy native_l3_policy path
+    local list digest policy native_l3_policy path hashes
     policy=$(gf_offload_boot_read "$1/offload-boot.conf") || return 1
     native_l3_policy=$(gf_native_l3_boot_read "$1/native-l3-boot.conf") || return 1
     list=$(gf_commission_paths "$1" "$2" "$3") || return 1
@@ -46,11 +45,15 @@ gf_commission_digest() (
 $list
 EOF
     [ "$#" -gt 0 ] || return 1
-    digest=$(
-        { printf '%s\n' AX53-COMMISSION-V9 "offload_boot=$policy" "native_l3_boot=$native_l3_policy" &&
-            sha256sum "$@"
-        } | sha256sum
-    ) || return 1
+    # Check the producer status before hashing its output. On shells without
+    # pipefail, a streaming pipeline can otherwise attest a partial manifest.
+    # Preserve the V9 byte representation and the existing receipt format.
+    hashes=$(sha256sum "$@") || return 1
+    printf '%s\n' "$hashes" | LC_ALL=C awk -v expected="$#" '
+        NF<2 || length($1)!=64 || $1~/[^0-9a-f]/ {bad=1}
+        END {exit !(NR==expected&&!bad)}' || return 1
+    digest=$(printf '%s\n' AX53-COMMISSION-V9 "offload_boot=$policy" \
+        "native_l3_boot=$native_l3_policy" "$hashes" | sha256sum) || return 1
     digest=${digest%% *}
     case "$digest" in ''|*[!0-9a-f]*) return 1;; esac
     [ "${#digest}" -eq 64 ] || return 1
