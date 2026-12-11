@@ -973,7 +973,9 @@ EOF
 
         case "$ev" in
             deconfig|leasefail|nak)
-                gf_wan_deconfig_apply || last_rc=1
+                # Never acknowledge loss of a lease if deconfiguration
+                # failed before it could even publish a recovery marker.
+                gf_wan_deconfig_apply || return 1
                 ;;
             bound|renew)
                 if ! deadline=$(gf_wan_event_deadline "$ets" "$elease"); then
@@ -986,13 +988,33 @@ EOF
                     last_rc=1
                     continue
                 fi
+                # Semantic rejection is not a failed kernel mutation.
+                # Validate before applying so invalid offers cannot block
+                # later valid events indefinitely.
+                if ! gf_wan_lease_validate "$eip" "$pre" "$egw" >/dev/null; then
+                    rm -f "$evf" || return 1
+                    last_rc=1
+                    continue
+                fi
+                case "$edns" in
+                    *[!0-9.\ ]*) rm -f "$evf" || return 1; last_rc=1; continue;;
+                esac
                 rc=0
                 if [ "$context_mode" = claim ]; then
                     gf_wan_lease_apply "$eip" "$pre" "$egw" "$edns" address-only "$deadline" || rc=$?
                 else
                     gf_wan_lease_apply "$eip" "$pre" "$egw" "$edns" active "$deadline" || rc=$?
                 fi
-                [ "$rc" -eq 0 ] || last_rc="$rc"
+                if [ "$rc" -ne 0 ]; then
+                    # A successfully compensated mutation can retire the
+                    # event. Otherwise preserve it even if marker creation
+                    # failed; a later callback must not hide that failure.
+                    [ ! -e "$GF_RUN/wan.applied" ] && [ ! -L "$GF_RUN/wan.applied" ] &&
+                        [ ! -e "$GF_RUN/wan.received" ] && [ ! -L "$GF_RUN/wan.received" ] &&
+                        [ ! -e "$GF_RUN/wan.reconcile" ] && [ ! -L "$GF_RUN/wan.reconcile" ] &&
+                        gf_wan_unleased_kernel_verify || return "$rc"
+                    last_rc="$rc"
+                fi
                 ;;
         esac
         # A failed mutation with a surviving reconcile marker must be
