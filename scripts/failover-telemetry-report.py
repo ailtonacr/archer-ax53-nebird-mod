@@ -108,7 +108,8 @@ def event(line, number):
 
 
 def read_telemetry(path):
-    data = path.read_bytes()
+    with path.open("rb") as stream:
+        data = stream.read(64 * 1024 * 1024 + 1)
     if len(data) > 64 * 1024 * 1024:
         raise ValueError("telemetry capture exceeds supported size")
     segments, errors, current = [], [], []
@@ -177,8 +178,10 @@ def decision_context(records, start, direction):
         "captured_consecutive_samples": len(samples),
         "first_observed_to_decision_ms": (
             decision.at_ms - samples[0].at_ms if samples else None),
-        "sequence_complete": bool(samples) and len(samples) >= count
-            and samples[0].rc == "1",
+        "sequence_complete": bool(samples) and count > 0 and len(samples) >= count
+            and [integer(item.rc, "sample index") for item in samples] ==
+                [min(index, count) for index in range(1, len(samples) + 1)]
+            and samples[-1].rc == str(count),
         "scheduler_delay_ms": stats([
             integer(item.fields["scheduler_delay_ms"], "scheduler delay")
             for item in samples if "scheduler_delay_ms" in item.fields
@@ -238,11 +241,38 @@ def report_transition(records, start, end, direction, summary):
         result.update(total_ms=total, internal_outage_est_ms=internal,
                       summary_rc=summary.rc, summary_at_ms=summary.at_ms)
         limit, internal_limit = GOALS[direction]
+        timing_errors = []
+        span = summary.at_ms - records[start].at_ms
+        if total <= 0:
+            timing_errors.append("zero-or-missing-total")
+        if span > total + 10:
+            timing_errors.append("capture-span-exceeds-total")
+        if any(item.at_ms == 0 for item in chunk):
+            timing_errors.append("zero-clock-observation")
+        # Journal, verification and outer setup are included in total.
+        # The sequential platform steps cannot occupy more than total.
+        if sum(item.duration for item in steps) > total + 10 * len(steps):
+            timing_errors.append("step-durations-exceed-total")
+        if internal is None:
+            timing_errors.append("internal-outage-missing")
+        elif internal > total:
+            timing_errors.append("internal-outage-exceeds-total")
+        if "prep_ms" in summary.fields and "verify_ms" in summary.fields:
+            prep = integer(summary.fields["prep_ms"], "preparation")
+            verify = integer(summary.fields["verify_ms"], "verification")
+            compensate = integer(summary.fields.get("compensate_ms", "0"), "compensation")
+            if internal is not None and prep + internal + verify + compensate > total + 10 * (len(steps) + 4):
+                timing_errors.append("phase-accounting-exceeds-total")
+        timing_valid = not timing_errors and status == "complete-success"
+        result["timing_evidence"] = {
+            "status": "consistent" if timing_valid else "incomplete-or-inconsistent",
+            "errors": timing_errors,
+            "journal_to_summary_ms": span,
+        }
         result["timing_targets"] = {
             "controller_total_ms": limit, "controller_internal_ms": internal_limit,
-            "total_within_target": status == "complete-success" and total <= limit,
-            "internal_within_target": status == "complete-success"
-                and internal is not None and internal <= internal_limit,
+            "total_within_target": total <= limit if timing_valid else None,
+            "internal_within_target": internal <= internal_limit if timing_valid else None,
         }
     return result
 
