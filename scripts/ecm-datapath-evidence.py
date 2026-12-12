@@ -249,10 +249,12 @@ class Analyzer:
                 "positive controls must be distinct from candidate flows")
         min_tx = number(case.get("min_sender_frames", 3), 1, 100000)
         min_rx = number(case.get("min_receiver_frames", 1), 1, 100000)
+        families = (ipaddress.ip_address(tx.flow.source).version,
+                    ipaddress.ip_address(rx.flow.source).version)
         if scenario == "ipv6-isolation":
-            require(ipaddress.ip_address(tx.flow.source).version == 6 and
-                    ipaddress.ip_address(rx.flow.source).version == 6,
-                    "IPv6 evidence requires IPv6 tuples")
+            require(families == (6, 6), "IPv6 evidence requires IPv6 tuples")
+        elif scenario.startswith("ipv4-"):
+            require(families == (4, 4), "IPv4 evidence requires IPv4 tuples")
         if scenario == "control-vlan-isolation":
             require(tx.flow.vlan is not None, "control source VLAN must be explicit")
         # NAT can change source address/port, but it must not change transport
@@ -287,9 +289,23 @@ class Analyzer:
                 "receiver_all_frames": observed_receiver["frames"]}
 
 
+def coverage(reports):
+    """A complete matrix requires every scenario and no failed case."""
+    successful = {"consistent-with-isolation", "forwarding-observed"}
+    observed = {case["scenario"] for case in reports if case["status"] in successful}
+    missing = sorted(set(SCENARIOS) - observed)
+    failures = sorted(case["id"] for case in reports if case["status"] not in successful)
+    return {
+        "missing_scenarios": missing,
+        "failed_cases": failures,
+        "coverage_complete": not missing and not failures,
+    }
+
+
 def analyze(manifest):
     root = manifest.resolve(strict=True).parent
-    raw = manifest.read_bytes()
+    with manifest.open("rb") as stream:
+        raw = stream.read(1024 * 1024 + 1)
     require(len(raw) <= 1024 * 1024, "manifest too large")
     data = json.loads(raw, object_pairs_hook=object_unique)
     keys(data, ("schema", "captures", "cases"))
@@ -307,14 +323,12 @@ def analyze(manifest):
     require(len({case["id"] for case in reports}) == len(reports), "duplicate case IDs")
     for capture in captures.values():
         require(sha(capture.path) == capture.digest, "capture changed during analysis")
-    scenarios = {case["scenario"] for case in reports
-                 if case["status"] in ("consistent-with-isolation", "forwarding-observed")}
     return {
         "schema": 1, "manifest_sha256": hashlib.sha256(raw).hexdigest(),
         "captures": {identifier: {"sha256": capture.digest, "vantage": capture.vantage}
                      for identifier, capture in captures.items()},
         "cases": reports, "status_counts": dict(Counter(case["status"] for case in reports)),
-        "missing_scenarios": sorted(set(SCENARIOS) - scenarios),
+        **coverage(reports),
         "qualification": "not-proven",
         "limitations": [
             "Capture placement, clock synchronization, packet drops and physical isolation require independent operator evidence.",
@@ -336,8 +350,9 @@ def main():
     except (OSError, ValueError, KeyError, TypeError, InvalidOperation, subprocess.SubprocessError) as exc:
         print(f"capture evidence incomplete: {exc}", file=sys.stderr)
         return 1
-    return 1 if any(case["status"] not in ("consistent-with-isolation", "forwarding-observed")
-                    for case in report["cases"]) else 0
+    # Successful observations in a subset do not establish a complete
+    # qualification matrix. Even a complete matrix remains not-proven.
+    return 0 if report["coverage_complete"] else 1
 
 
 if __name__ == "__main__":
