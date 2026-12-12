@@ -707,7 +707,35 @@ ecm_runtime_plan() (
             if gf_wan_runtime_work_pending; then work=wan-change; fi;;
     esac
     if [ "$state" = OFF ] && [ "$work" = idle ] &&
-        ecm_owner_eligibility >/dev/null 2>&1; then owner=verified; fi
+        [ "$journal" = stable:FAILOVER ] && [ "$dns" = full ] &&
+        ecm_owner_eligibility >/dev/null 2>&1; then
+        # Ownership verification may include expensive native readbacks.
+        # The initial observation is not a final engine observation.
+        # Reobserve after verification; no result authorizes activation.
+        local final_boot final_wan final_journal final_dns
+        observation=$(gf_ecm_observe_bounded "$LIB" /proc/modules /sys/module /sys/kernel/debug/ecm) ||
+            observation=ecm_observation=unknown
+        state=$(gf_ecm_runtime_state "$observation") || state=UNKNOWN
+        final_journal=$(gf_journal_read "$DATA/journal") || final_journal=unknown
+        final_dns=$(gf_l3_dns_mode_active 2>/dev/null) || final_dns=off
+        final_wan=$(gf_wan_runtime_state) || final_wan=unknown
+        final_boot=$(gf_boot_id_current) || final_boot=""
+        journal=$final_journal dns=$final_dns
+        case "$journal" in
+            pending:return) work=return;;
+            pending:takeover) work=recovery;;
+            stable:FAILOVER)
+                case "$final_wan" in static|leased) ;; *) work=wan-change;; esac;;
+        esac
+        if [ "$state" = OFF ] && [ "$journal" = stable:FAILOVER ] &&
+            [ "$dns" = full ] && [ "$work" = idle ] &&
+            [ -n "$final_boot" ] &&
+            [ "$(gf_boot_id_read "$DATA/transaction.boot")" = "$final_boot" ] &&
+            gf_transaction_matches "$DATA" &&
+            gf_lock_owned_by_ancestor "${GF_RUN_ROOT:-/var/run}/ax53-network.lock"; then
+            owner=verified
+        fi
+    fi
     action=$(gf_ecm_runtime_action "$journal" "$dns" "$state" "$work" "$owner") || return 1
     printf 'ecm_policy=%s\necm_runtime_state=%s\necm_owner=%s\necm_work=%s\necm_action=%s\necm_qualification=not-proven\n' \
         "$(gf_ecm_runtime_policy)" "$state" "$owner" "$work" "$action"
