@@ -1296,11 +1296,11 @@ gf_firewall_operations() {
         "filter -A AX53GF_IN -i $GF_WAN -m state --state ESTABLISHED,RELATED -j ACCEPT" \
         "filter -A AX53GF_IN -i $GF_WAN -j DROP" \
         "filter -A AX53GF_IN -d $GF_GW/32 -i $GF_LAN -p udp -m udp --dport 53 -j ACCEPT" \
-        "filter -A AX53GF_IN -d $GF_GW/32 -i $GF_LAN -p tcp -m tcp --dport 53 -j ACCEPT"
+        "filter -A AX53GF_IN -d $GF_GW/32 -i $GF_LAN -p tcp -m tcp --dport 53 -j ACCEPT" || return 1
     if [ -n "$GF_LEGACY_DNS" ]; then
         printf '%s\n' \
             "filter -A AX53GF_IN -d $GF_LEGACY_DNS/32 -i $GF_LAN -p udp -m udp --dport 53 -j ACCEPT" \
-            "filter -A AX53GF_IN -d $GF_LEGACY_DNS/32 -i $GF_LAN -p tcp -m tcp --dport 53 -j ACCEPT"
+            "filter -A AX53GF_IN -d $GF_LEGACY_DNS/32 -i $GF_LAN -p tcp -m tcp --dport 53 -j ACCEPT" || return 1
     fi
     printf '%s\n' \
         "filter -A AX53GF_IN -i $GF_LAN -p udp -m udp --dport 67 -j ACCEPT" \
@@ -1321,14 +1321,40 @@ gf_firewall_restore_plan() {
     local table="$1" ops
     case "$table" in filter|nat) ;; *) return 1;; esac
     ops=$(gf_firewall_operations) || return 1
-    printf '%s\n' "$ops" | awk -v table="$table" '
-        BEGIN {print "*" table}
-        $1==table {
-            sub(/^[^ ]+ /,"")
-            if ($1=="-N") print ":" $2 " - [0:0]"
-            else print
+    # Render only after validating the entire operation stream. A missing
+    # chain, duplicate operation or incomplete hook set must not produce a
+    # syntactically valid but incomplete native batch.
+    printf '%s\n' "$ops" | LC_ALL=C awk -v selected="$table" '
+        BEGIN {
+            tables["AX53GF_IN"]="filter"; parents["AX53GF_IN"]="INPUT"
+            tables["AX53GF_FWD"]="filter"; parents["AX53GF_FWD"]="FORWARD"
+            tables["AX53GF_NAT"]="nat"; parents["AX53GF_NAT"]="POSTROUTING"
         }
-        END {print "COMMIT"}'
+        {
+            if($1!="filter" && $1!="nat"){bad=1;next}
+            if(seen[$0]++){bad=1;next}
+            if($2=="-N" && NF==3 && tables[$3]==$1){
+                if(decl[$3]++)bad=1
+                row=":" $3 " - [0:0]"
+            } else if($2=="-A" && NF>=5 && tables[$3]==$1 && decl[$3]==1){
+                if(hooks[$3])bad=1
+                rules[$3]++
+                row=$0; sub(/^[^ ]+ /,"",row)
+            } else if($2=="-I" && NF==6 && $4~/^[1-9][0-9]*$/ &&
+                      $5=="-j" && tables[$6]==$1 && parents[$6]==$3 &&
+                      decl[$6]==1 && rules[$6]>0){
+                if(hooks[$6]++)bad=1
+                row=$0; sub(/^[^ ]+ /,"",row)
+            } else {bad=1;next}
+            if($1==selected)out[++n]=row
+        }
+        END {
+            for(c in tables)if(decl[c]!=1||rules[c]<1||hooks[c]!=1)bad=1
+            if(bad||!n)exit 1
+            print "*" selected
+            for(i=1;i<=n;i++)print out[i]
+            print "COMMIT"
+        }'
 }
 
 # Compare unrelated rules exactly, including order and default policies.
