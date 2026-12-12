@@ -168,12 +168,14 @@ def read_router(path):
 def read_lab(path):
     """Read isolated trial evidence without treating it as a production receipt."""
     raw = path.read_text()
-    phases = re.split(r"^ecm_lab_phase=([a-z-]+)$", raw, flags=re.M)
+    phases = re.split(r"^ecm_lab_phase=([a-z0-9-]+)$", raw, flags=re.M)
     names = phases[1::2]
     identity = {}
     for key, pattern in (
         ("boot", r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"),
         ("build", r"[0-9]+"),
+        ("git_commit", r"[0-9a-f]{40}"),
+        ("git_tree", r"[0-9a-f]{40}"),
         ("kernel", r"4\.4\.60"),
         ("module_sha256", r"92fb905d00b98b60e4797bf5b80a6c3b42bc0036b83868b2117c5ab01079db52"),
     ):
@@ -198,12 +200,28 @@ def read_lab(path):
         if len(elapsed) != 1 or rc != ["0"]:
             raise ValueError(f"{path}: unverified {phase}")
         drains[phase] = int(elapsed[0])
+        # The bounded invocation is six seconds plus short termination
+        # and scheduling overhead. This is an evidence plausibility check.
+        if not 0 <= drains[phase] <= 7000:
+            raise ValueError(f"{path}: implausible {phase} duration")
     if re.findall(r"^ecm_lab_final_counters=(\w+)$", records["final-drain"], re.M) != ["drained"]:
         raise ValueError(f"{path}: final counters not drained")
     peak = None
     samples = 0
+    observed_span = None
+    elapsed_ms = None
     if seconds:
-        blocks = re.split(r"^trial_uptime=([0-9.]+)$", records["ipv4-trial"], flags=re.M)
+        trial = records["ipv4-trial"]
+        starts = re.findall(r"^ecm_lab_trial_start=([0-9]+(?:\.[0-9]+)?)$", trial, re.M)
+        elapsed = re.findall(r"^ecm_lab_trial_elapsed_ms=([0-9]+)$", trial, re.M)
+        if len(starts) != 1 or len(elapsed) != 1:
+            raise ValueError(f"{path}: missing trial timing boundaries")
+        start = float(starts[0])
+        elapsed_ms = int(elapsed[0])
+        if not math.isfinite(start) or not seconds * 1000 <= elapsed_ms <= seconds * 1000 + 5000:
+            raise ValueError(f"{path}: implausible trial duration")
+        samples_text = re.sub(r"^ecm_lab_trial_elapsed_ms=[0-9]+$\n?", "", trial, flags=re.M)
+        blocks = re.split(r"^trial_uptime=([0-9.]+)$", samples_text, flags=re.M)
         times = []
         counts = []
         required = {"front_end_ipv4_stop", "front_end_ipv6_stop"}
@@ -226,8 +244,22 @@ def read_lab(path):
             b <= a for a, b in zip(times, times[1:])
         ):
             raise ValueError(f"{path}: missing or invalid trial timestamps")
+        end = start + elapsed_ms / 1000
+        if times[0] < start or times[-1] > end:
+            raise ValueError(f"{path}: samples outside trial boundaries")
+        # The observer itself is bounded to 2.2s and sleeps one second
+        # between samples. Require continuous coverage including the
+        # edges; a single sample cannot stand for a long trial.
+        gaps = [times[0] - start, *[b - a for a, b in zip(times, times[1:])],
+                end - times[-1]]
+        if max(gaps) > 5:
+            raise ValueError(f"{path}: gap in isolated trial evidence")
+        if seconds >= 10 and len(times) < 2:
+            raise ValueError(f"{path}: too few trial samples")
+        observed_span = round(times[-1] - times[0], 3)
         samples, peak = len(counts), max(counts)
     return {"identity": identity, "trial_seconds": seconds, "samples": samples,
+            "trial_elapsed_ms": elapsed_ms, "observed_sample_span_seconds": observed_span,
             "ipv4_peak_accelerated_count": peak, "drain_elapsed_ms": drains,
             "qualification": "not-proven",
             "limitations": "Counters and native drain status are not external datapath or fencing proof."}

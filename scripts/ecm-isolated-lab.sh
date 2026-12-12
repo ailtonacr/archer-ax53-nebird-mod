@@ -106,8 +106,14 @@ gf_durable_remove "$data/lab-return.digest" &&
 lab_boot=$(gf_boot_id_current) || die 'cannot read boot identity'
 lab_build=$(sed -n 's/^build=//p' /etc/managed-switch-build) || die 'cannot read build'
 case "$lab_build" in ''|*[!0-9]*) die 'invalid build identity';; esac
-printf 'ecm_lab_boot=%s\necm_lab_build=%s\necm_lab_kernel=%s\necm_lab_module_sha256=%s\n' \
-    "$lab_boot" "$lab_build" "$(uname -r)" "${digest%% *}"
+lab_commit=$(sed -n 's/^git_commit=//p' /etc/managed-switch-build) || die 'cannot read commit'
+lab_tree=$(sed -n 's/^git_tree=//p' /etc/managed-switch-build) || die 'cannot read tree'
+for revision in "$lab_commit" "$lab_tree"; do
+    case "$revision" in ''|*[!0-9a-f]*) die 'invalid source identity';; esac
+    [ "${#revision}" -eq 40 ] || die 'invalid source identity length'
+done
+printf 'ecm_lab_boot=%s\necm_lab_build=%s\necm_lab_kernel=%s\necm_lab_module_sha256=%s\necm_lab_git_commit=%s\necm_lab_git_tree=%s\n' \
+    "$lab_boot" "$lab_build" "$(uname -r)" "${digest%% *}" "$lab_commit" "$lab_tree"
 attempted=1
 printf 'ecm_lab_seconds=%s\n' "$seconds"
 echo ecm_lab_phase=initial-drain
@@ -131,6 +137,7 @@ if [ "$seconds" -gt 0 ]; then
     echo ecm_lab_phase=ipv4-trial
     printf 'IPv4 trial window: %s seconds (isolated test endpoints only)\n' "$seconds"
     trial_start=$(gf_poll_now) || die 'clock unavailable'
+    printf 'ecm_lab_trial_start=%s\n' "$trial_start"
     budget=$((seconds*1000))
     while gf_poll_fresh "$trial_start" "$budget"; do
         printf 'trial_uptime=%s\n' "$(gf_poll_now)"
@@ -144,5 +151,6 @@ if [ "$seconds" -gt 0 ]; then
     done
     elapsed=$(_gf_poll_elapsed_ms "$trial_start") || die 'trial clock unverified'
     [ "$elapsed" -ge "$budget" ] || die 'trial clock unverified'
+    printf 'ecm_lab_trial_elapsed_ms=%s\n' "$elapsed"
 fi
 # EXIT always attempts native suspension; never unload or reconnect here.
