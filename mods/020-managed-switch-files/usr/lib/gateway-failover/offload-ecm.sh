@@ -51,36 +51,48 @@ gf_ecm_suspend_frontends() {
         [ "$(gf_ecm_number "$base/front_end_ipv6_stop")" = 1 ]
 }
 
-gf_ecm_suspend_and_drain() {
-    local base="$1" budget="$2" start="" clock_valid=0 polls=0 defunct
-    case "$budget" in ''|*[!0-9]*|0*) return 1;; esac
-    [ "${#budget}" -le 4 ] && [ "$budget" -le 5000 ] || return 1
-    # Timing failure must not prevent the best-effort native stop operation.
-    # The bounded parent still owns the hard timeout; no timing proof means
-    # the result remains unknown even if all counters subsequently read zero.
-    if start=$(gf_poll_now) && gf_poll_fresh "$start" "$budget"; then
-        clock_valid=1
-    fi
-    gf_ecm_suspend_frontends "$base" || return 1
-    defunct="$base/ecm_db/defunct_all"
-    [ -f "$defunct" ] && [ ! -L "$defunct" ] && [ -w "$defunct" ] || return 1
-    printf '1\n' > "$defunct" || return 1
-    [ "$clock_valid" -eq 1 ] || return 1
-    # Verify the complete counter ABI after requesting suspension, not as
-    # a prerequisite to attempting safe stop of the known frontends.
-    gf_ecm_inventory "$base" >/dev/null || return 1
-    while [ "$polls" -lt 100 ]; do
-        gf_poll_fresh "$start" "$budget" || return 1
-        if gf_ecm_counters_drained "$base"; then
-            gf_poll_fresh "$start" "$budget"
-            return $?
-        fi
-        polls=$((polls+1))
-        gf_sleep_ms 50 || return 1
-    done
+# Stable failure vocabulary for the isolated native drain worker. This
+# is a diagnostic result only, never proof of physical datapath drain.
+gf_ecm_drain_failure() {
+    printf 'ecm_drain_failure=%s\n' "$1"
     return 1
 }
 
+gf_ecm_suspend_and_drain() {
+    local base="$1" budget="$2" start="" clock_valid=0 polls=0 defunct
+    case "$budget" in ''|*[!0-9]*|0*) gf_ecm_drain_failure invalid-budget; return 1;; esac
+    if [ "${#budget}" -gt 4 ] || [ "$budget" -gt 5000 ]; then
+        gf_ecm_drain_failure invalid-budget; return 1
+    fi
+    # Timing failure must not prevent the best-effort native stop operation.
+    if start=$(gf_poll_now) && gf_poll_fresh "$start" "$budget"; then
+        clock_valid=1
+    fi
+    gf_ecm_suspend_frontends "$base" ||
+        { gf_ecm_drain_failure frontend-stop-unverified; return 1; }
+    defunct="$base/ecm_db/defunct_all"
+    [ -f "$defunct" ] && [ ! -L "$defunct" ] && [ -w "$defunct" ] ||
+        { gf_ecm_drain_failure defunct-unavailable; return 1; }
+    printf '1\n' > "$defunct" ||
+        { gf_ecm_drain_failure defunct-write-failed; return 1; }
+    [ "$clock_valid" -eq 1 ] ||
+        { gf_ecm_drain_failure clock-unverified; return 1; }
+    gf_ecm_inventory "$base" >/dev/null ||
+        { gf_ecm_drain_failure counter-abi-unverified; return 1; }
+    while [ "$polls" -lt 100 ]; do
+        gf_poll_fresh "$start" "$budget" ||
+            { gf_ecm_drain_failure deadline-or-clock; return 1; }
+        if gf_ecm_counters_drained "$base"; then
+            gf_poll_fresh "$start" "$budget" ||
+                { gf_ecm_drain_failure deadline-or-clock; return 1; }
+            return 0
+        fi
+        polls=$((polls+1))
+        gf_sleep_ms 50 ||
+            { gf_ecm_drain_failure poll-sleep-failed; return 1; }
+    done
+    gf_ecm_drain_failure poll-limit
+}
 # Use the already qualified GNU timeout rather than inventing a watchdog.
 # Lab callers must hold ownership/fencing for the entire child lifetime.
 # A timeout/nonzero result is UNKNOWN; it never authorizes reconnection.
@@ -99,16 +111,27 @@ gf_ecm_drain_bounded() {
 # Measure the complete native drain invocation, including process overhead.
 # Preserve its status. A clock failure is an unknown result, not success.
 gf_ecm_drain_report() {
-    local start="" elapsed rc=0
+    local start="" elapsed rc=0 report failure
     start=$(gf_poll_now) || start=""
-    gf_ecm_drain_bounded "$@" || rc=$?
+    report=$(gf_ecm_drain_bounded "$@") || rc=$?
+    case "$rc:$report" in
+        0:) failure=none;;
+        124:*|137:*) failure=worker-timeout;;
+        0:*) failure=unexpected-worker-output; rc=1;;
+        *)
+            case "$report" in
+                ecm_drain_failure=invalid-budget|ecm_drain_failure=frontend-stop-unverified|ecm_drain_failure=defunct-unavailable|ecm_drain_failure=defunct-write-failed|ecm_drain_failure=clock-unverified|ecm_drain_failure=counter-abi-unverified|ecm_drain_failure=deadline-or-clock|ecm_drain_failure=poll-sleep-failed|ecm_drain_failure=poll-limit)
+                    failure=${report#*=};;
+                *) failure=worker-unverified;;
+            esac;;
+    esac
     if [ -n "$start" ] && elapsed=$(_gf_poll_elapsed_ms "$start"); then
         printf 'ecm_drain_elapsed_ms=%s\n' "$elapsed"
     else
         printf 'ecm_drain_elapsed_ms=unknown\n'
-        [ "$rc" -ne 0 ] || rc=1
+        if [ "$rc" -eq 0 ]; then rc=1; failure=clock-unverified; fi
     fi
-    printf 'ecm_drain_rc=%s\n' "$rc"
+    printf 'ecm_drain_failure=%s\necm_drain_rc=%s\n' "$failure" "$rc"
     return "$rc"
 }
 
