@@ -197,8 +197,9 @@ def read_lab(path):
         body = records[phase]
         elapsed = re.findall(r"^ecm_drain_elapsed_ms=(\d+)$", body, re.M)
         rc = re.findall(r"^ecm_drain_rc=(\d+)$", body, re.M)
-        if len(elapsed) != 1 or rc != ["0"]:
-            raise ValueError(f"{path}: unverified {phase}")
+        failure = re.findall(r"^ecm_drain_failure=(.*)$", body, re.M)
+        if len(elapsed) != 1 or rc != ["0"] or failure != ["none"]:
+            raise ValueError(f"{path}: unverified or inconsistent {phase}")
         drains[phase] = int(elapsed[0])
         # The bounded invocation is six seconds plus short termination
         # and scheduling overhead. This is an evidence plausibility check.
