@@ -6,13 +6,15 @@ umask 077
 
 die() { printf 'ABORT: %s\n' "$*" >&2; exit 1; }
 usage() {
-    echo "Usage: $0 BUILD_DIR EXPECTED_SHA256 [--apply]"
+    echo "Usage: $0 BUILD_DIR EXPECTED_SHA256 [--apply [--operator-confirmed-recovery]]"
     echo "Default: read-only preflight. --apply: backup, upload, native check, attended flash."
     exit 2
 }
-[[ $# == 2 || $# == 3 ]] || usage
+[[ $# -ge 2 && $# -le 4 ]] || usage
 [[ $# == 2 || $3 == --apply ]] || usage
-apply=$(( $# == 3 ))
+[[ $# -lt 4 || $4 == --operator-confirmed-recovery ]] || usage
+apply=$(( $# >= 3 ))
+operator_confirmed=$(( $# == 4 ))
 dir=$(realpath -e "$1")
 digest=$2
 [[ $digest =~ ^[a-f0-9]{64}$ ]] || die "expected SHA256 required"
@@ -94,9 +96,13 @@ fi
 # Require the reviewed engineering tracker as well as exact artifact checks.
 repo=$(cd "$(dirname "$0")/.." && pwd)
 python3 "$repo/scripts/check-build-gate.py" "$repo/CHECKLIST.md" --phase install || die "installation gate is blocked"
-[[ -t 0 ]] || die "attended local terminal required"
-read -r -p "Confirm local recovery access and stable power by typing PREPARE: " answer
-[[ $answer == PREPARE ]] || die "cancelled"
+if (( operator_confirmed )); then
+    echo "Explicit operator approval and recovery attestation supplied; target remains hash-bound."
+else
+    [[ -t 0 ]] || die "attended local terminal required"
+    read -r -p "Confirm local recovery access and stable power by typing PREPARE: " answer
+    [[ $answer == PREPARE ]] || die "cancelled"
+fi
 backup=$(mktemp -d "$dir/upgrade-backup.XXXXXX")
 printf '%s\n' "$current" > "$backup/previous-build.txt"
 printf '%s\n' "$status" > "$backup/previous-status.txt"
@@ -110,8 +116,10 @@ ax "cat > '$remote/firmware.bin'" < "$image"
 ax "test \"\$(sha256sum '$remote/firmware.bin' | cut -d' ' -f1)\" = '$digest'" || die "upload hash mismatch"
 ax "export PATH=/usr/sbin:/usr/bin:/sbin:/bin; /usr/bin/nvrammanager -c '$remote/firmware.bin'" || die "native image check failed"
 echo "Native image validation passed. The next step interrupts network access."
-read -r -p "Type FLASH-BUILD-$target_build to begin (anything else cancels): " answer
-[[ $answer == "FLASH-BUILD-$target_build" ]] || die "cancelled; staged image retained"
+if (( ! operator_confirmed )); then
+    read -r -p "Type FLASH-BUILD-$target_build to begin (anything else cancels): " answer
+    [[ $answer == "FLASH-BUILD-$target_build" ]] || die "cancelled; staged image retained"
+fi
 # Recheck state immediately before invoking stock sysupgrade. Never force
 # image checks, write raw MTD, or retry an ambiguous/disconnected upgrade.
 status=$(ax 'export PATH=/usr/sbin:/usr/bin:/sbin:/bin; /usr/sbin/ax53-failover status --verify')

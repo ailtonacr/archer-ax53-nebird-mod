@@ -229,7 +229,8 @@ echo 'OK: real lease reconciler with private kernel adapter: renew, address chan
     GF_RUN="$tmp/supervision"
     mkdir -p "$GF_RUN/dhcp-events"
     : > "$tmp/supervision.trace"
-    gf_l3_wan_dhcp_pid() { [ -e "$GF_RUN/client" ]; }
+    gf_l3_wan_dhcp_identity() { [ -e "$GF_RUN/client" ] && printf '111 222\n'; }
+    gf_l3_wan_dhcp_pid() { gf_l3_wan_dhcp_identity >/dev/null; }
     gf_l3_wan_dhcp_stop() {
         printf 'stop\n' >> "$tmp/supervision.trace"
         [ "${STOP_FAIL:-0}" = 0 ] || return 1
@@ -242,6 +243,19 @@ echo 'OK: real lease reconciler with private kernel adapter: renew, address chan
     gf_l3_wan_dhcp_start() {
         printf 'start\n' >> "$tmp/supervision.trace"
         : > "$GF_RUN/client"
+        rm -f "$GF_RUN/wan.reconcile"
+        : > "$tmp/wan"
+        printf '172.24.0.0/24 dev br-lan scope link\n' > "$tmp/routes"
+        printf '0: from all lookup local\n32766: from all lookup main\n32767: from all lookup default\n' > "$tmp/rules"
+        rm -f "$GF_RUN/wan.applied" "$GF_RUN/wan.received" "$GF_RUN/wan.lease" "$GF_RUN/wan.reconcile"
+    }
+    gf_ip() {
+        case "$*" in
+            '-4 rule show') printf '0: from all lookup local\n32766: from all lookup main\n32767: from all lookup default\n';;
+            '-4 route show table 203') printf '172.24.0.0/24 dev br-lan scope link\n';;
+            '-4 addr show dev eth1.4094') return 0;;
+            *) printf 'unexpected ip operation: %s\n' "$*" >&2; return 1;;
+        esac
     }
     gf_wan_process_events() { printf 'drain\n' >> "$tmp/supervision.trace"; }
     gf_wan_runtime_work_pending
@@ -249,6 +263,7 @@ echo 'OK: real lease reconciler with private kernel adapter: renew, address chan
     [ "$(cat "$tmp/supervision.trace")" = "$(printf 'stop\ndeconfig\nstart\ndrain')" ]
     if gf_wan_runtime_work_pending; then exit 1; fi
     : > "$GF_RUN/wan.reconcile"
+    rm -f "$GF_RUN/client"
     : > "$tmp/supervision.trace"
     gf_wan_runtime_work_pending
     STOP_FAIL=1

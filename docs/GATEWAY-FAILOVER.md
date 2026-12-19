@@ -1202,3 +1202,7 @@ real com identidade PID1/clock/workers adaptados, não teste físico.
 Não confundir revisão individual com revisão por outro agente nem
 declarar cobertura física integral. B03, B04, A07/A10–A13/A15/A17 e D01–D07
 continuam sujeitos aos critérios físicos. Nenhum flash autorizado nesta rodada.
+
+### Geração e verificação do candidato Build17 (2026-12-08)
+
+Commit local 7878eb6f87072ecbe38adee069e0757d7520ff1a, workspace ax53-final-build17-7878eb6. Build offline RC0, 193,758 s, 40243986 bytes, SHA256 a86bdf80704652d7b6f79ca7f14a94d475e1e0ee1097b19b89801ffac2bb29c7. Reextração independente RC0, quatro marcadores PASS, UBI 40239104/44040192, kernel e driver stock idênticos, manifesto GF UDP e defaults desarmados conferidos. B03 continua aberto: recovery externo não comprovado. Sem flash; Build16 continua instalado.

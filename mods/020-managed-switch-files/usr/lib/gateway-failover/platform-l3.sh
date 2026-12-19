@@ -451,12 +451,15 @@ gf_wan_record_read() {
     [ "$bytes" -gt 0 ] && [ "$bytes" -le 512 ] || return 1
     # Parse the complete immutable record once; never combine values from
     # different file generations. Exact schema and trailing newline required.
+    # Legacy Build13 records have no expires_at line; they load with an empty
+    # deadline and are still rejected in DHCP mode by gf_wan_deadline_live.
     record=$(LC_ALL=C awk -F= -v bytes="$bytes" '
         BEGIN {keys[1]="wan_ip";keys[2]="wan_prefix";keys[3]="wan_net";
-               keys[4]="upstream_gateway";keys[5]="dns";keys[6]="expires_at"}
+               keys[4]="upstream_gateway";keys[5]="dns";keys[6]="expires_at";
+               for(i=1;i<=6;i++) v[i]=""}
         {if(NF!=2 || $1!=keys[NR]) bad=1; v[NR]=$2; size+=length($0)+1}
         END {
-            if(bad || NR!=6 || size!=bytes || v[1]=="" || v[2]=="" ||
+            if(bad || (NR!=5 && NR!=6) || size!=bytes || v[1]=="" || v[2]=="" ||
                v[3]=="" || v[4]=="" || v[5]!~/^[0-9. ]*$/ ||
                length(v[5])>64 || v[6]!~/^[0-9]*$/) exit 1
             for(i=1;i<=6;i++) print keys[i] "=" v[i]
