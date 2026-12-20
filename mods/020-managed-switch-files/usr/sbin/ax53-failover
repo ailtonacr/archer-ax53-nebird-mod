@@ -2296,9 +2296,10 @@ case "${1:-}" in
         [ "$#" -eq 2 ] || die "set-auto-return 0|1"
         case "$2" in 0|1) ;; *) die "invalid auto-return";; esac
         acquire; read_conf
-        [ "$mode" = auto ] && auto_allowed || die "automatic mode is not valid"
+        [ "$mode" = auto ] || die "automatic mode is not valid"
         gf_journal_stable "$JOURNAL" || die "transition pending or invalid"
         if [ "$2" = 1 ]; then
+            auto_allowed || die "automatic policy is invalid or control boot recovery is pending"
             adapter_ok || die "automatic return requires a qualified platform"
         fi
         auto_return=$2; save_policy

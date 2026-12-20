@@ -238,20 +238,72 @@ grep -qx 'adapter=unverified' "$tmp/status-unverified"
 grep -qx 'auto_ready=no' "$tmp/status-unverified"
 [ ! -s "$GF_DATA_ROOT/status-preflight-count" ]
 
-# The server independently blocks enabling auto-return on a failed live
-# preflight, while still allowing the operator to turn auto-return off.
+# The server independently blocks enabling auto-return when the adapter fails;
+# OFF remains available at a legacy cadence without changing other policy.
 sh "$CLI" set-auto-return 1
 touch "$GF_DATA_ROOT/adapter-unqualified"
+cp "$GF_DATA_ROOT/gateway-failover/config" "$tmp/auto-return-before-unqualified-on"
 if sh "$CLI" set-auto-return 1; then
     echo "FAIL auto-return enabled with unqualified adapter" >&2
     exit 1
 fi
-grep -qx 'auto_return=1' "$GF_DATA_ROOT/gateway-failover/config"
+cmp -s "$tmp/auto-return-before-unqualified-on" "$GF_DATA_ROOT/gateway-failover/config" ||
+    { echo "FAIL unqualified ON changed the saved policy" >&2; exit 1; }
+rm "$GF_DATA_ROOT/adapter-unqualified"
+sed 's/^interval=1$/interval=5/' "$GF_DATA_ROOT/gateway-failover/config" > "$tmp/legacy-auto-return-policy"
+mv "$tmp/legacy-auto-return-policy" "$GF_DATA_ROOT/gateway-failover/config"
+cp "$GF_DATA_ROOT/gateway-failover/config" "$tmp/auto-return-before-legacy-on"
+if sh "$CLI" set-auto-return 1; then
+    echo "FAIL auto-return enabled with legacy cadence" >&2
+    exit 1
+fi
+cmp -s "$tmp/auto-return-before-legacy-on" "$GF_DATA_ROOT/gateway-failover/config" ||
+    { echo "FAIL legacy-cadence ON changed the saved policy" >&2; exit 1; }
+touch "$GF_DATA_ROOT/adapter-unqualified"
 sh "$CLI" set-auto-return 0
+grep -qx 'mode=auto' "$GF_DATA_ROOT/gateway-failover/config"
+grep -qx 'interval=5' "$GF_DATA_ROOT/gateway-failover/config"
 grep -qx 'auto_return=0' "$GF_DATA_ROOT/gateway-failover/config"
-rm "$GF_DATA_ROOT/adapter-unqualified" "$GF_DATA_ROOT/track-status-preflight"
+rm "$GF_DATA_ROOT/adapter-unqualified"
+
+# OFF still preserves mode, stable-journal and control-boot-intent guards.
+cp "$GF_DATA_ROOT/gateway-failover/config" "$tmp/auto-return-before-journal-reject"
+printf 'pending:return\n' > "$GF_DATA_ROOT/gateway-failover/journal"
+if sh "$CLI" set-auto-return 0; then
+    echo "FAIL auto-return OFF accepted a pending journal" >&2
+    exit 1
+fi
+cmp -s "$tmp/auto-return-before-journal-reject" "$GF_DATA_ROOT/gateway-failover/config" ||
+    { echo "FAIL journal-rejected OFF changed the saved policy" >&2; exit 1; }
+printf 'stable:NORMAL\n' > "$GF_DATA_ROOT/gateway-failover/journal"
+control_intent="$GF_DATA_ROOT/gateway-failover/control-boot.intent"
+cp "$GF_DATA_ROOT/gateway-failover/config" "$tmp/auto-return-before-intent-reject"
+: > "$control_intent"
+if sh "$CLI" set-auto-return 0; then
+    echo "FAIL auto-return OFF accepted a pending control intent" >&2
+    exit 1
+fi
+cmp -s "$tmp/auto-return-before-intent-reject" "$GF_DATA_ROOT/gateway-failover/config" ||
+    { echo "FAIL intent-rejected OFF changed the saved policy" >&2; exit 1; }
+rm "$control_intent"
+ln -s "$tmp/missing-control-intent" "$control_intent"
+if sh "$CLI" set-auto-return 0; then
+    echo "FAIL auto-return OFF accepted a control-intent symlink" >&2
+    exit 1
+fi
+[ -L "$control_intent" ] &&
+    cmp -s "$tmp/auto-return-before-intent-reject" "$GF_DATA_ROOT/gateway-failover/config" ||
+    { echo "FAIL symlink-intent rejection changed policy or link" >&2; exit 1; }
+rm "$control_intent"
+sed 's/^interval=5$/interval=1/' "$GF_DATA_ROOT/gateway-failover/config" > "$tmp/auto-return-safe-policy"
+mv "$tmp/auto-return-safe-policy" "$GF_DATA_ROOT/gateway-failover/config"
+rm "$GF_DATA_ROOT/track-status-preflight"
 sh "$CLI" set-disabled
 grep -qx 'mode=disabled' "$GF_DATA_ROOT/gateway-failover/config"
+if sh "$CLI" set-auto-return 0; then
+    echo "FAIL auto-return OFF accepted a disabled mode" >&2
+    exit 1
+fi
 rm -f "$GF_DATA_ROOT/gateway-failover/journal"
 if sh "$CLI" authorize-auto --validated-local-lab; then exit 1; fi
 if sh "$CLI" prepare-ecm; then exit 1; fi
