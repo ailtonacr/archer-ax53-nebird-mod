@@ -17,6 +17,26 @@ boot()
     gf_boot_mark S99managed-switch:done
 }
 
+boot_step()
+{
+    local step="$1" output rc detail run="${MS_RUN_ROOT:-/var/run}"
+    shift
+    output=$(mktemp "$run/ax53-managed-switch.boot.XXXXXX") || {
+        logger -t ax53-switch "$step could not start: cannot allocate diagnostic record"
+        return 1
+    }
+    if "$@" >"$output" 2>&1; then
+        rm -f "$output"
+        return 0
+    else
+        rc=$?
+    fi
+    detail=$(cat "$output" 2>/dev/null || :)
+    rm -f "$output"
+    logger -t ax53-switch "$step refused (rc=$rc): ${detail:-no diagnostic}"
+    return "$rc"
+}
+
 start()
 {
     # Armed FAILOVER or interrupted takeover/return at boot must fence OpenWrt
@@ -24,7 +44,7 @@ start()
     if [ "${1:-}" = boot ] && [ -f /tp_data/gateway-failover/journal ] && [ ! -L /tp_data/gateway-failover/journal ]; then
         case "$(cat /tp_data/gateway-failover/journal 2>/dev/null)" in
             stable:FAILOVER|pending:takeover|pending:return)
-                /usr/sbin/ax53-failover boot-fallback-fence || {
+                boot_step boot-fallback-fence /usr/sbin/ax53-failover boot-fallback-fence || {
                     logger -t ax53-switch "pre-PHY fallback fencing refused; physical ports remain blocked"
                     return 1
                 }
@@ -38,8 +58,8 @@ start()
         [ -e /tp_data/gateway-failover/control-boot.intent ] || [ -L /tp_data/gateway-failover/control-boot.intent ] ||
         { [ -f /tp_data/managed-switch/transition.pending ] && [ ! -L /tp_data/managed-switch/transition.pending ] &&
           grep -q '^boot-reconcile:' /tp_data/managed-switch/transition.pending; }; then
-        /usr/sbin/ax53-switch boot-reconcile || {
-            logger -t ax53-switch "boot reconciliation refused; ownership retained or transition pending"
+        boot_step boot-reconcile /usr/sbin/ax53-switch boot-reconcile || {
+            logger -t ax53-switch "boot reconciliation refused; owner/journal retained, existing bridge/Wi-Fi untouched, PHY and gateway/L3/DHCP startup remain gated"
             return 1
         }
         return 0
@@ -58,11 +78,17 @@ start()
     if [ "${1:-}" = boot ]; then
         . /usr/lib/gateway-failover/managed-profile.sh || return 1
         if gf_managed_profile_matches /tp_data/managed-switch/config; then
-            /usr/sbin/ax53-switch boot-apply
+            boot_step boot-apply /usr/sbin/ax53-switch boot-apply || {
+                logger -t ax53-switch "boot L2 apply/verification refused; PHY remains gated"
+                return 1
+            }
         else
-            /usr/sbin/ax53-switch apply
+            boot_step apply /usr/sbin/ax53-switch apply || {
+                logger -t ax53-switch "boot switch profile refused; PHY remains gated"
+                return 1
+            }
         fi
-        return $?
+        return 0
     fi
     /usr/sbin/ax53-switch apply || return 1
     /etc/init.d/gateway-failover start

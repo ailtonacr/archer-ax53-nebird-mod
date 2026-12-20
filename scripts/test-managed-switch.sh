@@ -375,6 +375,14 @@ echo "OK: managed-switch CLI + stock TP-Link SPA/API contract + native route/nav
     printf 'enabled=1\n' > "$data/managed-switch/config"
     . "$data/managed-init"
     start() { return 0; }
+    MS_RUN_ROOT="$run"
+    logger() { printf '%s\n' "$*" >> "$data/boot-log"; }
+    boot_fixture_fail() { echo "fixture readback unavailable" >&2; return 75; }
+    if boot_step boot-reconcile boot_fixture_fail; then fail "boot step failure was swallowed"; fi
+    grep -q 'boot-reconcile refused (rc=75).*fixture readback unavailable' "$data/boot-log" ||
+        fail "boot refusal reason was not logged"
+    [ -z "$(find "$run" -name 'ax53-managed-switch.boot.*' -print)" ] ||
+        fail "temporary boot diagnostic was retained"
     boot
     [ "$(cat "$ready")" = "$(gf_boot_id_current)" ] || fail "missing current boot receipt"
     . "$data/phy-init"

@@ -5,7 +5,11 @@ set -eu
 export LC_ALL=C
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 umask 077
-fail(){ echo "rtl-readback: $*" >&2; exit 1; }
+fail() {
+    local message="$1" status="${2:-1}"
+    echo "rtl-readback: $message" >&2
+    exit "$status"
+}
 [ "$#" = 2 ] || [ "$#" = 3 ] || fail "expected LAN, WAN and optional control VID"
 for vid in "$@"; do
     case "$vid" in ''|0*|*[!0-9]*) fail "invalid VID";; esac
@@ -17,15 +21,21 @@ driver=/proc/driver/rtl8367s
 module=/lib/modules/4.4.60/qca-ssdk.ko
 parser=/usr/lib/managed-switch/rtl-log.awk
 expected=f7f8c2968a11fdf3ec8e85ea59e8e476315f84a0a0f773541a5a27a5401fb428
+. /usr/lib/gateway-failover/process-lock.sh || fail "native lock initializer unavailable"
+lockfile=/var/run/switch-set.lock
+if [ -L "$lockfile" ] || { [ -e "$lockfile" ] && [ ! -f "$lockfile" ]; }; then
+    fail "native lock path is symlink or non-regular"
+fi
+gf_native_switch_lock_init "$lockfile" || fail "cannot create native switch lock" 75
 [ "$(sha256sum "$module" | awk '{print $1}')" = "$expected" ] || fail "driver version not qualified"
 [ -r "$parser" ] || fail "parser missing"
-[ -e "$driver/vlan" ] && [ -e "$driver/port" ] && [ -e "$driver/reg" ] || fail "driver nodes missing"
-lockfile=/var/run/switch-set.lock
+[ -e "$driver/vlan" ] && [ -e "$driver/port" ] && [ -e "$driver/reg" ] || fail "driver nodes missing" 75
 [ -f "$lockfile" ] && [ ! -L "$lockfile" ] || fail "native switch lock unavailable"
 # Native lock applet uses flock(LOCK_EX); tested mutual exclusion on device.
 # Do not truncate the lock file or call native unlock on another holder.
 exec 9<>"$lockfile"
-flock -n -x 9 || fail "switch busy"
+command -v flock >/dev/null 2>&1 || fail "native flock command unavailable"
+flock -n -x 9 || fail "switch busy" 75
 tmp=$(mktemp -d /tmp/ax53-rtl-read.XXXXXX) || fail "cannot create private temporary directory"
 trap 'rm -f "$tmp/before" "$tmp/after" "$tmp/first" "$tmp/second"; rmdir "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM

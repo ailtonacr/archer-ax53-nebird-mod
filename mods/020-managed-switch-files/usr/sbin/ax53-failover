@@ -136,7 +136,6 @@ acquire() {
             exit "$rc"
         done
     if [ -n "$admin_wait" ]; then rm -f "$admin_wait"; admin_wait=""; fi
-    _GF_AUTO_ALLOWED_OWNER=""
     _GF_VERIFIED_JOURNAL=""
     _GF_VERIFIED_STATE=""
     _GF_WORKER_T0="${t1:-${t0:-}}"
@@ -207,28 +206,8 @@ commission_token() {
     printf '%s\n' "$token"
 }
 auto_allowed() {
-    local token cur_owner=""
     monitor_policy_safe || return 1
     [ ! -e "$DATA/gateway-failover/control-boot.intent" ] && [ ! -L "$DATA/gateway-failover/control-boot.intent" ] || return 1
-    [ -r "$RECEIPT" ] || return 1
-    if gf_lock_owned_by_ancestor "$LOCK" 2>/dev/null &&
-        IFS= read -r cur_owner 2>/dev/null < "$LOCK/owner" &&
-        [ -n "$cur_owner" ] && [ "$cur_owner" = "${_GF_AUTO_ALLOWED_OWNER:-}" ]; then
-        return 0
-    fi
-    token=$(commission_token) || return 1
-    [ "$(gf_commission_receipt_read "$RECEIPT")" = "$token" ] || return 1
-    [ -z "$cur_owner" ] || _GF_AUTO_ALLOWED_OWNER=$cur_owner
-}
-auto_reset_allowed() {
-    # The normal board-adapter preflight intentionally rejects a lost ASIC
-    # layout. During this explicit recovery, validate the same runtime digest
-    # directly, while the network lock and writer freeze are held.
-    local token
-    [ -r "$RECEIPT" ] && [ -r "$LAB_RECEIPT" ] || return 1
-    token=$(gf_commission_digest "$DATA/gateway-failover" "$LIB" "") || return 1
-    [ "$(gf_commission_receipt_read "$RECEIPT")" = "$token" ] &&
-        [ "$(gf_commission_receipt_read "$LAB_RECEIPT")" = "$token" ]
 }
 persist_policy() {
     local row
@@ -237,7 +216,6 @@ persist_policy() {
     [ "$row" = "$mode $interval $fail_samples $recovery_samples $auto_return" ]
 }
 save_policy() {
-    _GF_AUTO_ALLOWED_OWNER=""
     persist_policy || die "cannot persist policy"
     rm -f "$STATE" "$RUN/ax53-wan-led.state" || die "cannot retire previous runtime state"
     case "$mode" in disabled|lab) rm -f "$MONITOR_REQUEST" || die "cannot retire monitor request";; esac
@@ -447,7 +425,7 @@ transition() {
     fi
     adapter_self_preflights && self_pf=1 || self_pf=0
     case "$mode" in
-        auto) auto_allowed || die "board commissioning invalid";;
+        auto) auto_allowed || die "automatic policy is invalid or control boot recovery is pending";;
         lab) ;;
         *) die "transition requires lab or auto ownership";;
     esac
@@ -606,7 +584,7 @@ reconcile() {
     esac
     if [ "$mode" = auto ] || [ "$mode" = lab ]; then
         [ ! -f "$SWITCH_PENDING" ] || block "switch transition pending"
-        if [ "$mode" = auto ]; then auto_allowed || die "auto refused: commissioning invalid"; fi
+        if [ "$mode" = auto ]; then auto_allowed || die "auto refused: automatic policy invalid"; fi
         if ! adapter_self_preflights; then
             adapter_ok || die "board qualification invalid"
         fi
@@ -1431,29 +1409,38 @@ EOF
     done
 }
 status_qualification() (
-    identity=""
+    identity="" adapter_qualified=no
     case "$mode" in
         disabled|observe)
             if [ -f "$DATA/gateway-failover/vid1.owner" ]; then
                 if [ -e "$ARM" ] || [ -L "$ARM" ]; then
-                    printf '%s\n' adapter=unqualified commissioned=no; return 0
+                    printf '%s\n' adapter=unqualified auto_ready=no; return 0
                 fi
                 identity=$(gf_identity "$$") || return 1
                 if ! (set -C; printf '%s\n' "$identity" > "$ARM"); then
-                    printf '%s\n' adapter=unqualified commissioned=no; return 0
+                    printf '%s\n' adapter=unqualified auto_ready=no; return 0
                 fi
                 trap 'if [ -n "${identity:-}" ] && [ -f "$ARM" ] && [ ! -L "$ARM" ] && [ "$(cat "$ARM")" = "$identity" ]; then rm -f "$ARM"; fi' EXIT
                 trap 'exit 1' HUP INT TERM
                 . "$LIB/vendor-guard.sh"
                 if ! ax53_vendor_quiescent; then
-                    printf '%s\n' adapter=unqualified commissioned=no
+                    printf '%s\n' adapter=unqualified auto_ready=no
                     rm -f "$ARM"; identity=""; trap - EXIT HUP INT TERM
                     return 0
                 fi
             fi;;
     esac
-    if adapter_ok; then echo adapter=qualified; else echo adapter=unqualified; fi
-    if auto_allowed; then echo commissioned=yes; else echo commissioned=no; fi
+    if adapter_ok; then
+        adapter_qualified=yes
+        echo adapter=qualified
+    else
+        echo adapter=unqualified
+    fi
+    if [ "$adapter_qualified" = yes ] && auto_allowed; then
+        echo auto_ready=yes
+    else
+        echo auto_ready=no
+    fi
     if [ -n "${identity:-}" ] && [ -f "$ARM" ] && [ ! -L "$ARM" ] && [ "$(cat "$ARM")" = "$identity" ]; then
         rm -f "$ARM"
     fi
@@ -1501,14 +1488,14 @@ status_snapshot() {
         if [ "${1:-}" = unverified ]; then
             # Never report a cached qualification while the lock is held by
             # somebody else: its producer may be mid-transition.
-            printf '%s\n' adapter=unverified commissioned=no
+            printf '%s\n' adapter=unverified auto_ready=no
             printf '%s\n' snapshot=unverified
         else
             if qual_out=$(status_qualification); then
                 atomic "$RUN/gateway-failover.qualification" "$qual_out" 2>/dev/null || :
                 printf '%s\n' "$qual_out"
             else
-                printf '%s\n' adapter=unqualified commissioned=no
+                printf '%s\n' adapter=unqualified auto_ready=no
             fi
         fi
         journal=$(gf_journal_read "$JOURNAL") || die "invalid durable journal"
@@ -1828,10 +1815,9 @@ case "${1:-}" in
         gf_control_enrollment_ok "$d" || die "persisted enrollment incomplete"
         gf_transaction_matches "$d" && gf_boot_id_changed "$d/transaction.boot" ||
             die "sealed prior-boot transaction required for automatic fallback recovery"
-        if [ "$mode" = auto ]; then auto_reset_allowed || die "commissioning invalid for automatic fallback recovery"; fi
         freeze_writers diagnostic
         gf_native_switch_lock_init "$RUN/switch-set.lock" || die "native lock unavailable"
-        if [ "$mode" = auto ]; then auto_reset_allowed || die "commissioning changed during writer freeze"; fi
+        if [ "$mode" = auto ]; then auto_allowed || die "automatic policy changed during writer freeze"; fi
         if adapter_ok && gf_vid1_owner_current "$d/vid1.owner" "$GF_CONTROL_VID" "$(gf_vid1_profile_digest "$d")" && bounded_adapter 20 verify-fenced; then
             if ! gf_journal_is "$JOURNAL" pending:takeover; then
                 gf_journal_write "$JOURNAL" pending:takeover || die "cannot persist fallback boot intent"
@@ -1878,7 +1864,7 @@ case "${1:-}" in
         gf_control_boot_ready "$RUN" || die "control/PHY boot incomplete"
         [ ! -e "$SWITCH_PENDING" ] && [ ! -L "$SWITCH_PENDING" ] || die "managed switch transition pending"
         gf_transaction_matches "$d" || die "sealed transaction profile invalid or tampered"
-        if [ "$mode" = auto ]; then auto_reset_allowed && auto_allowed || die "commissioning invalid"; fi
+        if [ "$mode" = auto ]; then auto_allowed || die "automatic policy invalid"; fi
         adapter_ok || die "fallback control topology not qualified"
         if gf_journal_is "$JOURNAL" stable:FAILOVER; then
             bounded_adapter 25 verify-takeover || die "fallback marked stable but live verification failed"
@@ -1961,7 +1947,7 @@ case "${1:-}" in
             gf_transaction_matches "$d" &&
             gf_boot_id_changed "$d/transaction.boot" || die "no verified fallback boot recovery pending"
         if [ "$mode" = auto ]; then
-            auto_reset_allowed && auto_allowed && adapter_ok || die "fallback boot monitor not qualified"
+            auto_allowed && adapter_ok || die "fallback boot monitor not qualified"
             atomic "$MONITOR_REQUEST" auto
         else
             adapter_ok || die "lab fallback boot monitor not qualified"
@@ -1989,7 +1975,7 @@ case "${1:-}" in
             cmp -s "$CONF" "$desired" || die "desired policy mismatch"
             freeze_writers diagnostic
             verified_normal || die "restored NORMAL layout not qualified"
-            if [ "$mode" = auto ]; then auto_reset_allowed && auto_allowed || die "saved auto authorization invalid"; fi
+            if [ "$mode" = auto ]; then auto_allowed || die "saved automatic policy is invalid"; fi
             gf_durable_remove "$desired" || die "cannot finish restored policy"
             exit 0
         fi
@@ -2000,8 +1986,8 @@ case "${1:-}" in
         # No new grant on firmware/profile change. Leave observe active and
         # preserve the desired mode so the operator need not re-enter it.
         if [ "$(gf_controller_policy_mode "$desired" desired)" = auto ]; then
-            auto_reset_allowed && auto_allowed ||
-                die "saved auto policy retained; live qualification or authorization missing"
+            auto_allowed ||
+                die "saved automatic policy retained; live policy validation failed"
         fi
         durable_atomic "$CONF" "$(cat "$desired")" || die "cannot restore desired policy"
         gf_durable_remove "$desired" || die "cannot finish desired policy"
@@ -2121,7 +2107,7 @@ case "${1:-}" in
                 journal=$(gf_journal_read "$JOURNAL") || die "invalid durable journal"
                 case "$journal" in pending:takeover|stable:FAILOVER) ;; *) die "owned PHY boot requires verified fallback fence";; esac
                 [ "$(gf_control_autostart_read "$d/control-autostart.conf")" != manual ] || die "manual control boot policy"
-                if [ "$mode" = auto ]; then auto_reset_allowed || die "commissioning invalid for owned PHY boot"; fi
+                if [ "$mode" = auto ]; then auto_allowed || die "automatic policy invalid for owned PHY boot"; fi
                 ;;
             *) die "owned PHY boot requires separate recovery";;
         esac
@@ -2202,9 +2188,8 @@ case "${1:-}" in
             [ ! -e "$pending_file" ] && [ ! -L "$pending_file" ] ||
                 die "stop the monitor before explicit fallback boot repair"
         done
-        if [ "$mode" = auto ]; then auto_reset_allowed || die "commissioning invalid"; fi
         freeze_writers diagnostic
-        if [ "$mode" = auto ]; then auto_reset_allowed || die "commissioning changed during writer freeze"; fi
+        if [ "$mode" = auto ]; then auto_allowed || die "automatic policy changed during writer freeze"; fi
         if gf_journal_is "$JOURNAL" stable:FAILOVER && bounded_adapter 20 verify-fallback-boot; then
             :
         else
@@ -2299,7 +2284,8 @@ case "${1:-}" in
         acquire; read_conf
         [ "$mode" != auto ] || { auto_allowed && verified_normal; exit $?; }
         freeze_writers diagnostic
-        verified_normal && auto_allowed || die "commissioning required"
+        monitor_policy_safe || die "automatic policy must use the supported monitor cadence"
+        verified_normal && auto_allowed || die "automatic policy or NORMAL switch layout is invalid"
         verified_normal && auto_allowed && [ "$(probe_primary)" = healthy ] ||
             die "primary verification failed"
         gf_journal_write "$JOURNAL" stable:NORMAL || die "cannot persist journal"
@@ -2310,8 +2296,12 @@ case "${1:-}" in
         [ "$#" -eq 2 ] || die "set-auto-return 0|1"
         case "$2" in 0|1) ;; *) die "invalid auto-return";; esac
         acquire; read_conf
-        [ "$mode" = auto ] && auto_allowed || die "commissioned auto required"
+        [ "$mode" = auto ] || die "automatic mode is not valid"
         gf_journal_stable "$JOURNAL" || die "transition pending or invalid"
+        if [ "$2" = 1 ]; then
+            auto_allowed || die "automatic policy is invalid or control boot recovery is pending"
+            adapter_ok || die "automatic return requires a qualified platform"
+        fi
         auto_return=$2; save_policy
         ;;
     set-observe|set-disabled)
@@ -2341,7 +2331,6 @@ case "${1:-}" in
         # Read-only inspection WITHOUT acquiring ax53-network.lock unless caller
         # passes --verify. Published policy, runtime state, and journal files
         # are updated atomically by the controller.
-        read_conf read-only; load_state
         if [ "${2:-}" = --verify ]; then
             mkdir -p "$RUN"
             rc=0
@@ -2349,14 +2338,22 @@ case "${1:-}" in
             if [ "$rc" -eq 0 ]; then
                 trap 'gf_lock_release "$LOCK" || :' EXIT
                 trap 'exit 1' HUP INT TERM PIPE
+                # Read policy and runtime state only after the lock is held so
+                # adapter qualification and auto readiness share one snapshot.
+                read_conf read-only
+                load_state
                 snapshot=$(status_snapshot) || die "cannot collect status"
                 gf_lock_release "$LOCK" || die "cannot release network lock"
                 trap - EXIT
                 printf '%s\n' "$snapshot"
             else
+                read_conf read-only
+                load_state
                 status_snapshot unverified
             fi
         else
+            read_conf read-only
+            load_state
             status_snapshot unverified
         fi ;;
     reconcile-normal|reconcile-fallback)
@@ -2416,7 +2413,7 @@ case "${1:-}" in
             fi
         else
             gf_journal_pending "$JOURNAL" || die "journal not pending or invalid"
-            if [ "$mode" = auto ]; then auto_allowed || die "invalid commissioning"; fi
+            if [ "$mode" = auto ]; then auto_allowed || die "automatic policy invalid"; fi
         fi
         base_prep=0; base_fence=0; base_cutover=0; base_restore=0; base_verify=0; base_comp=0
         if [ "$1" = recover-isolated ] || [ "$1" = recover-normal ]; then
@@ -2655,7 +2652,7 @@ case "${1:-}" in
     manual-takeover)
         [ "$#" -eq 2 ] && [ "$2" = --confirmed-local-lab ] || die "local lab access required"
         acquire; read_conf
-        case "$mode" in lab) ;; auto) auto_allowed || die "commissioning invalid";; *) die "owned policy required";; esac
+        case "$mode" in lab) ;; auto) auto_allowed || die "automatic policy invalid";; *) die "owned policy required";; esac
         [ ! -f "$SWITCH_PENDING" ] && gf_journal_normal_or_absent "$JOURNAL" || die "verified normal required"
         load_state; reconcile
         [ "$mode" != lab ] || rm -f "$LAB_RECEIPT"

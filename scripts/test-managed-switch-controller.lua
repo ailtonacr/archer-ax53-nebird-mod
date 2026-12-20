@@ -10,7 +10,7 @@ local calls, form, result, fail = {}, {}, status, false
 local network = "configured=no\nrevision=none\n"
 local network_saved = table.concat({"configured=yes","revision="..string.rep("a",64),"wan_ip=192.168.0.250","wan_prefix=24","upstream_gateway=192.168.0.1","primary_wan_observed=192.168.0.21","primary_dhcp_start=172.24.0.100","primary_dhcp_end=172.24.0.249","dhcp_start=172.24.0.60","dhcp_end=172.24.0.89","dns1=1.1.1.1","dns2=8.8.8.8","legacy_dns_alias=none",""}, "\n")
 local wan_indicator="unknown"
-local gateway = "mode=disabled\nphase=NORMAL\nadapter=unqualified\nconsecutive=0\nprobe=unknown\naction=none\nlast_sample=0\nfirst_sample=0\nfreshness=disabled\njournal=none\nrunning=no\ncommissioned=no\nauto_return=0\n"
+local gateway = "mode=disabled\nphase=NORMAL\nadapter=unqualified\nconsecutive=0\nprobe=unknown\naction=none\nlast_sample=0\nfirst_sample=0\nfreshness=disabled\njournal=none\nrunning=no\nauto_ready=no\nauto_return=0\n"
 package.loaded["luci.http"] = { formvalue = function(k) return form[k] end }
 package.loaded["luci.sys"] = {
     exec = function(cmd)
@@ -24,7 +24,7 @@ package.loaded["luci.sys"] = {
             if cmd:find("'set-observe'", 1, true) then gateway = gateway:gsub("mode=disabled", "mode=observe") end
             if cmd:find("'set-disabled'", 1, true) then gateway = gateway:gsub("mode=observe", "mode=disabled"):gsub("mode=auto", "mode=disabled") end
             if cmd:find("'set-auto'",1,true) then
-                if gateway:find("commissioned=no",1,true) then return "not commissioned\n__AX53_RC:1\n" end
+                if gateway:find("auto_ready=no",1,true) then return "automatic policy not ready\n__AX53_RC:1\n" end
                 gateway=gateway:gsub("mode=disabled","mode=auto")
             end
             if cmd:find("'set-auto-return'",1,true) then
@@ -80,6 +80,11 @@ form = {}
 assert(invoke({operation="apply"}).success)
 assert(#calls == 2 and calls[1]:find("'activate'",1,true), "apply must be single mutation")
 assert(invoke({operation="gateway_status"}).data.mode == "disabled")
+gateway = "mode=auto\nphase=NORMAL\nadapter=unqualified\nconsecutive=0\nprobe=healthy\naction=none\nlast_sample=0\nfirst_sample=0\nfreshness=recent\njournal=stable:NORMAL\nrunning=no\nauto_ready=yes\nauto_return=0\n"
+local incoherent_gateway = invoke({operation="gateway_status"})
+assert(incoherent_gateway.success)
+assert(incoherent_gateway.data.adapter == "unqualified" and incoherent_gateway.data.auto_ready == "yes")
+gateway = "mode=disabled\nphase=NORMAL\nadapter=unqualified\nconsecutive=0\nprobe=unknown\naction=none\nlast_sample=0\nfirst_sample=0\nfreshness=disabled\njournal=none\nrunning=no\nauto_ready=no\nauto_return=0\n"
 local saved_gateway = gateway
 gateway = gateway:gsub("probe=unknown", "probe=ready") .. "dhcp_state=held\nrecovery_stage=failover-dns-only\n"
 local st_held = invoke({operation="gateway_status"}).data
@@ -93,7 +98,7 @@ assert(invoke({operation="gateway_observe"}).data.mode == "observe")
 assert(#calls == 3 and calls[2]:find("/etc/init.d/gateway-failover",1,true) and calls[2]:find("'start'",1,true))
 assert(invoke({operation="gateway_disabled"}).data.mode == "disabled")
 assert(not invoke({operation="gateway_auto"}).success)
-gateway=gateway:gsub("commissioned=no","commissioned=yes"):gsub("adapter=unqualified","adapter=qualified")
+gateway=gateway:gsub("auto_ready=no","auto_ready=yes"):gsub("adapter=unqualified","adapter=qualified")
 assert(invoke({operation="gateway_auto"}).data.mode=="auto")
 assert(invoke({operation="gateway_disabled"}).data.mode=="disabled")
 fail = true

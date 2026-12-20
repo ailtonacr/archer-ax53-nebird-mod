@@ -59,9 +59,23 @@ else
             mv "$abi_cache.tmp.$$" "$abi_cache" 2>/dev/null || rm -f "$abi_cache.tmp.$$" 2>/dev/null || :
     fi
 fi
-[ -e "$node" ] && [ -f "$lock" ] && [ ! -L "$lock" ] || exit 1
+if [ ! -e "$node" ]; then
+    echo 'rtl batch: ASIC VLAN driver node unavailable' >&2
+    exit 75
+fi
+[ ! -L "$lock" ] && { [ ! -e "$lock" ] || [ -f "$lock" ]; } || {
+    echo 'rtl batch: native switch lock path is symlink or non-regular' >&2
+    exit 1
+}
+if [ ! -f "$lock" ]; then
+    echo 'rtl batch: native switch lock unavailable' >&2
+    exit 75
+fi
 if [ "$full" = 1 ]; then
-    [ -e /proc/driver/rtl8367s/port ] && [ -e /proc/driver/rtl8367s/reg ] || exit 1
+    if [ ! -e /proc/driver/rtl8367s/port ] || [ ! -e /proc/driver/rtl8367s/reg ]; then
+        echo 'rtl batch: ASIC port/register driver nodes unavailable' >&2
+        exit 75
+    fi
 fi
 tmp=$(mktemp -d /tmp/ax53-batch-read.XXXXXX) || exit 1
 trap 'rm -f "$tmp/before" "$tmp/after" "$tmp/first" "$tmp/second" "$tmp/layout"; rmdir "$tmp"' EXIT
@@ -173,8 +187,12 @@ scan() {
         within_budget || return 1
     fi
 }
-exec 9<>"$lock"
-flock -n -x 9 || exit 1
+exec 9<>"$lock" 2>/dev/null || {
+    echo 'rtl batch: cannot open native switch lock' >&2
+    exit 75
+}
+command -v flock >/dev/null 2>&1 || { echo 'rtl batch: flock command unavailable' >&2; exit 1; }
+flock -n -x 9 || { echo 'rtl batch: native switch lock busy' >&2; exit 75; }
 read_uptime_scs || exit 1
 start_s=$UP_S start_cs=$UP_CS
 if [ "$scope" = operational ]; then

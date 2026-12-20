@@ -1,5 +1,9 @@
 #!/bin/sh
 set -eu
+if [ "$$" -eq 1 ]; then
+    echo "FAIL: run test-gateway-failover.sh below a container init; PID 1 is valid supervisor authority" >&2
+    exit 1
+fi
 ROOT=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
 LIB="$ROOT/mods/020-managed-switch-files/usr/lib/gateway-failover"
 CLI="$ROOT/mods/020-managed-switch-files/usr/sbin/ax53-failover"
@@ -79,7 +83,26 @@ grep -qx observe "$GF_RUN_ROOT/gateway-failover.monitor-request"
 sh "$CLI" status | grep -qx running=no
 sh "$CLI" stop-monitor
 [ ! -e "$GF_RUN_ROOT/gateway-failover.monitor-request" ]
-if sh "$CLI" supervise; then exit 1; fi
+supervisor_probe="$tmp/supervisor-refusal.log"
+supervisor_rc=0
+timeout -k 2 5 sh -c 'sh "$1" supervise; rc=$?; exit "$rc"' ax53-supervisor-probe "$CLI" \
+    > "$supervisor_probe" 2>&1 || supervisor_rc=$?
+case "$supervisor_rc" in
+    0)
+        echo "FAIL supervise unexpectedly succeeded outside init" >&2
+        cat "$supervisor_probe" >&2
+        exit 1;;
+    124|137)
+        echo "FAIL supervise refusal timed out (rc=$supervisor_rc)" >&2
+        cat "$supervisor_probe" >&2
+        exit 1;;
+    *)
+        grep -q 'supervisor must be launched by init' "$supervisor_probe" || {
+            echo "FAIL supervise refused for an unexpected reason (rc=$supervisor_rc)" >&2
+            cat "$supervisor_probe" >&2
+            exit 1
+        };;
+esac
 touch "$GF_DATA_ROOT/managed-switch/transition.pending"
 sh "$CLI" set-disabled
 [ -f "$GF_DATA_ROOT/managed-switch/transition.pending" ]
@@ -93,7 +116,13 @@ if sh "$CLI" tick; then echo "FAIL unqualified auto" >&2; exit 1; fi
 cat > "$GF_LIB_ROOT/board-adapter" <<'EOF'
 #!/bin/sh
 case "$1" in
- preflight|takeover|verify-takeover|verify-return|verify-writers-quiescent|prepare-ecm|verify-offload-off|prepare-control-linux|remove-control-linux|recover-control-linux|restore-control-boot|cleanup-control-boot) exit 0;;
+ preflight)
+     if [ -e "$GF_DATA_ROOT/track-status-preflight" ]; then
+         n=$(cat "$GF_DATA_ROOT/status-preflight-count" 2>/dev/null || echo 0)
+         printf '%s\n' "$((n+1))" > "$GF_DATA_ROOT/status-preflight-count"
+     fi
+     [ ! -e "$GF_DATA_ROOT/adapter-unqualified" ];;
+ takeover|verify-takeover|verify-return|verify-writers-quiescent|prepare-ecm|verify-offload-off|prepare-control-linux|remove-control-linux|recover-control-linux|restore-control-boot|cleanup-control-boot) exit 0;;
  verify-fallback-boot) exit 1;;
  rebuild-fallback-reset)
      [ -e "$GF_DATA_ROOT/allow-fallback-reset-fixture" ] || exit 1
@@ -133,10 +162,149 @@ case "$1" in
 esac
 EOF
 chmod +x "$GF_LIB_ROOT/board-adapter"
-sed 's/mode=auto/mode=disabled/' "$GF_DATA_ROOT/gateway-failover/config" > "$tmp/c"
+# A valid persisted policy arms directly: neither manual lab cycles nor
+# commissioned/lab-return receipt files participate in automatic readiness.
+sed -e 's/^mode=.*/mode=disabled/' -e 's/^interval=.*/interval=1/' \
+    -e 's/^fail_samples=.*/fail_samples=3/' -e 's/^recovery_samples=.*/recovery_samples=30/' \
+    "$GF_DATA_ROOT/gateway-failover/config" > "$tmp/c"
 mv "$tmp/c" "$GF_DATA_ROOT/gateway-failover/config"
 echo healthy > "$GF_DATA_ROOT/probe"
-if sh "$CLI" set-auto; then exit 1; fi
+[ ! -e "$GF_DATA_ROOT/gateway-failover/commissioned.digest" ]
+[ ! -e "$GF_DATA_ROOT/gateway-failover/lab-return.digest" ]
+sh "$CLI" set-auto
+grep -qx 'mode=auto' "$GF_DATA_ROOT/gateway-failover/config"
+sh "$CLI" status --verify | grep -qx 'auto_ready=yes'
+[ "$(grep -c '^adapter=qualified$' "$GF_RUN_ROOT/gateway-failover.qualification")" -eq 1 ]
+[ "$(grep -c '^auto_ready=yes$' "$GF_RUN_ROOT/gateway-failover.qualification")" -eq 1 ]
+[ ! -e "$GF_DATA_ROOT/gateway-failover/commissioned.digest" ]
+[ ! -e "$GF_DATA_ROOT/gateway-failover/lab-return.digest" ]
+
+# Status readiness is one live conjunction: policy cannot pass without the
+# same snapshot's adapter preflight, and adapter success cannot rescue policy.
+touch "$GF_DATA_ROOT/track-status-preflight" "$GF_DATA_ROOT/adapter-unqualified"
+: > "$GF_DATA_ROOT/status-preflight-count"
+sh "$CLI" status --verify > "$tmp/status-adapter-unqualified"
+grep -qx 'adapter=unqualified' "$tmp/status-adapter-unqualified"
+grep -qx 'auto_ready=no' "$tmp/status-adapter-unqualified"
+[ "$(cat "$GF_DATA_ROOT/status-preflight-count")" -eq 1 ]
+rm "$GF_DATA_ROOT/adapter-unqualified"
+sed 's/^interval=1$/interval=5/' "$GF_DATA_ROOT/gateway-failover/config" > "$tmp/invalid-auto-policy"
+mv "$tmp/invalid-auto-policy" "$GF_DATA_ROOT/gateway-failover/config"
+: > "$GF_DATA_ROOT/status-preflight-count"
+sh "$CLI" status --verify > "$tmp/status-invalid-policy"
+grep -qx 'adapter=qualified' "$tmp/status-invalid-policy"
+grep -qx 'auto_ready=no' "$tmp/status-invalid-policy"
+[ "$(cat "$GF_DATA_ROOT/status-preflight-count")" -eq 1 ]
+sed 's/^interval=5$/interval=1/' "$GF_DATA_ROOT/gateway-failover/config" > "$tmp/valid-auto-policy"
+mv "$tmp/valid-auto-policy" "$GF_DATA_ROOT/gateway-failover/config"
+: > "$GF_DATA_ROOT/status-preflight-count"
+sh "$CLI" status --verify > "$tmp/status-ready"
+grep -qx 'adapter=qualified' "$tmp/status-ready"
+grep -qx 'auto_ready=yes' "$tmp/status-ready"
+[ "$(cat "$GF_DATA_ROOT/status-preflight-count")" -eq 1 ]
+
+# Reproduce policy change after status starts but before it owns the network
+# lock. A verified snapshot must reload policy after acquisition.
+awk '$0=="gf_lock_acquire() {" {$0="gf_lock_acquire_original() {"} {print}' \
+    "$GF_LIB_ROOT/process-lock.sh" > "$tmp/process-lock-status-race.sh"
+grep -q '^gf_lock_acquire_original() {' "$tmp/process-lock-status-race.sh" ||
+    { echo "FAIL could not stage status lock race fixture" >&2; exit 1; }
+cat >> "$tmp/process-lock-status-race.sh" <<'LOCKRACE'
+gf_lock_acquire() {
+    if [ "${GF_TEST_STATUS_POLICY_UPDATE:-0}" = 1 ] &&
+        [ "${1:-}" = "$GF_RUN_ROOT/ax53-network.lock" ]; then
+        config_file="$GF_DATA_ROOT/gateway-failover/config"
+        sed 's/^interval=1$/interval=5/' "$config_file" > "$config_file.race"
+        mv "$config_file.race" "$config_file"
+    fi
+    gf_lock_acquire_original "$@"
+}
+LOCKRACE
+mv "$tmp/process-lock-status-race.sh" "$GF_LIB_ROOT/process-lock.sh"
+: > "$GF_DATA_ROOT/status-preflight-count"
+GF_TEST_STATUS_POLICY_UPDATE=1 sh "$CLI" status --verify > "$tmp/status-policy-race"
+grep -qx 'monitor_interval_s=5' "$tmp/status-policy-race"
+grep -qx 'adapter=qualified' "$tmp/status-policy-race"
+grep -qx 'auto_ready=no' "$tmp/status-policy-race"
+[ "$(cat "$GF_DATA_ROOT/status-preflight-count")" -eq 1 ]
+sed 's/^interval=5$/interval=1/' "$GF_DATA_ROOT/gateway-failover/config" > "$tmp/status-policy-stable"
+mv "$tmp/status-policy-stable" "$GF_DATA_ROOT/gateway-failover/config"
+
+# An unverified snapshot must ignore a stale positive qualification cache.
+printf 'adapter=qualified\nauto_ready=yes\n' > "$GF_RUN_ROOT/gateway-failover.qualification"
+: > "$GF_DATA_ROOT/status-preflight-count"
+sh "$CLI" status > "$tmp/status-unverified"
+grep -qx 'adapter=unverified' "$tmp/status-unverified"
+grep -qx 'auto_ready=no' "$tmp/status-unverified"
+[ ! -s "$GF_DATA_ROOT/status-preflight-count" ]
+
+# The server independently blocks enabling auto-return when the adapter fails;
+# OFF remains available at a legacy cadence without changing other policy.
+sh "$CLI" set-auto-return 1
+touch "$GF_DATA_ROOT/adapter-unqualified"
+cp "$GF_DATA_ROOT/gateway-failover/config" "$tmp/auto-return-before-unqualified-on"
+if sh "$CLI" set-auto-return 1; then
+    echo "FAIL auto-return enabled with unqualified adapter" >&2
+    exit 1
+fi
+cmp -s "$tmp/auto-return-before-unqualified-on" "$GF_DATA_ROOT/gateway-failover/config" ||
+    { echo "FAIL unqualified ON changed the saved policy" >&2; exit 1; }
+rm "$GF_DATA_ROOT/adapter-unqualified"
+sed 's/^interval=1$/interval=5/' "$GF_DATA_ROOT/gateway-failover/config" > "$tmp/legacy-auto-return-policy"
+mv "$tmp/legacy-auto-return-policy" "$GF_DATA_ROOT/gateway-failover/config"
+cp "$GF_DATA_ROOT/gateway-failover/config" "$tmp/auto-return-before-legacy-on"
+if sh "$CLI" set-auto-return 1; then
+    echo "FAIL auto-return enabled with legacy cadence" >&2
+    exit 1
+fi
+cmp -s "$tmp/auto-return-before-legacy-on" "$GF_DATA_ROOT/gateway-failover/config" ||
+    { echo "FAIL legacy-cadence ON changed the saved policy" >&2; exit 1; }
+touch "$GF_DATA_ROOT/adapter-unqualified"
+sh "$CLI" set-auto-return 0
+grep -qx 'mode=auto' "$GF_DATA_ROOT/gateway-failover/config"
+grep -qx 'interval=5' "$GF_DATA_ROOT/gateway-failover/config"
+grep -qx 'auto_return=0' "$GF_DATA_ROOT/gateway-failover/config"
+rm "$GF_DATA_ROOT/adapter-unqualified"
+
+# OFF still preserves mode, stable-journal and control-boot-intent guards.
+cp "$GF_DATA_ROOT/gateway-failover/config" "$tmp/auto-return-before-journal-reject"
+printf 'pending:return\n' > "$GF_DATA_ROOT/gateway-failover/journal"
+if sh "$CLI" set-auto-return 0; then
+    echo "FAIL auto-return OFF accepted a pending journal" >&2
+    exit 1
+fi
+cmp -s "$tmp/auto-return-before-journal-reject" "$GF_DATA_ROOT/gateway-failover/config" ||
+    { echo "FAIL journal-rejected OFF changed the saved policy" >&2; exit 1; }
+printf 'stable:NORMAL\n' > "$GF_DATA_ROOT/gateway-failover/journal"
+control_intent="$GF_DATA_ROOT/gateway-failover/control-boot.intent"
+cp "$GF_DATA_ROOT/gateway-failover/config" "$tmp/auto-return-before-intent-reject"
+: > "$control_intent"
+if sh "$CLI" set-auto-return 0; then
+    echo "FAIL auto-return OFF accepted a pending control intent" >&2
+    exit 1
+fi
+cmp -s "$tmp/auto-return-before-intent-reject" "$GF_DATA_ROOT/gateway-failover/config" ||
+    { echo "FAIL intent-rejected OFF changed the saved policy" >&2; exit 1; }
+rm "$control_intent"
+ln -s "$tmp/missing-control-intent" "$control_intent"
+if sh "$CLI" set-auto-return 0; then
+    echo "FAIL auto-return OFF accepted a control-intent symlink" >&2
+    exit 1
+fi
+[ -L "$control_intent" ] &&
+    cmp -s "$tmp/auto-return-before-intent-reject" "$GF_DATA_ROOT/gateway-failover/config" ||
+    { echo "FAIL symlink-intent rejection changed policy or link" >&2; exit 1; }
+rm "$control_intent"
+sed 's/^interval=5$/interval=1/' "$GF_DATA_ROOT/gateway-failover/config" > "$tmp/auto-return-safe-policy"
+mv "$tmp/auto-return-safe-policy" "$GF_DATA_ROOT/gateway-failover/config"
+rm "$GF_DATA_ROOT/track-status-preflight"
+sh "$CLI" set-disabled
+grep -qx 'mode=disabled' "$GF_DATA_ROOT/gateway-failover/config"
+if sh "$CLI" set-auto-return 0; then
+    echo "FAIL auto-return OFF accepted a disabled mode" >&2
+    exit 1
+fi
+rm -f "$GF_DATA_ROOT/gateway-failover/journal"
 if sh "$CLI" authorize-auto --validated-local-lab; then exit 1; fi
 if sh "$CLI" prepare-ecm; then exit 1; fi
 sh "$CLI" prepare-ecm --confirmed-local-lab
@@ -209,7 +377,7 @@ sh "$CLI" manual-return --confirmed-local-lab
 echo healthy > "$GF_DATA_ROOT/probe"
 sh "$CLI" authorize-auto --validated-local-lab
 sh "$CLI" set-auto
-sh "$CLI" status --verify | grep -qx 'commissioned=yes'
+sh "$CLI" status --verify | grep -qx 'auto_ready=yes'
 # A peer recovery at the takeover decision boundary cancels the transition.
 : > "$GF_RUN_ROOT/gateway-failover.telemetry"
 echo down > "$GF_DATA_ROOT/probe"

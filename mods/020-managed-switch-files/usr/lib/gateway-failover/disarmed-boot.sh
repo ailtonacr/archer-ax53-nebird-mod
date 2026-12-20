@@ -34,6 +34,40 @@ gf_boot_layout() {
         {bad=1}
         END{exit !(nv==7 && np==7 && ni==1 && !bad && (layout=="reset" || layout=="baseline"))}'
 }
+gf_boot_layout_apply_prefix() {
+    local control="$1" step="$2"
+    case "$step" in 1|2|3|4|5|6|7) ;; *) return 1;; esac
+    awk -F'|' -v control="$control" -v step="$step" '
+        $1=="vlan" {
+            if(NF!=4 || $2!~/^[1-9][0-9]*$/ || $3!~/^(0|[1-9][0-9]*)$/ ||
+                $4!~/^(0|[1-9][0-9]*)$/ || seen["v" $2]++)bad=1
+            m=0;u=0
+            if($2==1){m=196639;u=196639}
+            else if($2==4094&&step>=4){m=3;u=1}
+            else if($2!=2 && $2!=3 && $2!=4 && $2!=5 && $2!=control)bad=1
+            if($3!=m||$4!=u)bad=1
+            nv++;next
+        }
+        $1=="port" {
+            if(NF!=5||$2!~/^(0|1|2|3|4|16|17)$/||$3!~/^[1-9][0-9]*$/||
+                $4!="0"||$5!~/^[012]$/||seen["p" $2]++)bad=1
+            pvid=1;ptype=0
+            if($2==0&&step>=3)pvid=4094
+            else if($2==1&&step>=2)pvid=2
+            else if($2==2&&step>=5)pvid=2
+            else if($2==3&&step>=6)pvid=2
+            else if($2==4&&step>=7)pvid=2
+            if($2==16&&step>=1)ptype=1
+            if($3!=pvid||$5!=ptype)bad=1
+            np++;next
+        }
+        $1=="ingress" {
+            if(NF!=3||$2!=1961||$3!=223||ni++)bad=1
+            next
+        }
+        {bad=1}
+        END{exit !(nv==7&&np==7&&ni==1&&!bad)}'
+}
 gf_boot_absent() { [ ! -e "$1" ] && [ ! -L "$1" ]; }
 gf_boot_pending_read() {
     local file="$1" record
@@ -47,75 +81,168 @@ gf_boot_pending_read() {
         } END{exit !ok||NR!=1}'
 }
 gf_boot_disarmed_gate() {
-    local data="$1" run="$2" pending current owner backup intent record control_pending
-    gf_controller_policy_read "$data/config" disarmed >/dev/null || return 1
-    gf_journal_normal_or_absent "$data/journal" || return 1
+    local data="$1" run="$2" pending current owner backup intent record runner_state
+    gf_controller_policy_read "$data/config" disarmed >/dev/null || {
+        echo "boot recovery refused: policy must be valid disabled/observe, including 1s monitor cadence" >&2
+        return 1
+    }
+    gf_journal_normal_or_absent "$data/journal" || {
+        echo "boot recovery refused: journal is not absent or stable:NORMAL" >&2
+        return 1
+    }
     for pending in "$run/gateway-failover.monitor-active" "$run/gateway-failover.monitor-request"; do
-        gf_boot_absent "$pending" || return 1
+        gf_boot_absent "$pending" || { echo "boot recovery refused: monitor marker present: ${pending##*/}" >&2; return 1; }
     done
-    [ "$(gf_lock_state "$run/gateway-failover.runner")" = absent ] || return 1
-    gf_managed_profile_matches "$data/../managed-switch/config" || return 1
-    gf_control_load "$data/board.conf" || return 1
-    boot_digest=$(gf_vid1_profile_digest "$data") || return 1
-    boot_intent=$(gf_boot_pending_read "$data/../managed-switch/transition.pending") || return 1
-    current=$(gf_boot_id_current) || return 1
+    runner_state=$(gf_lock_state "$run/gateway-failover.runner")
+    case "$runner_state" in
+        absent) ;;
+        live) echo "boot recovery refused: failover runner is still live" >&2; return 1;;
+        stale) echo "boot recovery refused: stale runner lock retained; descendants are not proven quiescent" >&2; return 1;;
+        *) echo "boot recovery refused: failover runner lock is malformed or unverifiable" >&2; return 1;;
+    esac
+    gf_managed_profile_matches "$data/../managed-switch/config" || {
+        echo "boot recovery refused: managed-switch profile is invalid or changed" >&2
+        return 1
+    }
+    gf_control_load "$data/board.conf" || {
+        echo "boot recovery refused: control board profile is invalid" >&2
+        return 1
+    }
+    boot_digest=$(gf_vid1_profile_digest "$data") || {
+        echo "boot recovery refused: cannot hash the persisted control profile" >&2
+        return 1
+    }
+    boot_intent=$(gf_boot_pending_read "$data/../managed-switch/transition.pending") || {
+        echo "boot recovery refused: switch transition record is malformed or unrelated" >&2
+        return 1
+    }
+    current=$(gf_boot_id_current) || {
+        echo "boot recovery refused: kernel boot ID is unavailable" >&2
+        return 1
+    }
     owner="$data/vid1.owner"
-    intent=$(gf_control_boot_intent_read "$data/control-boot.intent") || return 1
+    intent=$(gf_control_boot_intent_read "$data/control-boot.intent") || {
+        echo "boot recovery refused: control boot intent is malformed" >&2
+        return 1
+    }
     boot_owner_present=no
     boot_auto_interrupted=no
     boot_previous=
     if ! gf_boot_absent "$owner"; then
-        gf_vid1_owner_matches "$owner" "$GF_CONTROL_VID" "$boot_digest" || return 1
-        record=$(gf_vid1_intent_read "$owner") || return 1
+        gf_vid1_owner_matches "$owner" "$GF_CONTROL_VID" "$boot_digest" || {
+            echo "boot recovery refused: vid1.owner is malformed or belongs to another profile" >&2
+            return 1
+        }
+        record=$(gf_vid1_intent_read "$owner") || {
+            echo "boot recovery refused: vid1.owner intent is malformed" >&2
+            return 1
+        }
         boot_previous=${record##* }
         boot_owner_present=yes
     fi
     if [ "$intent" != none ]; then
-        gf_control_boot_intent_matches "$data" "$intent" "${intent##* }" || return 1
-        [ -z "$boot_previous" ] || [ "$boot_previous" = "${intent##* }" ] || return 1
+        gf_control_boot_intent_matches "$data" "$intent" "${intent##* }" || {
+            echo "boot recovery refused: control boot intent does not match persisted profiles" >&2
+            return 1
+        }
+        [ -z "$boot_previous" ] || [ "$boot_previous" = "${intent##* }" ] || {
+            echo "boot recovery refused: vid1.owner and control boot intent disagree" >&2
+            return 1
+        }
         boot_previous=${intent##* }
         boot_auto_interrupted=yes
     fi
     # If archive already completed, recover only from the exact durable
     # intent and its private backup of old ownership/configuration.
     if [ -z "$boot_previous" ]; then
-        [ "$boot_intent" != none ] && gf_boot_absent "$data/control.profile" || return 1
+        [ "$boot_intent" != none ] && gf_boot_absent "$data/control.profile" || {
+            echo "boot recovery refused: archived ownership has no matching boot-reconcile intent" >&2
+            return 1
+        }
         backup="$data/recovery-boot-$boot_intent"
-        [ -d "$backup" ] && [ ! -L "$backup" ] || return 1
-        gf_txn_regular "$backup/board.conf" && cmp -s "$backup/board.conf" "$data/board.conf" || return 1
-        gf_txn_regular "$backup/managed.conf" && cmp -s "$backup/managed.conf" "$data/../managed-switch/config" || return 1
+        [ -d "$backup" ] && [ ! -L "$backup" ] || {
+            echo "boot recovery refused: expected private ownership backup is missing" >&2
+            return 1
+        }
+        gf_txn_regular "$backup/board.conf" && cmp -s "$backup/board.conf" "$data/board.conf" || {
+            echo "boot recovery refused: backed-up board profile differs" >&2
+            return 1
+        }
+        gf_txn_regular "$backup/managed.conf" && cmp -s "$backup/managed.conf" "$data/../managed-switch/config" || {
+            echo "boot recovery refused: backed-up managed-switch profile differs" >&2
+            return 1
+        }
         if ! gf_boot_absent "$backup/control-boot.intent"; then
-            record=$(gf_control_boot_intent_read "$backup/control-boot.intent") || return 1
-            gf_control_boot_intent_matches "$data" "$record" "$boot_intent" || return 1
+            record=$(gf_control_boot_intent_read "$backup/control-boot.intent") || {
+                echo "boot recovery refused: archived control boot intent is malformed" >&2
+                return 1
+            }
+            gf_control_boot_intent_matches "$data" "$record" "$boot_intent" || {
+                echo "boot recovery refused: archived control boot intent does not match" >&2
+                return 1
+            }
         fi
         if ! gf_boot_absent "$backup/vid1.owner"; then
-            gf_vid1_owner_matches "$backup/vid1.owner" "$GF_CONTROL_VID" "$boot_digest" || return 1
-            record=$(gf_vid1_intent_read "$backup/vid1.owner") || return 1
+            gf_vid1_owner_matches "$backup/vid1.owner" "$GF_CONTROL_VID" "$boot_digest" || {
+                echo "boot recovery refused: archived vid1.owner belongs to another profile" >&2
+                return 1
+            }
+            record=$(gf_vid1_intent_read "$backup/vid1.owner") || {
+                echo "boot recovery refused: archived vid1.owner intent is malformed" >&2
+                return 1
+            }
             boot_previous=${record##* }
         else
-            [ ! -z "${record:-}" ] && gf_control_boot_intent_matches "$data" "$record" "$boot_intent" || return 1
+            [ -n "${record:-}" ] && gf_control_boot_intent_matches "$data" "$record" "$boot_intent" || {
+                echo "boot recovery refused: backup contains no matching control owner" >&2
+                return 1
+            }
             boot_previous=$boot_intent
         fi
     fi
-    [ "$boot_previous" != "$current" ] || return 1
-    [ "$boot_intent" = none ] || [ "$boot_intent" = "$boot_previous" ] || return 1
+    [ "$boot_previous" != "$current" ] || {
+        echo "boot recovery refused: persisted owner belongs to this boot, not a stale boot" >&2
+        return 1
+    }
+    [ "$boot_intent" = none ] || [ "$boot_intent" = "$boot_previous" ] || {
+        echo "boot recovery refused: switch intent and previous owner boot ID differ" >&2
+        return 1
+    }
     # Only an automatic, same-profile installation from that previous
     # boot may have left partial native/Linux intent. Manual/foreign stays.
-    record=$(gf_vid1_intent_read "$data/vid1.pending") || return 1
+    record=$(gf_vid1_intent_read "$data/vid1.pending") || {
+        echo "boot recovery refused: vid1.pending is malformed" >&2
+        return 1
+    }
     if [ "$record" != none ]; then
-        [ "$boot_auto_interrupted" = yes ] || return 1
+        [ "$boot_auto_interrupted" = yes ] || {
+            echo "boot recovery refused: VID1 operation is not an interrupted automatic install" >&2
+            return 1
+        }
         set -- $record
         [ "$1" = "$GF_CONTROL_VID" ] && [ "$2" = install ] &&
-            [ "$4" = "$boot_digest" ] && [ "$5" = "$boot_previous" ] || return 1
+            [ "$4" = "$boot_digest" ] && [ "$5" = "$boot_previous" ] || {
+                echo "boot recovery refused: interrupted VID1 install differs from persisted owner" >&2
+                return 1
+            }
     fi
     if ! gf_boot_absent "$data/control.pending"; then
         [ "$boot_auto_interrupted" = yes ] && gf_txn_regular "$data/control.pending" &&
             [ "$(wc -c < "$data/control.pending")" -eq 8 ] &&
-            [ "$(cat "$data/control.pending")" = install ] || return 1
-        [ "$boot_owner_present" = yes ] || return 1
+            [ "$(cat "$data/control.pending")" = install ] || {
+                echo "boot recovery refused: control.pending is not an interrupted install" >&2
+                return 1
+            }
+        [ "$boot_owner_present" = yes ] || {
+            echo "boot recovery refused: control.pending has no matching VID1 owner" >&2
+            return 1
+        }
     fi
     if ! gf_boot_absent "$data/control.profile"; then
-        gf_txn_regular "$data/control.profile" && cmp -s "$data/control.profile" "$data/board.conf" || return 1
+        gf_txn_regular "$data/control.profile" && cmp -s "$data/control.profile" "$data/board.conf" || {
+            echo "boot recovery refused: control.profile differs from board.conf" >&2
+            return 1
+        }
     fi
 }
 # Copy, verify and sync before unlinking. Owner is removed LAST so an

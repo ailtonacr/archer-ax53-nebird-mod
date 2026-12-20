@@ -189,7 +189,8 @@ if [ "${GF_RTL_OWNERSHIP_SOURCE:-0}" != 1 ]; then
     export PATH=/usr/sbin:/usr/bin:/sbin:/bin
     umask 077
     _GFO_TMP=""
-    trap 'if [ -n "${_GFO_TMP:-}" ]; then rm -f "$_GFO_TMP"; fi' EXIT
+    _GFO_ERR=""
+    trap 'if [ -n "${_GFO_TMP:-}" ]; then rm -f "$_GFO_TMP"; fi; if [ -n "${_GFO_ERR:-}" ]; then rm -f "$_GFO_ERR"; fi' EXIT
     trap 'exit 1' HUP INT TERM
     case "${1:-}" in
         assert-transition)
@@ -217,9 +218,24 @@ if [ "${GF_RTL_OWNERSHIP_SOURCE:-0}" != 1 ]; then
             before_transaction_boot=$(gf_boot_id_read "$_GFO_DATA/transaction.boot") || _gfo_fail "prior boot unavailable"
             before_profile=$(_gfo_profile_fingerprint) || _gfo_fail "profile fingerprint unavailable"
             _GFO_TMP=$(mktemp /tmp/ax53-rtl-audit.XXXXXX) || _gfo_fail "cannot stage audit"
-            "$_GFO_COLLECTOR" --confirmed-local-lab "$_GFO_VLAN_PARSER" --full-layout \
-                "$_GFO_PORT_PARSER" "$_GFO_SNAPSHOT_PARSER" 300 > "$_GFO_TMP" ||
-                _gfo_fail "complete reset-state audit failed"
+            _GFO_ERR=$(mktemp /tmp/ax53-rtl-audit-error.XXXXXX) || _gfo_fail "cannot stage audit diagnostic"
+            audit_attempt=0
+            while [ "$audit_attempt" -lt 3 ]; do
+                audit_attempt=$((audit_attempt+1))
+                rc=0
+                "$_GFO_COLLECTOR" --confirmed-local-lab "$_GFO_VLAN_PARSER" --full-layout \
+                    "$_GFO_PORT_PARSER" "$_GFO_SNAPSHOT_PARSER" 300 > "$_GFO_TMP" 2>"$_GFO_ERR" ||
+                    rc=$?
+                [ "$rc" -eq 0 ] && break
+                reason=$(cat "$_GFO_ERR" 2>/dev/null || :)
+                if [ "$rc" -eq 75 ] && [ "$audit_attempt" -lt 3 ]; then
+                    sleep 1
+                    continue
+                fi
+                _gfo_fail "full reset-state audit failed after $audit_attempt attempts (rc=$rc): ${reason:-no diagnostic}"
+            done
+            rm -f "$_GFO_ERR"
+            _GFO_ERR=""
             state=$(awk -v classify=1 -v control="$control" -f "$_GFO_SNAPSHOT_PARSER" "$_GFO_TMP") ||
                 _gfo_fail "full audit is incomplete or unrecognized"
             case "$state" in

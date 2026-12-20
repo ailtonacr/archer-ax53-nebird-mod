@@ -238,7 +238,12 @@ echo "OK: Unified 1-batch 72-line operational scan uses 4 dmesg total & rejects 
 
         sed -i "s|/usr/lib/gateway-failover/vendor-guard.sh|$LIB/vendor-guard.sh|g; s|/usr/lib/gateway-failover/process-lock.sh|$LIB/process-lock.sh|g" \
             "$tmp/p3-root/sbin/portspeed" "$tmp/p3-root/etc/hotplug.d/iface/65-iptv" "$tmp/p3-root/etc/hotplug.d/switch/65-iptv" "$tmp/p3-root/lib/switch/core_phy.sh" "$tmp/p3-root/etc/hotplug.d/iface/08-switch_lut"
-        printf '#!/bin/sh\nexit 0\n' > "$tmp/p3-bin/logger"
+        # The vendor hook sources platform-only IPTV helpers before its guard.
+        # Stub those unrelated imports so a failed source cannot fake a refusal.
+        printf "%s\\n" "config_load() { :; }" "config_get() { :; }" > "$tmp/p3-root/iptv-fixture-init"
+        sed -i "/^\. \/lib\//c\. $tmp/p3-root/iptv-fixture-init" "$tmp/p3-root/etc/hotplug.d/switch/65-iptv"
+        export GF_P3_LOG="$tmp/p3-logger"
+        printf '#!/bin/sh\nprintf "%%s\\n" "$*" >> "$GF_P3_LOG"\n' > "$tmp/p3-bin/logger"
         chmod +x "$tmp/p3-bin/logger"
 
         printf 'mode=disabled\ninterval=1\nfail_samples=3\nrecovery_samples=30\nauto_return=0\n' > "$GF_DATA_ROOT/gateway-failover/config"
@@ -250,9 +255,11 @@ echo "OK: Unified 1-batch 72-line operational scan uses 4 dmesg total & rejects 
         DEVICE=eth1 INTERFACE=lan ACTION=ifup PATH="$tmp/p3-bin:$PATH" sh "$tmp/p3-root/etc/hotplug.d/iface/08-switch_lut" && fail "08-switch_lut allowed with vid1.owner" || :
         PATH="$tmp/p3-bin:$PATH" sh -c '
             lock() { echo "ERROR: switch-set.lock called before pre-lock guard!" >&2; touch "'"$tmp"'/lock_grabbed"; }
-            . "'"$tmp/p3-root/etc/hotplug.d/switch/65-iptv"'"
+            invoke_vendor_hook() { . "'"$tmp/p3-root/etc/hotplug.d/switch/65-iptv"'"; }
+            invoke_vendor_hook
         ' && fail "switch/65-iptv bypassed pre-lock" || :
         [ ! -e "$tmp/lock_grabbed" ] || fail "switch/65-iptv acquired switch-set.lock before vendor guard!"
+        grep -Fq "vendor VLAN writer blocked pre-lock" "$GF_P3_LOG" || fail "65-iptv exited before exercising the actual guard"
     else
         echo "NOTE: rootfs not mounted at $ROOT/rootfs; skipping live rootfs guard patching in host checkout" >&2
     fi
@@ -616,12 +623,19 @@ PATCH2
         export RUN="$GF_RUN_ROOT"
         . "$qwrap"
         controller_identity() { cat "$GF_RUN_ROOT/gateway-failover.controller"; }
-        controller_submit "$epoch" status >/dev/null 2>&1 || :
-    ) &
+        # status is a direct read, not a command admitted to the write queue.
+        controller_submit "$epoch" set-queue-fixture
+    ) > "$tmp/e2e-queue.stdout" 2> "$tmp/e2e-queue.stderr" &
     sub_pid=$!
     qi=0
     until [ -d "$GF_RUN_ROOT/gateway-failover.queue"/request.* ]; do
-        qi=$((qi + 1)); [ "$qi" -lt 100 ] || { kill "$sub_pid" 2>/dev/null || :; fail "timeout waiting for queued request"; }
+        if ! kill -0 "$sub_pid" 2>/dev/null || [ "$qi" -ge 100 ]; then
+            kill "$sub_pid" 2>/dev/null || :
+            wait "$sub_pid" 2>/dev/null || :
+            cat "$tmp/e2e-queue.stderr" >&2
+            fail "queued request was not published"
+        fi
+        qi=$((qi + 1))
         sleep 0.05 2>/dev/null || sleep 1
     done
     req_dir=$(echo "$GF_RUN_ROOT/gateway-failover.queue"/request.*)
@@ -632,8 +646,8 @@ PATCH2
     printf '52.50 10.00\n' > "$GF_CLOCK_FILE"
     printf '0\n' > "$req_dir/result"
     wait "$sub_pid"
-    grep -q 'step=queue-delay:status ' "$GF_TELEMETRY_LOG" || fail "missing queue-delay metric"
-    grep -q 'step=client-total:status .*worker_ms=1300' "$GF_TELEMETRY_LOG" || fail "missing client-total/worker_ms split"
+    grep -q 'step=queue-delay:set-queue-fixture ' "$GF_TELEMETRY_LOG" || fail "missing queue-delay metric"
+    grep -q 'step=client-total:set-queue-fixture .*worker_ms=1300' "$GF_TELEMETRY_LOG" || fail "missing client-total/worker_ms split"
 
     echo "OK: End-to-end Build16 takeover=$tk_reads reads (was 8), failback=$ret_reads reads (was 10), partial-write recovery & queue split"
 
@@ -827,9 +841,12 @@ ROWNER
             printf '%s\n' "$b1_id" > "$tmp/fake_boot_id"
             fallback_reset_rebuild l2-only || fail "4h warm reboot rebuild failed from $warm_state"
             [ "$(cat "$GF_DATA_ROOT/asic.state")" = fallback ] || fail "4h did not reach fallback from $warm_state"
+            if gf_fallback_pending_state_valid "$DATA" "$b1_id" pre-phy; then
+                fail "4h pre-PHY admitted owner from the current boot"
+            fi
             # Simulate immediate 2nd reboot B2 before boot-fallback-l3 updates transaction.boot:
             printf '%s\n' "$b2_id" > "$tmp/fake_boot_id"
-            gf_fallback_pending_state_valid "$DATA" "$b2_id" post-phy || fail "4h 2nd-reboot validation failed after warm reboot from $warm_state (step=$(cat "$DATA/transaction.step"))"
+            gf_fallback_pending_state_valid "$DATA" "$b2_id" pre-phy || fail "4h 2nd-reboot validation failed after warm reboot from $warm_state (step=$(cat "$DATA/transaction.step"))"
         done
         # Also verify RC=42 WAN trial compensation (dns-only -> pending:takeover rebuild-fallback-l3-dns-only) survives next reboot!
         printf 'pending:return\n' > "$DATA/journal"
@@ -838,7 +855,7 @@ ROWNER
         printf '%s\n' "$b1_id" > "$tmp/fake_boot_id"
         gf_journal_write "$DATA/journal" pending:takeover
         gf_transaction_step_record "$DATA" rebuild-fallback-l3-dns-only
-        gf_fallback_pending_state_valid "$DATA" "$b1_id" post-phy || fail "4h RC=42 dns-only compensation failed post-reboot validation"
+        gf_fallback_pending_state_valid "$DATA" "$b1_id" pre-phy || fail "4h RC=42 dns-only compensation failed post-reboot validation"
         rm -f "$GF_RUN_ROOT/gateway-failover.arm.pending"
         gf_lock_release "$GF_RUN_ROOT/ax53-network.lock"
     )
@@ -910,26 +927,21 @@ M15
     gf_l3_load "$GF_DATA_ROOT/gateway-failover/platform.conf" || fail "Build15 platform.conf rejected"
     gf_managed_profile_matches "$GF_DATA_ROOT/managed-switch/config" || fail "Build15 managed config rejected"
     . "$GF_LIB_ROOT/process-lock.sh"
-    # Verify Build15 AX53-COMMISSION-V7 digest differs from Build16 AX53-COMMISSION-V8 and is rejected without auto-granting!
-    # Populate remaining stub paths referenced by gf_commission_paths in mock GF_ROOT
+    # Digest receipts remain available to the optional ECM qualification
+    # workflow, but are no longer prerequisites for normal automatic failover.
+    # Populate remaining stub paths referenced by gf_commission_paths in mock GF_ROOT.
     for p in $(gf_commission_paths "$GF_DATA_ROOT/gateway-failover" "$GF_LIB_ROOT" "$GF_ROOT"); do
         mkdir -p "$(dirname "$p")"
         [ -s "$p" ] || printf 'stub\n' > "$p"
     done
-    # End-to-end CLI upgrade gate verification: boot-policy-resume, authorize-auto & set-auto MUST reject V7
-    # without auto-granting mode=auto, and accept fresh Build16 V8 cycle!
+    # The legacy receipt parser remains strict, but runtime recovery ignores
+    # both stale and absent receipts and does not synthesize a replacement.
     printf 'deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef\n' > "$GF_DATA_ROOT/gateway-failover/control.key"
     chmod 0600 "$GF_DATA_ROOT/gateway-failover/control.key"
     printf '50.00 10.00\n' > "$GF_CLOCK_FILE"
-    sed -i "s|commission-token) gf_commission_digest .*|commission-token) gf_commission_digest \"\$DATA\" \"\$LIB\" \"$GF_ROOT\";;|" "$GF_LIB_ROOT/board-qualification" 2>/dev/null || :
     cat > "$GF_LIB_ROOT/board-adapter" <<B6AD
 #!/bin/sh
 case "\${1:-}" in
-    commission-token)
-        . "$GF_LIB_ROOT/commission-profile.sh"
-        . "$GF_LIB_ROOT/offload-boot.sh"
-        . "$GF_LIB_ROOT/native-l3-boot.sh"
-        gf_commission_digest "$GF_DATA_ROOT/gateway-failover" "$GF_LIB_ROOT" "$GF_ROOT";;
     probe-primary) echo healthy;;
     verify-return|preflight) exit 0;;
     *) exit 0;;
@@ -947,9 +959,7 @@ V6
     gf_boot_id_record "$GF_RUN_ROOT/ax53-managed-switch.boot-ready"
     gf_boot_id_record "$GF_RUN_ROOT/ax53-phy.boot-ready"
     : > "$GF_RUN_ROOT/ax53-wan-up.ok"
-    # Replace commission check token helper inside ax53-failover copy so auto_reset_allowed uses $GF_ROOT
     cp "$CLI" "$u6/ax53-failover-v8"
-    sed -i "s|gf_commission_digest \"\$DATA/gateway-failover\" \"\$LIB\" \"\"|gf_commission_digest \"\$DATA/gateway-failover\" \"\$LIB\" \"$GF_ROOT\"|" "$u6/ax53-failover-v8"
     chmod +x "$u6/ax53-failover-v8"
 
     v8_tok=$(gf_commission_digest "$GF_DATA_ROOT/gateway-failover" "$GF_LIB_ROOT" "$GF_ROOT") || fail "V8 digest computation failed"
@@ -965,24 +975,16 @@ V6
     [ "$(gf_commission_receipt_read "$GF_DATA_ROOT/gateway-failover/commissioned.digest")" != "$v8_tok" ] || fail "V7 commissioned accepted as V8"
     [ "$(gf_commission_receipt_read "$GF_DATA_ROOT/gateway-failover/lab-return.digest")" != "$v8_tok" ] || fail "V7 lab-return accepted as V8"
 
-    # 6a. boot-policy-resume with stale V7 receipts MUST fail & keep mode=observe (never auto-grant auto!)
-    PATH="$u6/bin:$PATH" reject sh "$u6/ax53-failover-v8" boot-policy-resume 2> "$u6/resume.err"
-    grep -q "saved auto policy retained; live qualification or authorization missing" "$u6/resume.err" || fail "boot-policy-resume failed for unrelated reason"
-    grep -qx 'mode=observe' "$GF_DATA_ROOT/gateway-failover/config" || fail "V7 upgrade unexpectedly promoted config away from observe"
-    [ -f "$GF_DATA_ROOT/gateway-failover/boot-desired.conf" ] || fail "boot-desired.conf discarded on V7 refusal"
-    # 6b. set-auto & authorize-auto MUST refuse V7 receipts
-    PATH="$u6/bin:$PATH" reject sh "$u6/ax53-failover-v8" set-auto 2> "$u6/auto.err"
-    grep -q "commissioning required" "$u6/auto.err" || fail "set-auto failed for unrelated reason"
-    sed -i 's/^mode=observe$/mode=lab/' "$GF_DATA_ROOT/gateway-failover/config"
-    PATH="$u6/bin:$PATH" reject sh "$u6/ax53-failover-v8" authorize-auto --validated-local-lab 2> "$u6/auth.err"
-    grep -q "verified manual takeover/return cycle required" "$u6/auth.err" || fail "authorize-auto failed for unrelated reason"
-    # 6c. Fresh V8 lab cycle (lab-return.digest = v8_tok) unlocks authorize-auto -> set-auto without auto-migration!
-    gf_commission_receipt_write "$GF_DATA_ROOT/gateway-failover/lab-return.digest" "$v8_tok"
-    PATH="$u6/bin:$PATH" sh "$u6/ax53-failover-v8" authorize-auto --validated-local-lab >/dev/null || fail "V8 authorize-auto failed"
-    [ "$(gf_commission_receipt_read "$GF_DATA_ROOT/gateway-failover/commissioned.digest")" = "$v8_tok" ] || fail "V8 commissioned.digest mismatch"
-    PATH="$u6/bin:$PATH" sh "$u6/ax53-failover-v8" set-auto >/dev/null || fail "V8 set-auto failed after re-commissioning"
-    grep -qx 'mode=auto' "$GF_DATA_ROOT/gateway-failover/config" || fail "V8 set-auto did not persist mode=auto"
-    echo "OK: Build15->Build16 profile compatibility, strict AX53-COMMISSION-V7 CLI rejection without auto-grant & V8 re-commission"
+    PATH="$u6/bin:$PATH" sh "$u6/ax53-failover-v8" boot-policy-resume >/dev/null ||
+        fail "saved automatic policy required a manual receipt after verified boot recovery"
+    grep -qx 'mode=auto' "$GF_DATA_ROOT/gateway-failover/config" ||
+        fail "verified boot recovery did not restore saved auto policy"
+    [ ! -e "$GF_DATA_ROOT/gateway-failover/boot-desired.conf" ] ||
+        fail "successful auto recovery left boot-desired pending"
+    [ "$(gf_commission_receipt_read "$GF_DATA_ROOT/gateway-failover/commissioned.digest")" != "$v8_tok" ] ||
+        fail "automatic recovery fabricated or upgraded a commissioning receipt"
+    rm -f "$GF_DATA_ROOT/gateway-failover/commissioned.digest" "$GF_DATA_ROOT/gateway-failover/lab-return.digest"
+    echo "OK: Build15->Build16 profile compatibility; stale/absent manual receipts do not gate verified auto recovery"
 )
 
 ###############################################################################

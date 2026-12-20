@@ -319,7 +319,7 @@ gf_controller_policy_read() {
             }
             if(value["fail_samples"]+0<2||value["recovery_samples"]+0<2)exit 1
             if(contract=="disarmed"&&(value["mode"]!~/^(disabled|observe)$/||
-               value["interval"]+0<2))exit 1
+               value["interval"]+0<1))exit 1
             if(contract=="desired"&&value["mode"]!~/^(lab|auto)$/)exit 1
             print value["mode"],value["interval"],value["fail_samples"],
                   value["recovery_samples"],value["auto_return"]
