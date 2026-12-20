@@ -1,5 +1,9 @@
 #!/bin/sh
 set -eu
+if [ "$$" -eq 1 ]; then
+    echo "FAIL: run test-gateway-failover.sh below a container init; PID 1 is valid supervisor authority" >&2
+    exit 1
+fi
 ROOT=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
 LIB="$ROOT/mods/020-managed-switch-files/usr/lib/gateway-failover"
 CLI="$ROOT/mods/020-managed-switch-files/usr/sbin/ax53-failover"
@@ -79,7 +83,26 @@ grep -qx observe "$GF_RUN_ROOT/gateway-failover.monitor-request"
 sh "$CLI" status | grep -qx running=no
 sh "$CLI" stop-monitor
 [ ! -e "$GF_RUN_ROOT/gateway-failover.monitor-request" ]
-if sh "$CLI" supervise; then exit 1; fi
+supervisor_probe="$tmp/supervisor-refusal.log"
+supervisor_rc=0
+timeout -k 2 5 sh -c 'sh "$1" supervise; rc=$?; exit "$rc"' ax53-supervisor-probe "$CLI" \
+    > "$supervisor_probe" 2>&1 || supervisor_rc=$?
+case "$supervisor_rc" in
+    0)
+        echo "FAIL supervise unexpectedly succeeded outside init" >&2
+        cat "$supervisor_probe" >&2
+        exit 1;;
+    124|137)
+        echo "FAIL supervise refusal timed out (rc=$supervisor_rc)" >&2
+        cat "$supervisor_probe" >&2
+        exit 1;;
+    *)
+        grep -q 'supervisor must be launched by init' "$supervisor_probe" || {
+            echo "FAIL supervise refused for an unexpected reason (rc=$supervisor_rc)" >&2
+            cat "$supervisor_probe" >&2
+            exit 1
+        };;
+esac
 touch "$GF_DATA_ROOT/managed-switch/transition.pending"
 sh "$CLI" set-disabled
 [ -f "$GF_DATA_ROOT/managed-switch/transition.pending" ]
@@ -93,7 +116,13 @@ if sh "$CLI" tick; then echo "FAIL unqualified auto" >&2; exit 1; fi
 cat > "$GF_LIB_ROOT/board-adapter" <<'EOF'
 #!/bin/sh
 case "$1" in
- preflight|takeover|verify-takeover|verify-return|verify-writers-quiescent|prepare-ecm|verify-offload-off|prepare-control-linux|remove-control-linux|recover-control-linux|restore-control-boot|cleanup-control-boot) exit 0;;
+ preflight)
+     if [ -e "$GF_DATA_ROOT/track-status-preflight" ]; then
+         n=$(cat "$GF_DATA_ROOT/status-preflight-count" 2>/dev/null || echo 0)
+         printf '%s\n' "$((n+1))" > "$GF_DATA_ROOT/status-preflight-count"
+     fi
+     [ ! -e "$GF_DATA_ROOT/adapter-unqualified" ];;
+ takeover|verify-takeover|verify-return|verify-writers-quiescent|prepare-ecm|verify-offload-off|prepare-control-linux|remove-control-linux|recover-control-linux|restore-control-boot|cleanup-control-boot) exit 0;;
  verify-fallback-boot) exit 1;;
  rebuild-fallback-reset)
      [ -e "$GF_DATA_ROOT/allow-fallback-reset-fixture" ] || exit 1
@@ -145,8 +174,55 @@ echo healthy > "$GF_DATA_ROOT/probe"
 sh "$CLI" set-auto
 grep -qx 'mode=auto' "$GF_DATA_ROOT/gateway-failover/config"
 sh "$CLI" status --verify | grep -qx 'auto_ready=yes'
+[ "$(grep -c '^adapter=qualified$' "$GF_RUN_ROOT/gateway-failover.qualification")" -eq 1 ]
+[ "$(grep -c '^auto_ready=yes$' "$GF_RUN_ROOT/gateway-failover.qualification")" -eq 1 ]
 [ ! -e "$GF_DATA_ROOT/gateway-failover/commissioned.digest" ]
 [ ! -e "$GF_DATA_ROOT/gateway-failover/lab-return.digest" ]
+
+# Status readiness is one live conjunction: policy cannot pass without the
+# same snapshot's adapter preflight, and adapter success cannot rescue policy.
+touch "$GF_DATA_ROOT/track-status-preflight" "$GF_DATA_ROOT/adapter-unqualified"
+: > "$GF_DATA_ROOT/status-preflight-count"
+sh "$CLI" status --verify > "$tmp/status-adapter-unqualified"
+grep -qx 'adapter=unqualified' "$tmp/status-adapter-unqualified"
+grep -qx 'auto_ready=no' "$tmp/status-adapter-unqualified"
+[ "$(cat "$GF_DATA_ROOT/status-preflight-count")" -eq 1 ]
+rm "$GF_DATA_ROOT/adapter-unqualified"
+sed 's/^interval=1$/interval=5/' "$GF_DATA_ROOT/gateway-failover/config" > "$tmp/invalid-auto-policy"
+mv "$tmp/invalid-auto-policy" "$GF_DATA_ROOT/gateway-failover/config"
+: > "$GF_DATA_ROOT/status-preflight-count"
+sh "$CLI" status --verify > "$tmp/status-invalid-policy"
+grep -qx 'adapter=qualified' "$tmp/status-invalid-policy"
+grep -qx 'auto_ready=no' "$tmp/status-invalid-policy"
+[ "$(cat "$GF_DATA_ROOT/status-preflight-count")" -eq 1 ]
+sed 's/^interval=5$/interval=1/' "$GF_DATA_ROOT/gateway-failover/config" > "$tmp/valid-auto-policy"
+mv "$tmp/valid-auto-policy" "$GF_DATA_ROOT/gateway-failover/config"
+: > "$GF_DATA_ROOT/status-preflight-count"
+sh "$CLI" status --verify > "$tmp/status-ready"
+grep -qx 'adapter=qualified' "$tmp/status-ready"
+grep -qx 'auto_ready=yes' "$tmp/status-ready"
+[ "$(cat "$GF_DATA_ROOT/status-preflight-count")" -eq 1 ]
+
+# An unverified snapshot must ignore a stale positive qualification cache.
+printf 'adapter=qualified\nauto_ready=yes\n' > "$GF_RUN_ROOT/gateway-failover.qualification"
+: > "$GF_DATA_ROOT/status-preflight-count"
+sh "$CLI" status > "$tmp/status-unverified"
+grep -qx 'adapter=unverified' "$tmp/status-unverified"
+grep -qx 'auto_ready=no' "$tmp/status-unverified"
+[ ! -s "$GF_DATA_ROOT/status-preflight-count" ]
+
+# The server independently blocks enabling auto-return on a failed live
+# preflight, while still allowing the operator to turn auto-return off.
+sh "$CLI" set-auto-return 1
+touch "$GF_DATA_ROOT/adapter-unqualified"
+if sh "$CLI" set-auto-return 1; then
+    echo "FAIL auto-return enabled with unqualified adapter" >&2
+    exit 1
+fi
+grep -qx 'auto_return=1' "$GF_DATA_ROOT/gateway-failover/config"
+sh "$CLI" set-auto-return 0
+grep -qx 'auto_return=0' "$GF_DATA_ROOT/gateway-failover/config"
+rm "$GF_DATA_ROOT/adapter-unqualified" "$GF_DATA_ROOT/track-status-preflight"
 sh "$CLI" set-disabled
 grep -qx 'mode=disabled' "$GF_DATA_ROOT/gateway-failover/config"
 rm -f "$GF_DATA_ROOT/gateway-failover/journal"

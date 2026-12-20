@@ -1409,7 +1409,7 @@ EOF
     done
 }
 status_qualification() (
-    identity=""
+    identity="" adapter_qualified=no
     case "$mode" in
         disabled|observe)
             if [ -f "$DATA/gateway-failover/vid1.owner" ]; then
@@ -1430,8 +1430,17 @@ status_qualification() (
                 fi
             fi;;
     esac
-    if adapter_ok; then echo adapter=qualified; else echo adapter=unqualified; fi
-    if auto_allowed; then echo auto_ready=yes; else echo auto_ready=no; fi
+    if adapter_ok; then
+        adapter_qualified=yes
+        echo adapter=qualified
+    else
+        echo adapter=unqualified
+    fi
+    if [ "$adapter_qualified" = yes ] && auto_allowed; then
+        echo auto_ready=yes
+    else
+        echo auto_ready=no
+    fi
     if [ -n "${identity:-}" ] && [ -f "$ARM" ] && [ ! -L "$ARM" ] && [ "$(cat "$ARM")" = "$identity" ]; then
         rm -f "$ARM"
     fi
@@ -2289,6 +2298,9 @@ case "${1:-}" in
         acquire; read_conf
         [ "$mode" = auto ] && auto_allowed || die "automatic mode is not valid"
         gf_journal_stable "$JOURNAL" || die "transition pending or invalid"
+        if [ "$2" = 1 ]; then
+            adapter_ok || die "automatic return requires a qualified platform"
+        fi
         auto_return=$2; save_policy
         ;;
     set-observe|set-disabled)

@@ -4,6 +4,16 @@ const API = "/admin/managed_switch";
 const ROOT_ID = "ax53-managed-switch-page";
 const STYLE_ID = "ax53-managed-switch-style";
 
+/** Select a permitted automatic-return action from the current gateway snapshot. */
+export function getAutoReturnOperation(gateway, busy) {
+  if (busy || !gateway || gateway.mode !== "auto" ||
+      !["stable:NORMAL", "stable:FAILOVER"].includes(gateway.journal)) return null;
+  if (gateway.auto_return === "1") return "gateway_auto_return_off";
+  if (gateway.auto_return === "0" && gateway.adapter === "qualified" &&
+      gateway.auto_ready === "yes") return "gateway_auto_return_on";
+  return null;
+}
+
 function req(operation, extra) {
   return api.request(API, Object.assign({ operation }, extra || {}), {
     preventSuccess: true,
@@ -135,7 +145,7 @@ export function openManagedSwitch() {
     q('[data-act="observe"]').disabled = busy || blocked || !on || policyBlocked || (gateway.mode === "observe" && gateway.running==="yes");
     q('[data-act="mode-auto"]').disabled = busy || blocked || !on || !gateway || gateway.adapter !== "qualified" || gateway.auto_ready !== "yes" || !["none","stable:NORMAL"].includes(gateway.journal) || (gateway.mode === "auto" && gateway.running === "yes");
     q('[data-act="observe-off"]').disabled = busy || !gateway || (!["observe","lab","auto"].includes(gateway.mode) && gateway.running !== "yes") || !["none","stable:NORMAL"].includes(gateway.journal);
-    q('[data-act="auto-return"]').disabled = busy || !gateway || gateway.mode !== "auto" || gateway.auto_ready !== "yes" || !["stable:NORMAL","stable:FAILOVER"].includes(gateway.journal);
+    q('[data-act="auto-return"]').disabled = !getAutoReturnOperation(gateway, busy);
     q('[data-act="auto-return"]').textContent = gateway && gateway.auto_return==="1" ? "Desativar retorno automático" : "Ativar retorno automático";
     q('[data-act="manual-return"]').disabled = busy || !gateway || gateway.mode !== "auto" || gateway.phase !== "RECOVERY" || gateway.probe !== "ready" || gateway.freshness !== "recent" || gateway.adapter !== "qualified" || gateway.auto_ready !== "yes" || !(gateway.journal === "stable:FAILOVER" || (gateway.journal === "pending:takeover" && gateway.dhcp_state === "held"));
     q('[data-act="apply"]').disabled = busy || blocked || changed || policyBlocked;
@@ -346,7 +356,7 @@ export function openManagedSwitch() {
   q('[data-act="mode-stock"]').onclick=()=>q('[data-act="rollback"]').click();
   q('[data-act="mode-managed"]').onclick=()=>q('[data-act="apply"]').click();
   q('[data-act="mode-auto"]').onclick=()=>{if(confirm("Ativar failover automático previamente homologado? O AX53 poderá assumir o gateway."))gatewayPolicy("gateway_auto")};
-  q('[data-act="auto-return"]').onclick=()=>{if(gateway && confirm("Alterar política de retorno automático?"))gatewayPolicy(gateway.auto_return==="1"?"gateway_auto_return_off":"gateway_auto_return_on")};
+  q('[data-act="auto-return"]').onclick=()=>{const operation=getAutoReturnOperation(gateway,busy);if(operation && confirm("Alterar política de retorno automático?"))gatewayPolicy(operation)};
   q('[data-act="manual-return"]').onclick=()=>{if(confirm("Retornar ao OpenWrt após verificar a recuperação?"))gatewayPolicy("gateway_manual_return")};
   q('[data-act="observe"]').onclick=()=>gatewayPolicy("gateway_observe");
   q('[data-act="observe-off"]').onclick=()=>gatewayPolicy("gateway_disabled");

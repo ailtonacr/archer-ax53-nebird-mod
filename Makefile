@@ -30,6 +30,7 @@ test-firmware:
 	for f in apply-mods.sh mods/011-devssh.sh mods/020-managed-switch.sh scripts/stamp-switch-build.sh scripts/test-stock-network-profile.sh; do bash -n "$$f" || exit 1; done
 	python3 -m py_compile scripts/patch-managed-switch-menu.py scripts/patch-gateway-vendor-guards.py scripts/build-metrics.py
 	node --input-type=module --check < src/web/ManagedSwitchPage-AX.js
+	node scripts/test-managed-switch-spa.js
 	sh -n mods/011-devssh-files/etc/init.d/devssh
 	sh -n mods/020-managed-switch-files/usr/sbin/ax53-switch
 	sh -n mods/020-managed-switch-files/etc/init.d/managed-switch

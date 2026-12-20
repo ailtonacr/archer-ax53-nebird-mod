@@ -80,6 +80,11 @@ form = {}
 assert(invoke({operation="apply"}).success)
 assert(#calls == 2 and calls[1]:find("'activate'",1,true), "apply must be single mutation")
 assert(invoke({operation="gateway_status"}).data.mode == "disabled")
+gateway = "mode=auto\nphase=NORMAL\nadapter=unqualified\nconsecutive=0\nprobe=healthy\naction=none\nlast_sample=0\nfirst_sample=0\nfreshness=recent\njournal=stable:NORMAL\nrunning=no\nauto_ready=yes\nauto_return=0\n"
+local incoherent_gateway = invoke({operation="gateway_status"})
+assert(incoherent_gateway.success)
+assert(incoherent_gateway.data.adapter == "unqualified" and incoherent_gateway.data.auto_ready == "yes")
+gateway = "mode=disabled\nphase=NORMAL\nadapter=unqualified\nconsecutive=0\nprobe=unknown\naction=none\nlast_sample=0\nfirst_sample=0\nfreshness=disabled\njournal=none\nrunning=no\nauto_ready=no\nauto_return=0\n"
 local saved_gateway = gateway
 gateway = gateway:gsub("probe=unknown", "probe=ready") .. "dhcp_state=held\nrecovery_stage=failover-dns-only\n"
 local st_held = invoke({operation="gateway_status"}).data
