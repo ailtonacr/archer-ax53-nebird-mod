@@ -238,7 +238,12 @@ echo "OK: Unified 1-batch 72-line operational scan uses 4 dmesg total & rejects 
 
         sed -i "s|/usr/lib/gateway-failover/vendor-guard.sh|$LIB/vendor-guard.sh|g; s|/usr/lib/gateway-failover/process-lock.sh|$LIB/process-lock.sh|g" \
             "$tmp/p3-root/sbin/portspeed" "$tmp/p3-root/etc/hotplug.d/iface/65-iptv" "$tmp/p3-root/etc/hotplug.d/switch/65-iptv" "$tmp/p3-root/lib/switch/core_phy.sh" "$tmp/p3-root/etc/hotplug.d/iface/08-switch_lut"
-        printf '#!/bin/sh\nexit 0\n' > "$tmp/p3-bin/logger"
+        # The vendor hook sources platform-only IPTV helpers before its guard.
+        # Stub those unrelated imports so a failed source cannot fake a refusal.
+        printf "%s\\n" "config_load() { :; }" "config_get() { :; }" > "$tmp/p3-root/iptv-fixture-init"
+        sed -i "/^\. \/lib\//c\. $tmp/p3-root/iptv-fixture-init" "$tmp/p3-root/etc/hotplug.d/switch/65-iptv"
+        export GF_P3_LOG="$tmp/p3-logger"
+        printf '#!/bin/sh\nprintf "%%s\\n" "$*" >> "$GF_P3_LOG"\n' > "$tmp/p3-bin/logger"
         chmod +x "$tmp/p3-bin/logger"
 
         printf 'mode=disabled\ninterval=1\nfail_samples=3\nrecovery_samples=30\nauto_return=0\n' > "$GF_DATA_ROOT/gateway-failover/config"
@@ -250,9 +255,11 @@ echo "OK: Unified 1-batch 72-line operational scan uses 4 dmesg total & rejects 
         DEVICE=eth1 INTERFACE=lan ACTION=ifup PATH="$tmp/p3-bin:$PATH" sh "$tmp/p3-root/etc/hotplug.d/iface/08-switch_lut" && fail "08-switch_lut allowed with vid1.owner" || :
         PATH="$tmp/p3-bin:$PATH" sh -c '
             lock() { echo "ERROR: switch-set.lock called before pre-lock guard!" >&2; touch "'"$tmp"'/lock_grabbed"; }
-            . "'"$tmp/p3-root/etc/hotplug.d/switch/65-iptv"'"
+            invoke_vendor_hook() { . "'"$tmp/p3-root/etc/hotplug.d/switch/65-iptv"'"; }
+            invoke_vendor_hook
         ' && fail "switch/65-iptv bypassed pre-lock" || :
         [ ! -e "$tmp/lock_grabbed" ] || fail "switch/65-iptv acquired switch-set.lock before vendor guard!"
+        grep -Fq "vendor VLAN writer blocked pre-lock" "$GF_P3_LOG" || fail "65-iptv exited before exercising the actual guard"
     else
         echo "NOTE: rootfs not mounted at $ROOT/rootfs; skipping live rootfs guard patching in host checkout" >&2
     fi
@@ -616,12 +623,19 @@ PATCH2
         export RUN="$GF_RUN_ROOT"
         . "$qwrap"
         controller_identity() { cat "$GF_RUN_ROOT/gateway-failover.controller"; }
-        controller_submit "$epoch" status >/dev/null 2>&1 || :
-    ) &
+        # status is a direct read, not a command admitted to the write queue.
+        controller_submit "$epoch" set-queue-fixture
+    ) > "$tmp/e2e-queue.stdout" 2> "$tmp/e2e-queue.stderr" &
     sub_pid=$!
     qi=0
     until [ -d "$GF_RUN_ROOT/gateway-failover.queue"/request.* ]; do
-        qi=$((qi + 1)); [ "$qi" -lt 100 ] || { kill "$sub_pid" 2>/dev/null || :; fail "timeout waiting for queued request"; }
+        if ! kill -0 "$sub_pid" 2>/dev/null || [ "$qi" -ge 100 ]; then
+            kill "$sub_pid" 2>/dev/null || :
+            wait "$sub_pid" 2>/dev/null || :
+            cat "$tmp/e2e-queue.stderr" >&2
+            fail "queued request was not published"
+        fi
+        qi=$((qi + 1))
         sleep 0.05 2>/dev/null || sleep 1
     done
     req_dir=$(echo "$GF_RUN_ROOT/gateway-failover.queue"/request.*)
@@ -632,8 +646,8 @@ PATCH2
     printf '52.50 10.00\n' > "$GF_CLOCK_FILE"
     printf '0\n' > "$req_dir/result"
     wait "$sub_pid"
-    grep -q 'step=queue-delay:status ' "$GF_TELEMETRY_LOG" || fail "missing queue-delay metric"
-    grep -q 'step=client-total:status .*worker_ms=1300' "$GF_TELEMETRY_LOG" || fail "missing client-total/worker_ms split"
+    grep -q 'step=queue-delay:set-queue-fixture ' "$GF_TELEMETRY_LOG" || fail "missing queue-delay metric"
+    grep -q 'step=client-total:set-queue-fixture .*worker_ms=1300' "$GF_TELEMETRY_LOG" || fail "missing client-total/worker_ms split"
 
     echo "OK: End-to-end Build16 takeover=$tk_reads reads (was 8), failback=$ret_reads reads (was 10), partial-write recovery & queue split"
 
@@ -827,9 +841,12 @@ ROWNER
             printf '%s\n' "$b1_id" > "$tmp/fake_boot_id"
             fallback_reset_rebuild l2-only || fail "4h warm reboot rebuild failed from $warm_state"
             [ "$(cat "$GF_DATA_ROOT/asic.state")" = fallback ] || fail "4h did not reach fallback from $warm_state"
+            if gf_fallback_pending_state_valid "$DATA" "$b1_id" pre-phy; then
+                fail "4h pre-PHY admitted owner from the current boot"
+            fi
             # Simulate immediate 2nd reboot B2 before boot-fallback-l3 updates transaction.boot:
             printf '%s\n' "$b2_id" > "$tmp/fake_boot_id"
-            gf_fallback_pending_state_valid "$DATA" "$b2_id" post-phy || fail "4h 2nd-reboot validation failed after warm reboot from $warm_state (step=$(cat "$DATA/transaction.step"))"
+            gf_fallback_pending_state_valid "$DATA" "$b2_id" pre-phy || fail "4h 2nd-reboot validation failed after warm reboot from $warm_state (step=$(cat "$DATA/transaction.step"))"
         done
         # Also verify RC=42 WAN trial compensation (dns-only -> pending:takeover rebuild-fallback-l3-dns-only) survives next reboot!
         printf 'pending:return\n' > "$DATA/journal"
@@ -838,7 +855,7 @@ ROWNER
         printf '%s\n' "$b1_id" > "$tmp/fake_boot_id"
         gf_journal_write "$DATA/journal" pending:takeover
         gf_transaction_step_record "$DATA" rebuild-fallback-l3-dns-only
-        gf_fallback_pending_state_valid "$DATA" "$b1_id" post-phy || fail "4h RC=42 dns-only compensation failed post-reboot validation"
+        gf_fallback_pending_state_valid "$DATA" "$b1_id" pre-phy || fail "4h RC=42 dns-only compensation failed post-reboot validation"
         rm -f "$GF_RUN_ROOT/gateway-failover.arm.pending"
         gf_lock_release "$GF_RUN_ROOT/ax53-network.lock"
     )

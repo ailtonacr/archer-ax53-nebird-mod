@@ -659,6 +659,14 @@ lease=300
 timestamp=60
 EV3
     reject gf_wan_event_valid "$tmp/l3-run/dhcp-events/ev-00000003"
+    # The publisher stores the counter before publishing the corresponding file.
+    # A missing counter must fail closed, preserving the entire queue.
+    reject gf_wan_process_events runtime
+    [ -z "$_wan_events_seen" ] || fail "corrupt WAN queue applied an event"
+    for gen in 00000001 00000002 00000003; do
+        [ -f "$tmp/l3-run/dhcp-events/ev-$gen" ] || fail "corrupt WAN queue lost event $gen"
+    done
+    printf '3\n' > "$tmp/l3-run/dhcp-events/.seq"
     rc=0; gf_wan_process_events runtime || rc=$?
     [ "$rc" -eq 1 ] || fail "malformed ev-00000003 did not flag rc=1"
     [ "$_wan_events_seen" = "apply:192.168.0.250/24:active;deconfig;" ] || fail "unexpected WAN event actions: $_wan_events_seen"
