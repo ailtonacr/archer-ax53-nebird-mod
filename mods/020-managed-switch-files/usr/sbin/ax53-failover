@@ -2330,7 +2330,6 @@ case "${1:-}" in
         # Read-only inspection WITHOUT acquiring ax53-network.lock unless caller
         # passes --verify. Published policy, runtime state, and journal files
         # are updated atomically by the controller.
-        read_conf read-only; load_state
         if [ "${2:-}" = --verify ]; then
             mkdir -p "$RUN"
             rc=0
@@ -2338,14 +2337,22 @@ case "${1:-}" in
             if [ "$rc" -eq 0 ]; then
                 trap 'gf_lock_release "$LOCK" || :' EXIT
                 trap 'exit 1' HUP INT TERM PIPE
+                # Read policy and runtime state only after the lock is held so
+                # adapter qualification and auto readiness share one snapshot.
+                read_conf read-only
+                load_state
                 snapshot=$(status_snapshot) || die "cannot collect status"
                 gf_lock_release "$LOCK" || die "cannot release network lock"
                 trap - EXIT
                 printf '%s\n' "$snapshot"
             else
+                read_conf read-only
+                load_state
                 status_snapshot unverified
             fi
         else
+            read_conf read-only
+            load_state
             status_snapshot unverified
         fi ;;
     reconcile-normal|reconcile-fallback)

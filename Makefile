@@ -2,6 +2,7 @@ CC = gcc
 CFLAGS = -Wall -Wextra -pedantic
 LDFLAGS = -lcrypto
 PYTHON ?= python3
+NODE ?= node
 
 TARGET = bin/md5-fix
 SRCS = src/md5-fix.c
@@ -10,7 +11,7 @@ STOCK ?= stock_decrypted.bin
 BUILD_NO := $(shell test -f BUILD && tr -d '[:space:]' < BUILD || echo 1)
 FIRMWARE_OUTPUT ?= work/Archer-AX53-ManagedSwitch-build-$(BUILD_NO).bin
 
-.PHONY: all setup tools clean test test-firmware test-md5-fix firmware
+.PHONY: all setup tools clean test test-firmware test-md5-fix test-managed-switch-spa firmware
 
 all: $(TARGET)
 
@@ -24,13 +25,16 @@ $(TARGET): $(SRCS)
 # Local/offline validation only. No CI workflow is created by this branch.
 test: test-firmware
 
+test-managed-switch-spa:
+	$(NODE) scripts/test-managed-switch-spa.mjs
+
 test-firmware:
 	sha256sum -c openwrt/gateway-failover/gf-health.sha256
 	$(PYTHON) scripts/test-gf-health-udp.py
 	for f in apply-mods.sh mods/011-devssh.sh mods/020-managed-switch.sh scripts/stamp-switch-build.sh scripts/test-stock-network-profile.sh; do bash -n "$$f" || exit 1; done
 	python3 -m py_compile scripts/patch-managed-switch-menu.py scripts/patch-gateway-vendor-guards.py scripts/build-metrics.py
-	node --input-type=module --check < src/web/ManagedSwitchPage-AX.js
-	node scripts/test-managed-switch-spa.js
+	$(NODE) --input-type=module --check < src/web/ManagedSwitchPage-AX.js
+	$(NODE) scripts/test-managed-switch-spa.mjs
 	sh -n mods/011-devssh-files/etc/init.d/devssh
 	sh -n mods/020-managed-switch-files/usr/sbin/ax53-switch
 	sh -n mods/020-managed-switch-files/etc/init.d/managed-switch

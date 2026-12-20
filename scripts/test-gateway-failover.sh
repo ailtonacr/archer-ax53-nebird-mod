@@ -203,6 +203,33 @@ grep -qx 'adapter=qualified' "$tmp/status-ready"
 grep -qx 'auto_ready=yes' "$tmp/status-ready"
 [ "$(cat "$GF_DATA_ROOT/status-preflight-count")" -eq 1 ]
 
+# Reproduce policy change after status starts but before it owns the network
+# lock. A verified snapshot must reload policy after acquisition.
+awk '$0=="gf_lock_acquire() {" {$0="gf_lock_acquire_original() {"} {print}' \
+    "$GF_LIB_ROOT/process-lock.sh" > "$tmp/process-lock-status-race.sh"
+grep -q '^gf_lock_acquire_original() {' "$tmp/process-lock-status-race.sh" ||
+    { echo "FAIL could not stage status lock race fixture" >&2; exit 1; }
+cat >> "$tmp/process-lock-status-race.sh" <<'LOCKRACE'
+gf_lock_acquire() {
+    if [ "${GF_TEST_STATUS_POLICY_UPDATE:-0}" = 1 ] &&
+        [ "${1:-}" = "$GF_RUN_ROOT/ax53-network.lock" ]; then
+        config_file="$GF_DATA_ROOT/gateway-failover/config"
+        sed 's/^interval=1$/interval=5/' "$config_file" > "$config_file.race"
+        mv "$config_file.race" "$config_file"
+    fi
+    gf_lock_acquire_original "$@"
+}
+LOCKRACE
+mv "$tmp/process-lock-status-race.sh" "$GF_LIB_ROOT/process-lock.sh"
+: > "$GF_DATA_ROOT/status-preflight-count"
+GF_TEST_STATUS_POLICY_UPDATE=1 sh "$CLI" status --verify > "$tmp/status-policy-race"
+grep -qx 'monitor_interval_s=5' "$tmp/status-policy-race"
+grep -qx 'adapter=qualified' "$tmp/status-policy-race"
+grep -qx 'auto_ready=no' "$tmp/status-policy-race"
+[ "$(cat "$GF_DATA_ROOT/status-preflight-count")" -eq 1 ]
+sed 's/^interval=5$/interval=1/' "$GF_DATA_ROOT/gateway-failover/config" > "$tmp/status-policy-stable"
+mv "$tmp/status-policy-stable" "$GF_DATA_ROOT/gateway-failover/config"
+
 # An unverified snapshot must ignore a stale positive qualification cache.
 printf 'adapter=qualified\nauto_ready=yes\n' > "$GF_RUN_ROOT/gateway-failover.qualification"
 : > "$GF_DATA_ROOT/status-preflight-count"
