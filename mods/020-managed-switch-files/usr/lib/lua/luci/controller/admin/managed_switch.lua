@@ -178,7 +178,7 @@ local function gateway_status()
         mode=true, phase=true, consecutive=true, probe=true, action=true,
         last_sample=true, first_sample=true, probe_duration_ms=true, suspect_elapsed_ms=true,
         monitor_interval_s=true, failure_threshold=true, recovery_threshold=true,
-        adapter=true, journal=true, freshness=true, running=true, commissioned=true, auto_return=true,
+        adapter=true, journal=true, freshness=true, running=true, auto_ready=true, auto_return=true,
         dhcp_state=true, recovery_stage=true,
     }
     for line in output:gmatch("[^\r\n]+") do
@@ -202,7 +202,7 @@ local function gateway_status()
         ["pending:takeover"]=true, ["pending:return"]=true}
     if not freshness[data.freshness] or not probes[data.probe] or not actions[data.action]
         or not journals[data.journal] or (data.running ~= "yes" and data.running ~= "no")
-        or (data.commissioned ~= "yes" and data.commissioned ~= "no" and data.commissioned ~= "unknown")
+        or (data.auto_ready ~= "yes" and data.auto_ready ~= "no" and data.auto_ready ~= "unknown")
         or (data.auto_return ~= "0" and data.auto_return ~= "1") then
         return nil, "invalid gateway status fields" end
     local dhcp_states = {active=true, held=true, off=true}

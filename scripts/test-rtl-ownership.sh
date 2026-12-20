@@ -46,6 +46,11 @@ case "$1" in
     --confirmed-local-lab)
         [ "$#" -eq 6 ] && [ "$3" = --full-layout ] && [ "$6" = 300 ] || exit 2
         case "${RTL_TEST_ACTION:-ok}" in
+            transient-busy)
+                n=$(cat "$GF_RUN_ROOT/full-attempts" 2>/dev/null || echo 0)
+                n=$((n+1)); printf '%s\n' "$n" > "$GF_RUN_ROOT/full-attempts"
+                if [ "$n" -lt 3 ]; then echo 'native switch lock busy' >&2; exit 75; fi;;
+            always-busy) echo 'native switch lock busy' >&2; exit 75;;
             journal-drift) printf 'pending:return\n' > "$GF_DATA_ROOT/gateway-failover/journal";;
             boot-drift) printf '00000000-0000-0000-0000-000000000002\n' > "$GF_DATA_ROOT/gateway-failover/transaction.boot";;
             ok) :;;
@@ -197,6 +202,15 @@ audit_state=$("$lib/rtl-ownership" audit-reset-state 99 2>"$tmp/audit.err") || {
     exit 1
 }
 [ "$audit_state" = stock ]
+rm -f "$run/full-attempts"
+audit_state=$(RTL_TEST_ACTION=transient-busy "$lib/rtl-ownership" audit-reset-state 99) ||
+    { echo "reset audit did not recover from bounded lock contention" >&2; exit 1; }
+[ "$audit_state" = stock ] && [ "$(cat "$run/full-attempts")" = 3 ]
+rc=0
+RTL_TEST_ACTION=always-busy "$lib/rtl-ownership" audit-reset-state 99 >"$tmp/out" 2>"$tmp/err" || rc=$?
+[ "$rc" -ne 0 ] && [ ! -s "$tmp/out" ] &&
+    grep -q 'failed after 3 attempts.*native switch lock busy' "$tmp/err" ||
+    { echo "reset audit did not report bounded exhaustion without exposing output" >&2; exit 1; }
 for action in journal-drift boot-drift; do
     if RTL_TEST_ACTION="$action" "$lib/rtl-ownership" audit-reset-state 99 > "$tmp/out" 2>"$tmp/err"; then exit 1; fi
     [ ! -s "$tmp/out" ]

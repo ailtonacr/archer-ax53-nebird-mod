@@ -133,11 +133,11 @@ export function openManagedSwitch() {
     q('[data-act="mode-stock"]').disabled = busy || !state || policyBlocked || gateway.mode === "observe";
     q('[data-act="mode-managed"]').disabled = busy || blocked || changed || policyBlocked;
     q('[data-act="observe"]').disabled = busy || blocked || !on || policyBlocked || (gateway.mode === "observe" && gateway.running==="yes");
-    q('[data-act="mode-auto"]').disabled = busy || blocked || !on || !gateway || gateway.adapter !== "qualified" || gateway.commissioned !== "yes" || !["none","stable:NORMAL"].includes(gateway.journal) || (gateway.mode === "auto" && gateway.running === "yes");
+    q('[data-act="mode-auto"]').disabled = busy || blocked || !on || !gateway || gateway.adapter !== "qualified" || gateway.auto_ready !== "yes" || !["none","stable:NORMAL"].includes(gateway.journal) || (gateway.mode === "auto" && gateway.running === "yes");
     q('[data-act="observe-off"]').disabled = busy || !gateway || (!["observe","lab","auto"].includes(gateway.mode) && gateway.running !== "yes") || !["none","stable:NORMAL"].includes(gateway.journal);
-    q('[data-act="auto-return"]').disabled = busy || !gateway || gateway.mode !== "auto" || gateway.commissioned !== "yes" || !["stable:NORMAL","stable:FAILOVER"].includes(gateway.journal);
+    q('[data-act="auto-return"]').disabled = busy || !gateway || gateway.mode !== "auto" || gateway.auto_ready !== "yes" || !["stable:NORMAL","stable:FAILOVER"].includes(gateway.journal);
     q('[data-act="auto-return"]').textContent = gateway && gateway.auto_return==="1" ? "Desativar retorno automático" : "Ativar retorno automático";
-    q('[data-act="manual-return"]').disabled = busy || !gateway || gateway.mode !== "auto" || gateway.phase !== "RECOVERY" || gateway.probe !== "ready" || gateway.freshness !== "recent" || gateway.adapter !== "qualified" || gateway.commissioned !== "yes" || !(gateway.journal === "stable:FAILOVER" || (gateway.journal === "pending:takeover" && gateway.dhcp_state === "held"));
+    q('[data-act="manual-return"]').disabled = busy || !gateway || gateway.mode !== "auto" || gateway.phase !== "RECOVERY" || gateway.probe !== "ready" || gateway.freshness !== "recent" || gateway.adapter !== "qualified" || gateway.auto_ready !== "yes" || !(gateway.journal === "stable:FAILOVER" || (gateway.journal === "pending:takeover" && gateway.dhcp_state === "held"));
     q('[data-act="apply"]').disabled = busy || blocked || changed || policyBlocked;
     q('[data-act="rollback"]').disabled = busy || !state || policyBlocked || gateway.mode === "observe";
     const networkLocked = busy || !networkProfile || !gateway || gateway.mode !== "disabled" || !["none","stable:NORMAL"].includes(gateway.journal) || gateway.running !== "no" || pending();
@@ -256,7 +256,7 @@ export function openManagedSwitch() {
         " | Cadência/amostras: " + (data.monitor_interval_s === 1 ? "500ms / 100ms sob suspeita" : data.monitor_interval_s + "s") + " / " + data.failure_threshold + " falhas / " +
           data.recovery_threshold + " recuperação" + (data.suspect_elapsed_ms ? " | Suspeita: " + data.suspect_elapsed_ms + " ms" : "") : "";
       el.textContent="Política: "+data.mode+" | Estado registrado: "+data.phase+" | Adaptador: "+data.adapter+
-        " | Monitor: "+(data.running==="yes"?"em execução":"parado/não confirmado")+" | Sonda: "+(data.probe==="ready"?"pronto para teste WAN isolado (Internet não confirmada)":data.probe)+" ("+probeDuration+") | Amostra: "+data.freshness+monitorPolicy+" | Homologação: "+data.commissioned+" | Journal: "+data.journal+dhcpLabel;
+        " | Monitor: "+(data.running==="yes"?"em execução":"parado/não confirmado")+" | Sonda: "+(data.probe==="ready"?"pronto para teste WAN isolado (Internet não confirmada)":data.probe)+" ("+probeDuration+") | Amostra: "+data.freshness+monitorPolicy+" | Auto: "+data.auto_ready+" | Journal: "+data.journal+dhcpLabel;
     } catch(e) {
       el.textContent="Política não verificada: "+errMsg(e);
       throw e;

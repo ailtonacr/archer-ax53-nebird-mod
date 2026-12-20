@@ -20,9 +20,9 @@ gf_boot_id_current(){ printf '%s\n' "$fixture_current"; }
 reject(){ if "$@"; then echo "Unexpected success: $*" >&2; exit 1; fi; }
 cat > "$data/config" <<'CONFIG'
 mode=disabled
-interval=5
-fail_samples=6
-recovery_samples=24
+interval=1
+fail_samples=3
+recovery_samples=30
 auto_return=0
 CONFIG
 cat > "$managed/config" <<'CONFIG'
@@ -57,6 +57,11 @@ digest=$(gf_vid1_profile_digest "$data")
 printf '99 install primary %s %s\n' "$digest" "$previous" > "$data/vid1.owner"
 gf_boot_disarmed_gate "$data" "$run"
 [ "$boot_intent" = none ] && [ "$boot_owner_present" = yes ]
+# Build17's 1-second interval and an owner from the previous kernel boot are
+# a valid NORMAL recovery precondition, not an authorization failure.
+printf 'stable:NORMAL\n' > "$data/journal"
+gf_boot_disarmed_gate "$data" "$run"
+[ "$boot_previous" = "$previous" ] && [ "$boot_previous" != "$fixture_current" ]
 # Refuse armed/observe, wrong boot, corrupted or unrelated durable state.
 for mode in auto lab; do
     sed "s/^mode=disabled/mode=$mode/" "$data/config" > "$tmp/config"
@@ -110,6 +115,16 @@ sed -e 's/vlan|2|0|0/vlan|2|65566|28/' -e 's/vlan|4094|0|0/vlan|4094|3|1/' \
     -e 's/port|2|1|0|0/port|2|2|0|0/' -e 's/port|3|1|0|0/port|3|2|0|0/' \
     -e 's/port|4|1|0|0/port|4|2|0|0/' -e 's/port|16|1|0|0/port|16|1|0|1/' "$tmp/reset" > "$tmp/baseline"
 gf_boot_layout 99 baseline < "$tmp/baseline"
+# Only exact prefixes of the canonical apply_profile writer sequence are
+# recoverable under an already durable boot-reconcile intent.
+sed -e 's/vlan|4094|0|0/vlan|4094|3|1/' \
+    -e 's/port|0|1|0|0/port|0|4094|0|0/' \
+    -e 's/port|1|1|0|0/port|1|2|0|0/' \
+    -e 's/port|16|1|0|0/port|16|1|0|1/' "$tmp/reset" > "$tmp/apply-prefix-4"
+gf_boot_layout_apply_prefix 99 4 < "$tmp/apply-prefix-4"
+reject gf_boot_layout_apply_prefix 99 5 < "$tmp/apply-prefix-4"
+sed 's/vlan|5|0|0/vlan|5|3|1/' "$tmp/apply-prefix-4" > "$tmp/unknown-prefix"
+reject gf_boot_layout_apply_prefix 99 4 < "$tmp/unknown-prefix"
 # Regressions: real five-field PVID/priority/type grammar. Four-field
 # synthetic rows, nonzero priority and incorrect CPU type must fail closed.
 sed -E 's/^(port\|[0-9]+\|[0-9]+)\|0\|([012])$/\1|\2/' "$tmp/baseline" > "$tmp/old-format"
@@ -149,10 +164,25 @@ reject gf_boot_disarmed_gate "$data" "$run"
 ax53_vendor_policy_allows
 # Lock creation is idempotent and never truncates a native inode.
 lock="$run/switch-set.lock"
+rm -f "$lock"
 gf_native_switch_lock_init "$lock"
+[ -f "$lock" ] && [ ! -L "$lock" ]
 printf 'preserve\n' > "$lock"
 gf_native_switch_lock_init "$lock"
 [ "$(cat "$lock")" = preserve ]
+# Repeated initialization cannot replace a file currently held by a writer.
+exec 9<>"$lock"
+flock -n -x 9
+inode_before=$(ls -i "$lock" | awk '{print $1}')
+gf_native_switch_lock_init "$lock"
+inode_after=$(ls -i "$lock" | awk '{print $1}')
+[ "$inode_before" = "$inode_after" ]
+if (exec 8<>"$lock"; flock -n -x 8); then
+    echo "native lock initializer displaced a live writer" >&2
+    exit 1
+fi
+flock -u 9
+exec 9>&-
 ln -s "$lock" "$run/link"
 reject gf_native_switch_lock_init "$run/link"
 mkdir "$run/directory"

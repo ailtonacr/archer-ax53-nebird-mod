@@ -431,7 +431,7 @@ control_boot_layout() {
 }
 
 fallback_reset_gate() {
-    local scope="${1:-full}" run="${GF_RUN_ROOT:-/var/run}" mode freeze pending current token
+    local scope="${1:-full}" run="${GF_RUN_ROOT:-/var/run}" mode freeze pending current
     case "$scope" in full|l2-only) ;; *) return 1;; esac
     gf_lock_owned_by_ancestor "$run/ax53-network.lock" || return 1
     [ "$(gf_lock_state "$run/gateway-failover.runner")" = absent ] || return 1
@@ -443,11 +443,6 @@ fallback_reset_gate() {
     [ "$freeze" = "$(cat "$run/ax53-network.lock/owner")" ] || return 1
     mode=$(gf_controller_policy_mode "$DATA/config") || return 1
     case "$mode" in lab|auto) ;; *) return 1;; esac
-    if [ "$mode" = auto ]; then
-        token=$(gf_commission_digest "$DATA" "$LIB" "") || return 1
-        [ "$(gf_commission_receipt_read "$DATA/commissioned.digest")" = "$token" ] &&
-            [ "$(gf_commission_receipt_read "$DATA/lab-return.digest")" = "$token" ] || return 1
-    fi
     gf_transaction_matches "$DATA" && gf_boot_id_changed "$DATA/transaction.boot" || return 1
     gf_control_load "$DATA/board.conf" && control_profile_matches || return 1
     current=$(gf_boot_id_current) || return 1

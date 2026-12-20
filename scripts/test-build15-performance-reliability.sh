@@ -1049,13 +1049,7 @@ PATCH2
 
     # 5h. MEDIUM #5 & #6: mode=auto cold-boot dns-only (boot-check, tick-auto, LED ledcli pending:takeover, manual-return)!
     local_cli="$tmp/cb-e2e-ax53-failover"
-    awk '
-        /^requested_command=/ {
-            print "auto_allowed() { return 0; }"
-            print "auto_reset_allowed() { return 0; }"
-        }
-        { print }
-    ' "$CLI" > "$local_cli"
+    cp "$CLI" "$local_cli"
     chmod +x "$local_cli"
     printf 'mode=auto\ninterval=1\nfail_samples=3\nrecovery_samples=30\nauto_return=0\n' > "$GF_DATA_ROOT/gateway-failover/config"
     printf 'enabled\n' > "$GF_DATA_ROOT/gateway-failover/wan-led.conf"

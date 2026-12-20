@@ -11,6 +11,7 @@ ROOT=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
 LIB="$ROOT/mods/020-managed-switch-files/usr/lib/gateway-failover"
 . "$LIB/platform-l3.sh"
 . "$LIB/control-profile.sh"
+. "$LIB/process-lock.sh"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 awk() { "$QEMU" -L "$STOCK" "$BB" awk "$@"; }
@@ -94,5 +95,24 @@ stock_flock -n -x 8
 stock_flock -u 8
 exec 8>&- 9>&-
 [ ! -s "$d/lock" ]
+# Stock's BusyBox `lock` helper and the custom reader's `/usr/bin/flock`
+# must contend on the same inode. Initializing while the writer lives must
+# neither truncate nor replace that inode.
+native="$d/native-lock"
+: > "$native"
+exec 7<>"$native"
+bb lock "$native"
+native_inode=$(ls -i "$native" | awk '{print $1}')
+gf_native_switch_lock_init "$native"
+[ "$(ls -i "$native" | awk '{print $1}')" = "$native_inode" ]
+if stock_flock -n -x 7; then
+    echo 'reader flock bypassed live stock lock writer' >&2
+    exit 1
+fi
+bb lock -u "$native"
+stock_flock -n -x 7
+stock_flock -u 7
+exec 7>&-
+rm -f "$native"
 sha256sum "$STOCK/usr/bin/flock"
-echo 'OK: stock ARM mktemp, cp, cmp, mv, sync and native flock contention/release'
+echo 'OK: stock ARM mktemp, cp, cmp, mv, lock/flock interop, and live-inode preservation'

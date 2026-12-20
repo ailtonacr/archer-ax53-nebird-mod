@@ -910,26 +910,21 @@ M15
     gf_l3_load "$GF_DATA_ROOT/gateway-failover/platform.conf" || fail "Build15 platform.conf rejected"
     gf_managed_profile_matches "$GF_DATA_ROOT/managed-switch/config" || fail "Build15 managed config rejected"
     . "$GF_LIB_ROOT/process-lock.sh"
-    # Verify Build15 AX53-COMMISSION-V7 digest differs from Build16 AX53-COMMISSION-V8 and is rejected without auto-granting!
-    # Populate remaining stub paths referenced by gf_commission_paths in mock GF_ROOT
+    # Digest receipts remain available to the optional ECM qualification
+    # workflow, but are no longer prerequisites for normal automatic failover.
+    # Populate remaining stub paths referenced by gf_commission_paths in mock GF_ROOT.
     for p in $(gf_commission_paths "$GF_DATA_ROOT/gateway-failover" "$GF_LIB_ROOT" "$GF_ROOT"); do
         mkdir -p "$(dirname "$p")"
         [ -s "$p" ] || printf 'stub\n' > "$p"
     done
-    # End-to-end CLI upgrade gate verification: boot-policy-resume, authorize-auto & set-auto MUST reject V7
-    # without auto-granting mode=auto, and accept fresh Build16 V8 cycle!
+    # The legacy receipt parser remains strict, but runtime recovery ignores
+    # both stale and absent receipts and does not synthesize a replacement.
     printf 'deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef\n' > "$GF_DATA_ROOT/gateway-failover/control.key"
     chmod 0600 "$GF_DATA_ROOT/gateway-failover/control.key"
     printf '50.00 10.00\n' > "$GF_CLOCK_FILE"
-    sed -i "s|commission-token) gf_commission_digest .*|commission-token) gf_commission_digest \"\$DATA\" \"\$LIB\" \"$GF_ROOT\";;|" "$GF_LIB_ROOT/board-qualification" 2>/dev/null || :
     cat > "$GF_LIB_ROOT/board-adapter" <<B6AD
 #!/bin/sh
 case "\${1:-}" in
-    commission-token)
-        . "$GF_LIB_ROOT/commission-profile.sh"
-        . "$GF_LIB_ROOT/offload-boot.sh"
-        . "$GF_LIB_ROOT/native-l3-boot.sh"
-        gf_commission_digest "$GF_DATA_ROOT/gateway-failover" "$GF_LIB_ROOT" "$GF_ROOT";;
     probe-primary) echo healthy;;
     verify-return|preflight) exit 0;;
     *) exit 0;;
@@ -947,9 +942,7 @@ V6
     gf_boot_id_record "$GF_RUN_ROOT/ax53-managed-switch.boot-ready"
     gf_boot_id_record "$GF_RUN_ROOT/ax53-phy.boot-ready"
     : > "$GF_RUN_ROOT/ax53-wan-up.ok"
-    # Replace commission check token helper inside ax53-failover copy so auto_reset_allowed uses $GF_ROOT
     cp "$CLI" "$u6/ax53-failover-v8"
-    sed -i "s|gf_commission_digest \"\$DATA/gateway-failover\" \"\$LIB\" \"\"|gf_commission_digest \"\$DATA/gateway-failover\" \"\$LIB\" \"$GF_ROOT\"|" "$u6/ax53-failover-v8"
     chmod +x "$u6/ax53-failover-v8"
 
     v8_tok=$(gf_commission_digest "$GF_DATA_ROOT/gateway-failover" "$GF_LIB_ROOT" "$GF_ROOT") || fail "V8 digest computation failed"
@@ -965,24 +958,16 @@ V6
     [ "$(gf_commission_receipt_read "$GF_DATA_ROOT/gateway-failover/commissioned.digest")" != "$v8_tok" ] || fail "V7 commissioned accepted as V8"
     [ "$(gf_commission_receipt_read "$GF_DATA_ROOT/gateway-failover/lab-return.digest")" != "$v8_tok" ] || fail "V7 lab-return accepted as V8"
 
-    # 6a. boot-policy-resume with stale V7 receipts MUST fail & keep mode=observe (never auto-grant auto!)
-    PATH="$u6/bin:$PATH" reject sh "$u6/ax53-failover-v8" boot-policy-resume 2> "$u6/resume.err"
-    grep -q "saved auto policy retained; live qualification or authorization missing" "$u6/resume.err" || fail "boot-policy-resume failed for unrelated reason"
-    grep -qx 'mode=observe' "$GF_DATA_ROOT/gateway-failover/config" || fail "V7 upgrade unexpectedly promoted config away from observe"
-    [ -f "$GF_DATA_ROOT/gateway-failover/boot-desired.conf" ] || fail "boot-desired.conf discarded on V7 refusal"
-    # 6b. set-auto & authorize-auto MUST refuse V7 receipts
-    PATH="$u6/bin:$PATH" reject sh "$u6/ax53-failover-v8" set-auto 2> "$u6/auto.err"
-    grep -q "commissioning required" "$u6/auto.err" || fail "set-auto failed for unrelated reason"
-    sed -i 's/^mode=observe$/mode=lab/' "$GF_DATA_ROOT/gateway-failover/config"
-    PATH="$u6/bin:$PATH" reject sh "$u6/ax53-failover-v8" authorize-auto --validated-local-lab 2> "$u6/auth.err"
-    grep -q "verified manual takeover/return cycle required" "$u6/auth.err" || fail "authorize-auto failed for unrelated reason"
-    # 6c. Fresh V8 lab cycle (lab-return.digest = v8_tok) unlocks authorize-auto -> set-auto without auto-migration!
-    gf_commission_receipt_write "$GF_DATA_ROOT/gateway-failover/lab-return.digest" "$v8_tok"
-    PATH="$u6/bin:$PATH" sh "$u6/ax53-failover-v8" authorize-auto --validated-local-lab >/dev/null || fail "V8 authorize-auto failed"
-    [ "$(gf_commission_receipt_read "$GF_DATA_ROOT/gateway-failover/commissioned.digest")" = "$v8_tok" ] || fail "V8 commissioned.digest mismatch"
-    PATH="$u6/bin:$PATH" sh "$u6/ax53-failover-v8" set-auto >/dev/null || fail "V8 set-auto failed after re-commissioning"
-    grep -qx 'mode=auto' "$GF_DATA_ROOT/gateway-failover/config" || fail "V8 set-auto did not persist mode=auto"
-    echo "OK: Build15->Build16 profile compatibility, strict AX53-COMMISSION-V7 CLI rejection without auto-grant & V8 re-commission"
+    PATH="$u6/bin:$PATH" sh "$u6/ax53-failover-v8" boot-policy-resume >/dev/null ||
+        fail "saved automatic policy required a manual receipt after verified boot recovery"
+    grep -qx 'mode=auto' "$GF_DATA_ROOT/gateway-failover/config" ||
+        fail "verified boot recovery did not restore saved auto policy"
+    [ ! -e "$GF_DATA_ROOT/gateway-failover/boot-desired.conf" ] ||
+        fail "successful auto recovery left boot-desired pending"
+    [ "$(gf_commission_receipt_read "$GF_DATA_ROOT/gateway-failover/commissioned.digest")" != "$v8_tok" ] ||
+        fail "automatic recovery fabricated or upgraded a commissioning receipt"
+    rm -f "$GF_DATA_ROOT/gateway-failover/commissioned.digest" "$GF_DATA_ROOT/gateway-failover/lab-return.digest"
+    echo "OK: Build15->Build16 profile compatibility; stale/absent manual receipts do not gate verified auto recovery"
 )
 
 ###############################################################################

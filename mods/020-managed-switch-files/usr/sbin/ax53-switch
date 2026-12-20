@@ -255,15 +255,15 @@ apply_profile()
         return $?
     fi
 
-    gf_native_switch_lock_init /var/run/switch-set.lock || die "native lock unavailable"
-    lock /var/run/switch-set.lock || die "cannot acquire switch lock"
-    trap 'lock -u /var/run/switch-set.lock >/dev/null 2>&1 || true' EXIT
+    gf_native_switch_lock_init "$RUN_ROOT/switch-set.lock" || die "native lock unavailable"
+    lock "$RUN_ROOT/switch-set.lock" || die "cannot acquire switch lock"
+    trap 'lock -u "$RUN_ROOT/switch-set.lock" >/dev/null 2>&1 || true' EXIT
     trap 'exit 1' HUP INT TERM PIPE
 
     apply_profile_unlocked "$@"
     local rc=$?
 
-    lock -u /var/run/switch-set.lock >/dev/null 2>&1 || true
+    lock -u "$RUN_ROOT/switch-set.lock" >/dev/null 2>&1 || true
     trap - EXIT HUP INT TERM
     return "$rc"
 )
@@ -296,13 +296,13 @@ restore_stock()
         return $?
     fi
 
-    gf_native_switch_lock_init /var/run/switch-set.lock || die "native lock unavailable"
-    lock /var/run/switch-set.lock || die "cannot acquire switch lock for fallback restore"
-    trap 'lock -u /var/run/switch-set.lock >/dev/null 2>&1 || true' EXIT
+    gf_native_switch_lock_init "$RUN_ROOT/switch-set.lock" || die "native lock unavailable"
+    lock "$RUN_ROOT/switch-set.lock" || die "cannot acquire switch lock for fallback restore"
+    trap 'lock -u "$RUN_ROOT/switch-set.lock" >/dev/null 2>&1 || true' EXIT
     trap 'exit 1' HUP INT TERM PIPE
     fallback_basic_bridge
     local rc=$?
-    lock -u /var/run/switch-set.lock >/dev/null 2>&1 || true
+    lock -u "$RUN_ROOT/switch-set.lock" >/dev/null 2>&1 || true
     trap - EXIT HUP INT TERM
     return "$rc"
 )
@@ -566,6 +566,38 @@ finish_change()
     rm -f "$PENDING" && sync || die "cannot clear switch intent"
 }
 
+boot_readback()
+{
+    local control="$1" errors response rc=0 attempt=0 reason=""
+    errors=$(mktemp "$RUN_ROOT/ax53-boot-readback.XXXXXX") ||
+        { echo "boot readback failed: cannot allocate private error record" >&2; return 1; }
+    while [ "$attempt" -lt 3 ]; do
+        attempt=$((attempt+1))
+        rc=0
+        response=$(timeout -k 2 20 /usr/lib/managed-switch/rtl-readback 2 4094 "$control" 2>"$errors") ||
+            rc=$?
+        if [ "$rc" -eq 0 ]; then
+            rm -f "$errors"
+            printf '%s\n' "$response"
+            return 0
+        fi
+        reason=$(cat "$errors" 2>/dev/null || :)
+        case "$rc" in
+            75|124|137)
+                if [ "$attempt" -lt 3 ]; then sleep 1; fi
+                ;;
+            *)
+                rm -f "$errors"
+                echo "boot readback failed (rc=$rc): ${reason:-no diagnostic}" >&2
+                return "$rc"
+                ;;
+        esac
+    done
+    rm -f "$errors"
+    echo "boot readback unavailable after $attempt attempts (rc=$rc): ${reason:-no diagnostic}" >&2
+    return 1
+}
+
 boot_reconcile_disarmed()
 (
     # The CLI normally disables glob expansion; vendor lease scanning requires it.
@@ -579,6 +611,7 @@ boot_reconcile_disarmed()
     . "$lib/vendor-guard.sh"
     . "$lib/control-autostart.sh"
     . "$lib/disarmed-boot.sh"
+    gf_native_switch_lock_init "$RUN_ROOT/switch-set.lock" || die "native switch lock unavailable before boot readback"
     gf_boot_disarmed_gate "$FAILOVER_DIR" "$RUN_ROOT" || die "boot reconciliation not admitted"
     if [ "$stage" = early ]; then
         [ "$boot_auto_interrupted" = yes ] || [ "$boot_intent" != none ] ||
@@ -589,20 +622,28 @@ boot_reconcile_disarmed()
     trap 'rm -f "${freeze:-}"' EXIT
     trap 'exit 1' HUP INT TERM PIPE
     ax53_vendor_quiescent || die "stock writer active"
-    gf_native_switch_lock_init "$RUN_ROOT/switch-set.lock" || die "native lock unavailable"
     case "$stage" in
         early) "$lib/board-qualification" verify-early-control-reset-clean || die "early boot state not clean";;
         normal) "$lib/board-qualification" verify-disarmed-boot-clean || die "boot Linux state not clean";;
         *) die "invalid boot reconciliation stage";;
     esac
-    raw=$(timeout -k 2 20 /usr/lib/managed-switch/rtl-readback 2 4094 "$GF_CONTROL_VID") || die "boot reset readback unavailable"
+    raw=$(boot_readback "$GF_CONTROL_VID") || die "boot reset readback unavailable; previous owner and intent retained"
     local reset=no
     if printf '%s\n' "$raw" | gf_boot_layout "$GF_CONTROL_VID" reset; then
         reset=yes
+    elif printf '%s\n' "$raw" | gf_boot_layout "$GF_CONTROL_VID" baseline; then
+        reset=no
+    elif [ "$boot_intent" != none ] && [ "$boot_owner_present" = no ]; then
+        reset=no
+        for step in 1 2 3 4 5 6 7; do
+            if printf '%s\n' "$raw" | gf_boot_layout_apply_prefix "$GF_CONTROL_VID" "$step"; then
+                reset=yes
+                break
+            fi
+        done
+        [ "$reset" = yes ] || die "unknown ASIC state during boot-reconcile; WAN/PHY remain blocked and ownership backup retained"
     else
-        [ "$boot_auto_interrupted" = no ] &&
-            printf '%s\n' "$raw" | gf_boot_layout "$GF_CONTROL_VID" baseline ||
-            die "unknown ASIC state; preserve ownership"
+        die "unknown ASIC state; preserve ownership and keep PHY blocked"
     fi
     gf_boot_disarmed_gate "$FAILOVER_DIR" "$RUN_ROOT" && ax53_vendor_quiescent || die "boot state changed"
     if [ "$boot_intent" = none ]; then
@@ -617,7 +658,7 @@ boot_reconcile_disarmed()
     if [ "$reset" = yes ]; then
         apply_profile || die "boot apply failed; transition retained"
     fi
-    raw=$(timeout -k 2 20 /usr/lib/managed-switch/rtl-readback 2 4094 "$GF_CONTROL_VID") || die "boot baseline readback unavailable"
+    raw=$(boot_readback "$GF_CONTROL_VID") || die "boot baseline readback unavailable; boot-reconcile intent and backup retained"
     printf '%s\n' "$raw" | gf_boot_layout "$GF_CONTROL_VID" baseline || die "boot baseline verification failed"
     finish_change
     gf_boot_prune_backups "$FAILOVER_DIR" 5 "$boot_previous" || true
@@ -641,6 +682,7 @@ boot_apply_managed()
     [ "$TP_DATA_ROOT" = /tp_data ] &&
         awk '$2=="/tp_data" && $3=="ubifs"{n++}END{exit !(n==1)}' /proc/mounts ||
         die "persistent data unavailable"
+    gf_native_switch_lock_init "$RUN_ROOT/switch-set.lock" || die "native switch lock unavailable before boot readback"
     guard_failover
     gf_managed_profile_matches "$CONF" || die "unsupported boot profile"
     case "$stage" in
@@ -662,10 +704,9 @@ boot_apply_managed()
         [ "$n" -lt 4 ] || die "stock writer active"
         n=$((n+1)); sleep 1
     done
-    gf_native_switch_lock_init "$RUN_ROOT/switch-set.lock" || die "native lock unavailable"
     if [ "$stage" = recover ]; then
         gf_boot_apply_gate "$STATE_DIR" "$FAILOVER_DIR" "$RUN_ROOT" || die "apply recovery identity changed"
-        raw=$(timeout -k 2 20 /usr/lib/managed-switch/rtl-readback 2 4094 "$control") || die "apply reset readback unavailable"
+        raw=$(boot_readback "$control") || die "apply reset readback unavailable; apply intent retained"
         if printf '%s\n' "$raw" | gf_boot_layout "$control" reset; then
             reset=yes
         else
@@ -680,7 +721,7 @@ boot_apply_managed()
     if [ "$reset" = yes ]; then
         apply_profile || die "boot apply failed; intent retained"
     fi
-    raw=$(timeout -k 2 20 /usr/lib/managed-switch/rtl-readback 2 4094 "$control") || die "boot baseline readback unavailable"
+    raw=$(boot_readback "$control") || die "boot baseline readback unavailable; apply intent retained"
     printf '%s\n' "$raw" | gf_boot_layout "$control" baseline || die "boot baseline verification failed"
     ax53_vendor_quiescent || die "writer appeared during verification"
     finish_change

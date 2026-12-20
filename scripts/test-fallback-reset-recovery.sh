@@ -122,8 +122,9 @@ python3 - "$ROOT/mods/020-managed-switch-files/usr/lib/gateway-failover/board-qu
 from pathlib import Path
 import sys
 text = Path(sys.argv[1]).read_text()
-start = text.index("vid1_maintenance_gate() {")
-end = text.index("\ncontrol_maintenance_gate() {", start)
+start = text.index("fallback_reset_gate() {")
+maintenance = text.index("\nvid1_maintenance_gate() {", start)
+end = text.index("\ncontrol_maintenance_gate() {", maintenance)
 end2 = text.index("\nprepare_control_linux()", end)
 Path(sys.argv[2]).write_text(text[start:end2] + "\n")
 PY
@@ -134,6 +135,25 @@ PY
     mkdir -p "$GF_RUN_ROOT/ax53-network.lock" "$DATA/../managed-switch" "$DATA"
     printf '12345 999\n' > "$GF_RUN_ROOT/ax53-network.lock/owner"
     printf '12345 999\n' > "$GF_RUN_ROOT/gateway-failover.arm.pending"
+    printf 'mode=auto\ninterval=1\nfail_samples=3\nrecovery_samples=30\nauto_return=0\n' > "$DATA/config"
+    printf 'pending:takeover\n' > "$DATA/journal"
+    gf_lock_owned_by_ancestor() { :; }
+    gf_lock_state() { echo absent; }
+    gf_transaction_matches() { :; }
+    gf_boot_id_changed() { :; }
+    gf_control_load() { :; }
+    control_profile_matches() { :; }
+    gf_fallback_pending_state_valid() { :; }
+    control_linux_absent() { :; }
+    gf_l3_off() { :; }
+    native_off() { :; }
+    ax53_vendor_quiescent() { :; }
+    gf_boot_id_current() { echo 22222222-2222-2222-2222-222222222222; }
+    fallback_reset_gate l2-only
+    [ ! -e "$DATA/commissioned.digest" ] && [ ! -e "$DATA/lab-return.digest" ]
+    echo 'PASS: automatic reset gate accepts verified prior-boot transaction without human receipts'
+    gf_lock_owned_by_ancestor() { :; }
+    gf_lock_state() { echo absent; }
     printf 'mode=lab\ninterval=1\nfail_samples=3\nrecovery_samples=30\nauto_return=0\n' > "$DATA/config"
     printf 'pending:takeover\n' > "$DATA/journal"
     gf_lock_owned_by_ancestor() { :; }

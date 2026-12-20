@@ -28,8 +28,7 @@ d="$GF_DATA_ROOT/gateway-failover"
 . "$GF_LIB_ROOT/transaction-profile.sh"
 case "$1" in
     preflight|preflight-local)
-        [ -f "$d/control.profile" ] &&
-            [ -f "$GF_RUN_ROOT/gateway-failover.arm.pending" ] ;;
+        [ -f "$d/control.profile" ] ;;
     install-vid1)
         [ -f "$d/control-boot.intent" ] &&
             [ -f "$GF_RUN_ROOT/gateway-failover.arm.pending" ] || exit 1
@@ -43,11 +42,10 @@ case "$1" in
         cp "$d/board.conf" "$d/control.profile"
         printf 'linux\n' >> "$GF_DATA_ROOT/trace";;
     probe-primary)
-        [ -f "$GF_RUN_ROOT/gateway-failover.arm.pending" ] || exit 1
+        [ -f "$d/control.profile" ] || exit 1
         echo healthy;;
     verify-return)
         [ -f "$GF_RUN_ROOT/gateway-failover.arm.pending" ] ;;
-    commission-token) exit 1;;
     *) exit 1;;
 esac
 MOCK
@@ -156,8 +154,8 @@ reject gf_control_migrate_board_abi "$tmp/legacy"
 cmp -s "$tmp/board-before" "$tmp/legacy/board.conf"
 echo 'PASS: automatic control boot, durable enrollment, ABI migration, idempotence, observe freeze and explicit policy preservation'
 
-# Rebuild a prior NORMAL armed policy with synthetic prior boot ownership.
-# Missing authorization must keep the saved desired mode, never arm.
+# Rebuild a prior NORMAL armed policy with synthetic prior-boot ownership.
+# The policy resumes after verified L2/control/PHY recovery without a human receipt.
 sh "$CLI" set-disabled || :
 sed 's/^mode=.*/mode=auto/' "$d/config" > "$tmp/armed-policy"
 cp "$tmp/armed-policy" "$d/config"
@@ -166,12 +164,38 @@ printf '99 install primary %s %s\n' "$(gf_vid1_profile_digest "$d")" 12345678-12
 sh "$CLI" boot-policy-stage
 cmp -s "$tmp/armed-policy" "$d/boot-desired.conf"
 grep -qx mode=observe "$d/config"
-reject sh "$CLI" boot-policy-resume
-grep -qx mode=observe "$d/config"
-cmp -s "$tmp/armed-policy" "$d/boot-desired.conf"
-sh "$CLI" set-observe
+[ ! -e "$d/commissioned.digest" ] && [ ! -e "$d/lab-return.digest" ]
+gf_boot_id_record "$GF_RUN_ROOT/ax53-managed-switch.boot-ready"
+gf_boot_id_record "$GF_RUN_ROOT/ax53-phy.boot-ready"
+sh "$CLI" boot-policy-resume
+cmp -s "$tmp/armed-policy" "$d/config"
 [ ! -e "$d/boot-desired.conf" ]
-echo 'PASS: saved NORMAL auto policy retained without valid authorization and explicit cancellation'
+[ ! -e "$d/commissioned.digest" ] && [ ! -e "$d/lab-return.digest" ]
+
+# run-auto performs a real policy tick without receipts. The fixture sleep
+# disables auto after that tick so the foreground legacy runner exits cleanly.
+mkdir -p "$tmp/bin"
+cat > "$tmp/bin/sleep" <<'SLEEP'
+#!/bin/sh
+d="$GF_DATA_ROOT/gateway-failover"
+sed 's/^mode=auto$/mode=disabled/' "$d/config" > "$d/config.next"
+mv "$d/config.next" "$d/config"
+SLEEP
+chmod +x "$tmp/bin/sleep"
+PATH="$tmp/bin:$PATH" sh "$CLI" run-auto
+grep -qx mode=disabled "$d/config"
+[ ! -e "$d/commissioned.digest" ] && [ ! -e "$d/lab-return.digest" ]
+echo 'PASS: saved NORMAL auto policy and run-auto resume without receipts'
+
+# An explicit disabled choice is not revived by boot or gateway init start.
+sh "$CLI" set-disabled
+sed "s|^CLI=.*|CLI=$CLI|" \
+    "$ROOT/mods/020-managed-switch-files/etc/init.d/gateway-failover" > "$tmp/gateway-init"
+. "$tmp/gateway-init"
+start boot
+grep -qx mode=disabled "$d/config"
+[ ! -e "$GF_RUN_ROOT/gateway-failover.monitor-request" ]
+echo 'PASS: disabled remains disabled across boot-policy and init start'
 
 # Automatic FAILOVER / interrupted-transition boot recovery:
 # pre-PHY fencing, DHCP 360s safety wait (exit 75), and L3/monitoring resumption.
@@ -205,19 +229,16 @@ case "$1" in
         : > "$d/l3.marker"
         printf 'l3-rebuilt\n' >> "$GF_DATA_ROOT/fb-trace";;
     verify-takeover) [ -f "$d/fenced.marker" ] && [ -f "$d/l3.marker" ];;
-    commission-token)
-        cat "$d/commissioned.digest" 2>/dev/null || exit 1;;
     *) exit 1;;
 esac
 MOCK2
 chmod +x "$GF_LIB_ROOT/board-adapter"
-# Use mode=lab so commission-profile host paths are not required, while still
-# exercising the exact fail-closed transaction seal, boot ID, pre-PHY fence,
-# control boot restore, 360s DHCP wait (exit 75), lab-recover supervisor
-# request, and transactional L3/journal/transaction.boot finalization.
+# Exercise auto recovery without manual receipts while retaining exact
+# transaction-seal, boot ID, pre-PHY fence, control restore and DHCP holdoff.
 . "$LIB/vendor-guard.sh"
-sed 's/^mode=.*/mode=lab/' "$d/config" > "$tmp/lab-policy"
-cp "$tmp/lab-policy" "$d/config"
+sed 's/^mode=.*/mode=auto/' "$d/config" > "$tmp/auto-policy"
+cp "$tmp/auto-policy" "$d/config"
+rm -f "$d/commissioned.digest" "$d/lab-return.digest"
 cp "$d/board.conf" "$d/control.profile"
 rm -f "$d/control-linux.marker" "$d/fenced.marker" "$d/l3.marker" "$GF_DATA_ROOT/fb-trace" \
     "$GF_RUN_ROOT/ax53-managed-switch.boot-ready" "$GF_RUN_ROOT/ax53-phy.boot-ready"
@@ -250,12 +271,10 @@ reject ax53_vendor_fallback_netifd_boot_allowed
 # boot-control is an idempotent no-op after pre-PHY fallback fence.
 sh "$CLI" boot-control
 gf_boot_id_record "$GF_RUN_ROOT/ax53-phy.boot-ready"
-# P1 (lab mode): boot-fallback-pending and request-fallback-boot-monitor work in lab,
-# arming lab-recover (never auto) and tick never mutates lab.
+# Auto fallback monitor admission does not consult manual lab receipts.
 sh "$CLI" boot-fallback-pending
 sh "$CLI" request-fallback-boot-monitor
-[ "$(cat "$GF_RUN_ROOT/gateway-failover.monitor-request")" = lab-recover ]
-sh "$CLI" tick
+[ "$(cat "$GF_RUN_ROOT/gateway-failover.monitor-request")" = auto ]
 [ ! -e "$d/l3.marker" ]
 # Before 360s uptime, boot-fallback-l3 returns exit code 75 (DHCP safety wait).
 printf '120.50 100.00\n' > "$tmp/clock"
@@ -271,7 +290,7 @@ GF_CLOCK_FILE="$tmp/clock" sh "$CLI" boot-fallback-l3
 [ -f "$d/l3.marker" ]
 [ "$(cat "$d/transaction.boot")" = "$(gf_boot_id_current)" ]
 grep -q '^FAILOVER ' "$GF_RUN_ROOT/gateway-failover.state"
-sh "$CLI" clear-lab-recover-request
+sh "$CLI" stop-monitor
 [ ! -e "$GF_RUN_ROOT/gateway-failover.monitor-request" ]
 reject sh "$CLI" boot-fallback-pending
 # P1 (transactional crash #1): crash AFTER rebuild-fallback-l3, BEFORE stable:FAILOVER.
@@ -300,7 +319,7 @@ reject sh "$CLI" boot-fallback-pending
 reject env GF_CLOCK_FILE="$tmp/clock" sh "$CLI" boot-fallback-l3
 cp "$tmp/plat-orig" "$d/platform.conf"
 cmp -s "$tmp/key-before" "$d/control.key"
-echo 'PASS: P0 pre-PHY netifd separation, P1 lab fallback recovery, and P1 transactional journal/boot consistency'
+echo 'PASS: P0 pre-PHY auto fallback recovery without receipts and transactional journal/boot consistency'
 
 # Multi-boot 3-UUID consecutive power-loss regressions (Boot A -> Boot B -> Boot C),
 # wiping volatile /var/run state between boots and exercising real vendor-guard

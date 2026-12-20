@@ -44,6 +44,7 @@ test-firmware:
 	sh scripts/test-gateway-transition.sh
 	sh scripts/test-gateway-boot-identity.sh
 	sh scripts/test-disarmed-boot.sh
+	sh scripts/test-ax53-boot-reconcile.sh
 	sh scripts/test-control-autostart.sh
 	sh scripts/test-controller-queue.sh
 	sh scripts/test-build17-supervisor.sh

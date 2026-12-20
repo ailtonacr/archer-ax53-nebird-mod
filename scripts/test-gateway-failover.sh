@@ -133,10 +133,23 @@ case "$1" in
 esac
 EOF
 chmod +x "$GF_LIB_ROOT/board-adapter"
-sed 's/mode=auto/mode=disabled/' "$GF_DATA_ROOT/gateway-failover/config" > "$tmp/c"
+# A valid persisted policy arms directly: neither manual lab cycles nor
+# commissioned/lab-return receipt files participate in automatic readiness.
+sed -e 's/^mode=.*/mode=disabled/' -e 's/^interval=.*/interval=1/' \
+    -e 's/^fail_samples=.*/fail_samples=3/' -e 's/^recovery_samples=.*/recovery_samples=30/' \
+    "$GF_DATA_ROOT/gateway-failover/config" > "$tmp/c"
 mv "$tmp/c" "$GF_DATA_ROOT/gateway-failover/config"
 echo healthy > "$GF_DATA_ROOT/probe"
-if sh "$CLI" set-auto; then exit 1; fi
+[ ! -e "$GF_DATA_ROOT/gateway-failover/commissioned.digest" ]
+[ ! -e "$GF_DATA_ROOT/gateway-failover/lab-return.digest" ]
+sh "$CLI" set-auto
+grep -qx 'mode=auto' "$GF_DATA_ROOT/gateway-failover/config"
+sh "$CLI" status --verify | grep -qx 'auto_ready=yes'
+[ ! -e "$GF_DATA_ROOT/gateway-failover/commissioned.digest" ]
+[ ! -e "$GF_DATA_ROOT/gateway-failover/lab-return.digest" ]
+sh "$CLI" set-disabled
+grep -qx 'mode=disabled' "$GF_DATA_ROOT/gateway-failover/config"
+rm -f "$GF_DATA_ROOT/gateway-failover/journal"
 if sh "$CLI" authorize-auto --validated-local-lab; then exit 1; fi
 if sh "$CLI" prepare-ecm; then exit 1; fi
 sh "$CLI" prepare-ecm --confirmed-local-lab
@@ -209,7 +222,7 @@ sh "$CLI" manual-return --confirmed-local-lab
 echo healthy > "$GF_DATA_ROOT/probe"
 sh "$CLI" authorize-auto --validated-local-lab
 sh "$CLI" set-auto
-sh "$CLI" status --verify | grep -qx 'commissioned=yes'
+sh "$CLI" status --verify | grep -qx 'auto_ready=yes'
 # A peer recovery at the takeover decision boundary cancels the transition.
 : > "$GF_RUN_ROOT/gateway-failover.telemetry"
 echo down > "$GF_DATA_ROOT/probe"
